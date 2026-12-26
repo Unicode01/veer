@@ -245,6 +245,8 @@ struct kernel_diag_value_v4 {
 	__u64 fragment_forwarded;
 	/* Packets sent from a flow entry's fast-path record (the flow cache). */
 	__u64 flow_cache_hit;
+	/* New flow records and NAT reservations that failed for lack of memory (count_map_alloc_fail). */
+	__u64 map_alloc_fail;
 };
 
 struct kernel_occupancy_value_v4 {
@@ -290,6 +292,8 @@ struct redirect_target_v6 {
 	__u16 dst_port;
 };
 
+#define FORWARD_VLAN_ID_MASK 0x0fff
+
 struct forward_vlan_hdr {
 	__be16 h_vlan_TCI;
 	__be16 h_vlan_encapsulated_proto;
@@ -323,6 +327,8 @@ struct packet_ctx {
 	__u16 l4_off;
 	/* Set only while traffic stats are on. */
 	__u16 payload_len;
+	/* Of TCP. */
+	__u8 l4_hdr_len;
 };
 
 struct packet_ctx_v6 {
@@ -378,6 +384,8 @@ struct xdp_dispatch_ctx_v6 {
 #define FORWARD_FLOW_FLAG_REPLY_CLOSING 0x100
 /* The flow holds its NAT port shared; see forward-tc-bpf.c. */
 #define FORWARD_FLOW_FLAG_NAT_PEER 0x200
+/* The reply's SYN-ACK has passed and the client has not answered it. */
+#define FORWARD_FLOW_FLAG_HALF_OPEN 0x400
 #define FORWARD_RULE_FLAG_FULL_NAT 0x1
 #define FORWARD_RULE_FLAG_BRIDGE_L2 0x2
 #define FORWARD_RULE_FLAG_BRIDGE_INGRESS_L2 0x4
@@ -764,8 +772,10 @@ static __always_inline int update_nat_port_v6_in_bank(__u8 bank, const struct na
 
 static __always_inline int xdp_flow_old_bank_enabled_v4(void);
 static __always_inline int xdp_flow_old_bank_enabled_v6(void);
+static __always_inline struct kernel_diag_value_v4 *lookup_xdp_diag_v4(void);
 #define FORWARD_NAT_OLD_BANK_ENABLED_V4() xdp_flow_old_bank_enabled_v4()
 #define FORWARD_NAT_OLD_BANK_ENABLED_V6() xdp_flow_old_bank_enabled_v6()
+#define FORWARD_DIAG_V4() lookup_xdp_diag_v4()
 #include "include/forward_common.h"
 
 /* Isolate checksum spills from the IPv6 NAT callers on older Clang versions. */
@@ -1074,19 +1084,19 @@ static __always_inline struct flow_value_v6 *lookup_flow_v6_active_or_old(const 
 static __always_inline int update_flow_v4_in_bank(__u8 bank, const struct flow_key_v4 *key, const struct flow_value_v4 *value, __u64 flags)
 {
 	if (bank == FORWARD_XDP_FLOW_BANK_OLD)
-		return bpf_map_update_elem(&flows_old_v4, key, value, flags);
+		return update_flow_entry(&flows_old_v4, key, value, flags);
 	if (flags == BPF_NOEXIST && xdp_flow_old_bank_enabled_v4() && lookup_flow_v4_in_bank(FORWARD_XDP_FLOW_BANK_OLD, key))
 		return -1;
-	return bpf_map_update_elem(&flows_v4, key, value, flags);
+	return update_flow_entry(&flows_v4, key, value, flags);
 }
 
 static __always_inline int update_flow_v6_in_bank(__u8 bank, const struct flow_key_v6 *key, const struct flow_value_v6 *value, __u64 flags)
 {
 	if (bank == FORWARD_XDP_FLOW_BANK_OLD)
-		return bpf_map_update_elem(&flows_old_v6, key, value, flags);
+		return update_flow_entry(&flows_old_v6, key, value, flags);
 	if (flags == BPF_NOEXIST && xdp_flow_old_bank_enabled_v6() && lookup_flow_v6_in_bank(FORWARD_XDP_FLOW_BANK_OLD, key))
 		return -1;
-	return bpf_map_update_elem(&flows_v6, key, value, flags);
+	return update_flow_entry(&flows_v6, key, value, flags);
 }
 
 static __always_inline int update_nat_port_v4_in_bank(__u8 bank, const struct nat_port_key_v4 *key, const struct nat_port_value_v4 *value, __u64 flags)
@@ -1246,6 +1256,9 @@ static __always_inline int parse_ipv4_l4(struct xdp_md *xdp, struct packet_ctx *
 		vh = (void *)(eth + 1);
 		if ((void *)(vh + 1) > data_end)
 			return -1;
+		/* A VLAN's frames belong to its interface; VLAN 0 is a mere priority. */
+		if ((vh->h_vlan_TCI & bpf_htons(FORWARD_VLAN_ID_MASK)) != 0)
+			return -1;
 		proto = vh->h_vlan_encapsulated_proto;
 		iph = (void *)(vh + 1);
 		l3_off = sizeof(*eth) + sizeof(*vh);
@@ -1291,6 +1304,7 @@ static __always_inline int parse_ipv4_l4(struct xdp_md *xdp, struct packet_ctx *
 			(tcph->rst ? FORWARD_TCP_FLAG_RST : 0) |
 			(tcph->ack ? FORWARD_TCP_FLAG_ACK : 0);
 		ctx->closing = tcph->fin || tcph->rst;
+		ctx->l4_hdr_len = (__u8)(tcph->doff << 2);
 		FORWARD_SET_PAYLOAD_AFTER(ctx, ctx->tot_len, (sizeof(*iph) + (((__u16)tcph->doff) << 2)));
 		return 0;
 	}
@@ -1350,6 +1364,9 @@ static __always_inline int parse_ipv6_l4(struct xdp_md *xdp, struct packet_ctx_v
 	if (proto == bpf_htons(ETH_P_8021Q) || proto == bpf_htons(ETH_P_8021AD)) {
 		vh = (void *)(eth + 1);
 		if ((void *)(vh + 1) > data_end)
+			return -1;
+		/* A VLAN's frames belong to its interface; VLAN 0 is a mere priority. */
+		if ((vh->h_vlan_TCI & bpf_htons(FORWARD_VLAN_ID_MASK)) != 0)
 			return -1;
 		proto = vh->h_vlan_encapsulated_proto;
 		ip6h = (void *)(vh + 1);
@@ -1777,15 +1794,18 @@ static __always_inline __u32 fullcone_seed(const struct rule_value_v4 *rule, con
 static __always_inline void bump_kernel_nat_occupancy(void);
 static __always_inline void drop_kernel_nat_occupancy(void);
 
+/* Returns 0, or the error of the insert. */
 static __always_inline int try_reserve_nat_port(__u32 candidate, struct nat_port_key_v4 *nat_key, const struct nat_port_value_v4 *nat_value, __u16 *nat_port)
 {
+	int err;
+
 	nat_key->nat_port = (__u16)candidate;
-	if (update_nat_port_v4_in_bank(FORWARD_XDP_FLOW_BANK_ACTIVE, nat_key, nat_value, BPF_NOEXIST) == 0) {
+	err = update_nat_port_v4_in_bank(FORWARD_XDP_FLOW_BANK_ACTIVE, nat_key, nat_value, BPF_NOEXIST);
+	if (err == 0) {
 		*nat_port = (__u16)candidate;
 		bump_kernel_nat_occupancy();
-		return 0;
 	}
-	return -1;
+	return err;
 }
 
 static __always_inline int reserve_nat_port_fullcone(const struct rule_value_v4 *rule, const struct packet_ctx *ctx, struct nat_port_key_v4 *nat_key, __u16 *nat_port, __u64 session_id)
@@ -1799,6 +1819,7 @@ static __always_inline int reserve_nat_port_fullcone(const struct rule_value_v4 
 	__u32 port_range = 0;
 	__u32 start;
 	__u32 stride;
+	int err = -1;
 
 	nat_key->ifindex = rule->out_ifindex;
 	nat_key->nat_addr = rule->nat_addr;
@@ -1810,7 +1831,8 @@ static __always_inline int reserve_nat_port_fullcone(const struct rule_value_v4 
 		return -1;
 
 	if ((__u32)ctx->src_port >= port_min && (__u32)ctx->src_port < (port_min + port_range)) {
-		if (try_reserve_nat_port((__u32)ctx->src_port, nat_key, &nat_value, nat_port) == 0)
+		err = try_reserve_nat_port((__u32)ctx->src_port, nat_key, &nat_value, nat_port);
+		if (err == 0)
 			return 0;
 	}
 
@@ -1821,12 +1843,14 @@ static __always_inline int reserve_nat_port_fullcone(const struct rule_value_v4 
 #define FORWARD_XDP_FULLCONE_NAT_ATTEMPT(idx) \
 	do { \
 		__u32 candidate = port_min + ((start + ((__u32)(idx) * stride)) % port_range); \
-		if (try_reserve_nat_port(candidate, nat_key, &nat_value, nat_port) == 0) \
+		err = try_reserve_nat_port(candidate, nat_key, &nat_value, nat_port); \
+		if (err == 0) \
 			return 0; \
 	} while (0)
 	FORWARD_UNROLL_32(FORWARD_XDP_FULLCONE_NAT_ATTEMPT);
 #undef FORWARD_XDP_FULLCONE_NAT_ATTEMPT
 
+	count_map_alloc_fail(err);
 	return -1;
 }
 
@@ -1859,6 +1883,7 @@ static __always_inline int reserve_nat_peer(struct xdp_md *xdp, const struct rul
 	__u16 retry_port;
 	__u64 now;
 	int old_bank = FORWARD_NAT_OLD_BANK_ENABLED_V4();
+	int err = -1;
 
 	peer_key->port.ifindex = rule->out_ifindex;
 	peer_key->port.nat_addr = rule->nat_addr;
@@ -1895,7 +1920,8 @@ static __always_inline int reserve_nat_peer(struct xdp_md *xdp, const struct rul
 #define FORWARD_XDP_NAT_PEER_ATTEMPT(idx) \
 	do { \
 		__u32 candidate = port_min + ((start + (__u32)(idx)) % port_range); \
-		if (try_reserve_nat_peer(candidate, peer_key, &peer_value, &shared, old_bank) == 0) \
+		err = try_reserve_nat_peer(candidate, peer_key, &peer_value, &shared, old_bank); \
+		if (err == 0) \
 			goto advance; \
 	} while (0)
 	FORWARD_UNROLL_24(FORWARD_XDP_NAT_PEER_ATTEMPT);
@@ -1903,6 +1929,7 @@ static __always_inline int reserve_nat_peer(struct xdp_md *xdp, const struct rul
 
 	if (reserve_nat_peer_outside(xdp, (__u32)ctx->src_port, mix_nat_probe_seed(retry_key ^ ((__u32)ctx->src_port << 16)), port_min, port_range, peer_key, &peer_value, &shared, old_bank) == 0)
 		goto reserved;
+	count_map_alloc_fail(err);
 	return -1;
 
 advance:
@@ -1933,6 +1960,7 @@ static __always_inline int reserve_nat_peer_v6(const struct rule_value_v6 *rule,
 	__u16 retry_port;
 	__u64 now;
 	int old_bank = FORWARD_NAT_OLD_BANK_ENABLED_V6();
+	int err = -1;
 
 	peer_key->port.ifindex = rule->out_ifindex;
 	copy_ipv6_addr(peer_key->port.nat_addr, rule->nat_addr);
@@ -1969,12 +1997,14 @@ static __always_inline int reserve_nat_peer_v6(const struct rule_value_v6 *rule,
 #define FORWARD_XDP_NAT_PEER_V6_ATTEMPT(idx) \
 	do { \
 		__u32 candidate = port_min + ((start + (__u32)(idx)) % port_range); \
-		if (try_reserve_nat_peer_v6(candidate, peer_key, &peer_value, &shared, old_bank) == 0) \
+		err = try_reserve_nat_peer_v6(candidate, peer_key, &peer_value, &shared, old_bank); \
+		if (err == 0) \
 			goto advance; \
 	} while (0)
 	FORWARD_UNROLL_32(FORWARD_XDP_NAT_PEER_V6_ATTEMPT);
 #undef FORWARD_XDP_NAT_PEER_V6_ATTEMPT
 
+	count_map_alloc_fail(err);
 	return -1;
 
 advance:
@@ -2643,7 +2673,7 @@ static __always_inline int handle_transparent_reply(struct xdp_md *xdp, const st
 		if (tcp_packet_is_rst(ctx->proto, ctx->tcp_flags)) {
 			close_complete = 1;
 		} else if ((flow_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0) {
-			flow_value->flags |= FORWARD_FLOW_FLAG_REPLY_SEEN;
+			flow_value->flags |= tcp_reply_seen_flags(ctx->tcp_flags);
 			flow_value->flags |= FORWARD_FLOW_FLAG_COUNTED;
 			flow_value->last_seen_ns = now;
 			count_tcp_now = 1;
@@ -2815,8 +2845,11 @@ static __always_inline int handle_transparent_forward(struct xdp_md *xdp, __u32 
 			close_rule_id = existing->rule_id;
 			close_flags = existing->flags;
 			close_complete = 1;
-		} else if (existing->last_seen_ns == 0 || now < existing->last_seen_ns || (now - existing->last_seen_ns) >= FORWARD_TCP_FLOW_REFRESH_NS) {
+		} else if (existing->last_seen_ns == 0 || now < existing->last_seen_ns || (now - existing->last_seen_ns) >= FORWARD_TCP_FLOW_REFRESH_NS ||
+			tcp_flow_answered(existing->flags, ctx->tcp_flags)) {
 			*flow_value = *existing;
+			if ((ctx->tcp_flags & FORWARD_TCP_FLAG_ACK) != 0)
+				flow_value->flags &= ~FORWARD_FLOW_FLAG_HALF_OPEN;
 			flow_value->last_seen_ns = now;
 			update_flow = 1;
 		}
@@ -2919,19 +2952,27 @@ static __always_inline int handle_fullnat_reply(struct xdp_md *xdp, const struct
 			update_reply = 1;
 		}
 	} else if (tcp_packet_is_rst(ctx->proto, ctx->tcp_flags)) {
-		close_complete = 1;
+		/* From the Internet, and with full cone from anybody there. */
+		if (is_egress_nat_flow(reply_value) && (reply_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) != 0) {
+			if (mark_tcp_flow_reset_v4(front_value, reply_value, now)) {
+				update_front = 1;
+				update_reply = 1;
+			}
+		} else {
+			close_complete = 1;
+		}
 	} else {
 		int close_action;
 
 		if ((reply_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0) {
-			reply_value->flags |= FORWARD_FLOW_FLAG_REPLY_SEEN;
+			reply_value->flags |= tcp_reply_seen_flags(ctx->tcp_flags);
 			reply_value->flags |= FORWARD_FLOW_FLAG_COUNTED;
 			reply_value->last_seen_ns = now;
 			update_reply = 1;
 			count_tcp_now = 1;
 		}
 		if ((front_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0) {
-			front_value->flags |= FORWARD_FLOW_FLAG_REPLY_SEEN;
+			front_value->flags |= tcp_reply_seen_flags(ctx->tcp_flags);
 			front_value->last_seen_ns = now;
 			update_front = 1;
 		}
@@ -2940,9 +2981,10 @@ static __always_inline int handle_fullnat_reply(struct xdp_md *xdp, const struct
 		if (close_action == FORWARD_TCP_CLOSE_UPDATE) {
 			update_front = 1;
 			update_reply = 1;
-		} else if (close_action == FORWARD_TCP_CLOSE_DELETE) {
+		} else if (close_action == FORWARD_TCP_CLOSE_DELETE && !full_cone) {
 			close_complete = 1;
 		} else {
+			/* A full-cone mapping stays: see update_full_cone_close_v4. */
 			if (reply_value->last_seen_ns == 0 || now < reply_value->last_seen_ns || (now - reply_value->last_seen_ns) >= FORWARD_TCP_FLOW_REFRESH_NS) {
 				reply_value->last_seen_ns = now;
 				update_reply = 1;
@@ -3152,7 +3194,7 @@ static __always_inline int handle_egress_nat_forward_full_cone(struct xdp_md *xd
 			update_reply = 1;
 		}
 	} else {
-		int close_action = update_tcp_flow_pair_close_v4(front_value, reply_value, ctx->proto, ctx->tcp_flags, FORWARD_FLOW_FLAG_FRONT_CLOSING, now);
+		int close_action = update_full_cone_close_v4(front_value, reply_value, ctx, now);
 
 		if (close_action == FORWARD_TCP_CLOSE_UPDATE) {
 			update_front = 1;
@@ -3512,14 +3554,14 @@ static __always_inline int handle_fullnat_reply_v6(struct xdp_md *xdp, const str
 		int close_action;
 
 		if ((reply_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0) {
-			reply_value->flags |= FORWARD_FLOW_FLAG_REPLY_SEEN;
+			reply_value->flags |= tcp_reply_seen_flags(ctx->tcp_flags);
 			reply_value->flags |= FORWARD_FLOW_FLAG_COUNTED;
 			reply_value->last_seen_ns = now;
 			update_reply = 1;
 			count_tcp_now = 1;
 		}
 		if ((front_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0) {
-			front_value->flags |= FORWARD_FLOW_FLAG_REPLY_SEEN;
+			front_value->flags |= tcp_reply_seen_flags(ctx->tcp_flags);
 			front_value->last_seen_ns = now;
 			update_front = 1;
 		}

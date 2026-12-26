@@ -13,7 +13,7 @@ use veer_gocompat::filepath;
 use veer_gocompat::fmt::quote;
 use veer_gocompat::log;
 use veer_gocompat::os::path_error;
-use veer_netservice::IPv6Manager;
+use veer_netservice::{bridge_behind_port, IPv6Manager};
 use veer_sys::goip::{self, IpNet};
 use veer_sys::netlink::{self, addr as nladdr, neigh as nlneigh, route as nlroute, Addr, Link, Neigh, Route};
 use veer_sys::nlretry;
@@ -32,17 +32,20 @@ const ENOENT: i32 = 2;
 const ESRCH: i32 = 3;
 const EADDRNOTAVAIL: i32 = 99;
 
-/// Go `newIPv6AssignmentRuntime`.
+/// Go `newIPv6AssignmentRuntime`; none without the `managed-net` feature.
 pub fn new_ipv6_assignment_runtime() -> Option<Arc<dyn Ipv6AssignmentRuntime>> {
+    if !crate::edition::MANAGED_NET {
+        return None;
+    }
     Some(Arc::new(new_managed_ipv6_assignment_runtime(Arc::new(new_linux_ipv6_assignment_net_ops()))))
 }
 
 /// Go `linuxIPv6AssignmentNetOps`.
 pub struct LinuxIpv6AssignmentNetOps {
     pub services: IPv6Manager,
-    /// The link each route went to (the bridge when the target is a bridge
-    /// port). Once a guest's tap is gone its name no longer resolves, and
-    /// only this tells where its route still is.
+    /// The link each route went to (the bridge behind it when the target is
+    /// a bridge port). Once a guest's tap is gone its name no longer
+    /// resolves, and only this tells where its route still is.
     route_links: Mutex<BTreeMap<Ipv6AssignmentRouteSpec, i32>>,
 }
 
@@ -206,7 +209,7 @@ impl Ipv6AssignmentNetOps for LinuxIpv6AssignmentNetOps {
         write_linux_ipv6_sysctl(&filepath::join(&["/proc/sys/net/ipv6/conf/default", "forwarding"]), "1\n")
     }
 
-    /// Also enables forwarding on the interface's master, if it has one.
+    /// Also enables forwarding on the bridge behind the interface, if any.
     fn ensure_ipv6_forwarding_enabled_on_interface(&self, interface_name: &str) -> Result<()> {
         let interface_name = go_trim_space(interface_name);
         if interface_name.is_empty() {
@@ -214,12 +217,9 @@ impl Ipv6AssignmentNetOps for LinuxIpv6AssignmentNetOps {
         }
         write_linux_ipv6_sysctl(&filepath::join(&["/proc/sys/net/ipv6/conf", interface_name, "forwarding"]), "1\n")?;
         let Ok(link) = nlretry::link_by_name(interface_name) else { return Ok(()) };
-        if link.attrs.master_index <= 0 {
-            return Ok(());
-        }
-        match netlink::link_by_index(link.attrs.master_index) {
-            Ok(master) if !go_trim_space(&master.attrs.name).is_empty() => {
-                write_linux_ipv6_sysctl(&filepath::join(&["/proc/sys/net/ipv6/conf", &master.attrs.name, "forwarding"]), "1\n")
+        match bridge_behind_port(&link) {
+            Ok(Some(bridge)) if !go_trim_space(&bridge.attrs.name).is_empty() => {
+                write_linux_ipv6_sysctl(&filepath::join(&["/proc/sys/net/ipv6/conf", &bridge.attrs.name, "forwarding"]), "1\n")
             }
             _ => Ok(()),
         }
@@ -272,14 +272,15 @@ impl Ipv6AssignmentNetOps for LinuxIpv6AssignmentNetOps {
     }
 
     fn delete_ipv6_route(&self, spec: &Ipv6AssignmentRouteSpec) -> Result<()> {
+        let previous = self.remembered_route_link(spec);
         let mut route = match linux_ipv6_assignment_route_from_spec(spec) {
             Ok(route) => route,
-            // A destroyed guest's tap: its route stays on the bridge it was
-            // a port of until removed here.
-            Err(err) if netlink::is_link_not_found(&err) => return self.delete_orphan_ipv6_assignment_route(spec),
+            // A destroyed guest's tap, or the firewall bridge of one being
+            // destroyed: its route stays on the bridge it was a port of
+            // until removed here.
+            Err(err) if previous > 0 || netlink::is_link_not_found(&err) => return self.delete_orphan_ipv6_assignment_route(spec),
             Err(err) => return Err(err),
         };
-        let previous = self.remembered_route_link(spec);
         if previous > 0 {
             route.link_index = previous;
         }
@@ -372,7 +373,7 @@ impl Ipv6AssignmentNetOps for LinuxIpv6AssignmentNetOps {
 }
 
 /// Go `linuxIPv6AssignmentRouteFromSpec`: a static route of the assigned
-/// prefix to the target, or to its master bridge when the target is a
+/// prefix to the target, or to the bridge behind it when the target is a
 /// bridge port.
 pub fn linux_ipv6_assignment_route_from_spec(spec: &Ipv6AssignmentRouteSpec) -> Result<Route> {
     let prefix_text = go_trim_space(&spec.prefix);
@@ -431,20 +432,19 @@ pub fn linux_ipv6_assignment_reject_route_from_spec(spec: &Ipv6AssignmentRejectR
     })
 }
 
-/// Go `resolveIPv6AssignmentRouteLink`: the target, or its master.
+/// Go `resolveIPv6AssignmentRouteLink`: the target, or the bridge it is a
+/// port of. Go stopped at the first master, which for a guest behind
+/// Proxmox VE's firewall is a bridge without IPv6.
 pub fn resolve_ipv6_assignment_route_link(target_interface: &str) -> Result<Link> {
     let link = nlretry::link_by_name(target_interface)?;
     if link.attrs.index <= 0 {
         return Err(anyhow!("target interface {} is unavailable", quote(target_interface)));
     }
-    if link.attrs.master_index <= 0 {
-        return Ok(link);
+    match bridge_behind_port(&link)? {
+        None => Ok(link),
+        Some(bridge) if bridge.attrs.index > 0 => Ok(bridge),
+        Some(_) => Err(anyhow!("master interface for {} is unavailable", quote(target_interface))),
     }
-    let master = netlink::link_by_index(link.attrs.master_index)?;
-    if master.attrs.index <= 0 {
-        return Err(anyhow!("master interface for {} is unavailable", quote(target_interface)));
-    }
-    Ok(master)
 }
 
 /// Go `linuxIPv6AssignmentProxyFromSpec`: a permanent proxy NDP entry on

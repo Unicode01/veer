@@ -38,7 +38,9 @@ veer_ebpf::pod! {
 
 veer_ebpf::pod! {
     /// Go `tcFragmentValueV4` (struct tc_fragment_value_v4, 24 bytes): where
-    /// the first fragment went, addresses in host byte order.
+    /// the first fragment went, addresses in host byte order. `action` says
+    /// whether the later ones are dropped with it (0x1), that they go to the
+    /// LAN (0x2), and from bit 8 on which device they count into.
     #[derive(Debug, PartialEq, Eq, Hash)]
     pub struct TcFragmentValueV4 {
         pub expires_ns: u64,
@@ -187,7 +189,7 @@ mod tests {
         };
         let recorded: TcFragmentValueV4 = fragments.lookup(&key).unwrap_or_else(|err| panic!("the first fragment left no record: {err}"));
         assert!(
-            recorded.dst_addr == ipv4_to_host_order_for_test(client) && recorded.src_addr == ipv4_to_host_order_for_test(remote) && recorded.out_if_index == ARRIVAL && recorded.action == 0,
+            recorded.dst_addr == ipv4_to_host_order_for_test(client) && recorded.src_addr == ipv4_to_host_order_for_test(remote) && recorded.out_if_index == ARRIVAL && recorded.action == 0x2,
             "record = {recorded:?}, want the client {client} from {remote} via {ARRIVAL}"
         );
 

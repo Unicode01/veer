@@ -17,6 +17,7 @@ struct FakeState {
     snapshot_states: HashMap<String, DHCPv4RuntimeState>,
     delete_dhcpv4_active: usize,
     delete_dhcpv4_max: usize,
+    gateways: BTreeMap<String, Ipv4Addr>,
     ensure_address_err: Option<String>,
     delete_err: Option<String>,
 }
@@ -65,6 +66,11 @@ impl NetOps for FakeNetOps {
             Some(err) => Err(anyhow!("{err}")),
             None => Ok(()),
         }
+    }
+
+    fn set_managed_network_gateways(&self, gateways: &BTreeMap<String, Ipv4Addr>) -> Result<()> {
+        self.state().gateways = gateways.clone();
+        Ok(())
     }
 
     fn ensure_managed_network_dhcpv4(&self, config: &DHCPv4Config) -> Result<()> {
@@ -171,9 +177,11 @@ fn managed_ipv4_network_runtime_reconcile_creates_and_deletes_state() {
         let mut forwarding = state.forwarding_interfaces.clone();
         forwarding.sort();
         assert_eq!(forwarding, vec!["eno1", "vmbr0"]);
+        assert_eq!(state.gateways, BTreeMap::from([("vmbr0".to_string(), Ipv4Addr::new(192, 0, 2, 1))]));
     }
     rt.reconcile(&[], &[]).expect("second Reconcile");
     let state = ops.state();
+    assert!(state.gateways.is_empty(), "{:?}", state.gateways);
     assert_eq!(state.delete_dhcpv4, vec!["vmbr0"]);
     assert!(state.delete_addresses.len() == 1 && state.delete_addresses[0].interface_name == "vmbr0", "{:?}", state.delete_addresses);
 }

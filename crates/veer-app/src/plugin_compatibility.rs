@@ -40,6 +40,8 @@ pub const PLUGIN_RUNTIME_FEATURES: &[&str] = &[
     "control.net_offloads.v1",
     "control.dns_client.v1",
     "control.dns_resolvers.v1",
+    "control.http_proxy.v1",
+    "control.http_keep_alive.v1",
     "control.net_events.v1",
     "control.net_icmp.v1",
     "control.net_policy_events.v1",
@@ -48,6 +50,8 @@ pub const PLUGIN_RUNTIME_FEATURES: &[&str] = &[
     "control.netns_provider.v1",
     "control.netns_scoped.v1",
     "control.net_policy.v1",
+    "control.net_qdisc.veer_nat.v1",
+    "control.net_qdisc.fq.v1",
     "control.net_transactions.v1",
     "control.durable_operations.v1",
     "control.tuntap_provider.v1",
@@ -64,6 +68,7 @@ pub const PLUGIN_RUNTIME_FEATURES: &[&str] = &[
     "control.process_binaries.v1",
     "control.process_binaries.zip.v1",
     "control.process_binaries.interface.v1",
+    "control.process_binaries.proxy.v1",
     "control.raw_l2",
     "control.read_only.v1",
     "control.read_only_events.v1",
@@ -80,14 +85,19 @@ pub const PLUGIN_RUNTIME_FEATURES: &[&str] = &[
     "dataplane.egress_targets.v1",
     "dataplane.egress_targets.ipv6_route.v1",
     "dataplane.egress_targets.ipv6_nptv6.v1",
+    "dataplane.egress_targets.tcp_listener.v1",
     "dataplane.flow_evict.v1",
+    "dataplane.flow_evict.interfaces.v1",
     "dataplane.accounting.v1",
+    "dataplane.tcp_latency.v1",
     "dataplane.kfuncs.handoff.v1",
     "dataplane.kfuncs.handoff_ingress.v1",
     "dataplane.kfuncs.wan.v1",
     "dataplane.tc_pipeline.v2",
     "dataplane.hook_order.v1",
     "dataplane.hook_bindings.v1",
+    "dataplane.idle_maps.v1",
+    "dataplane.hook_output.v1",
     "dataplane.xdp_pipeline.v1",
     "dataplane.xdp_tc_fallback.v1",
     "dataplane.xdp_tc_egress.v1",
@@ -95,6 +105,7 @@ pub const PLUGIN_RUNTIME_FEATURES: &[&str] = &[
     "dataplane.netfilter_skb_dynptr.v1",
     "ebpf.bounded_reads.v1",
     "ebpf.map_transactions.v1",
+    "ebpf.map_share.v1",
     "ebpf.monotonic_clock.v1",
     "ebpf.ring_push.v1",
     "ebpf.private_maps",
@@ -134,6 +145,7 @@ pub fn current_plugin_host_environment() -> PluginHostEnvironment {
                     "control.process_binaries.v1"
                         | "control.process_binaries.zip.v1"
                         | "control.process_binaries.interface.v1"
+                        | "control.process_binaries.proxy.v1"
                         | "control.process.v1"
                         | "control.process.config_json.v1"
                         | "control.process.work_dir.v1"
@@ -421,11 +433,6 @@ pub fn plugin_version_satisfies(version: &str, constraint: &str) -> bool {
         return false;
     };
     constraint.check(&version)
-}
-
-/// Go `pluginStringSliceContains`.
-pub fn plugin_string_slice_contains(values: &[String], target: &str) -> bool {
-    values.iter().any(|value| value == target)
 }
 
 /// Go `pluginAvailableForRelationship`.

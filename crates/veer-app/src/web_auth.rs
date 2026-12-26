@@ -1,19 +1,24 @@
 //! Port of internal/app/web_auth.go: panel sessions.
 //!
-//! A login (with a system account or web_token) yields a cookie holding a
+//! A login (with a system account or the API key) yields a cookie holding a
 //! signed ticket (session id, realm, user, issue time, last activity and a
 //! fingerprint of the credential it was issued for). The signing key is
 //! auth/session.key under the install directory, so Go and Rust accept
 //! each other's tickets on the same key across restarts, hot restarts and
 //! rollbacks. Every request is checked again: a logout revokes the session
-//! id (kept in `web_session_revocations` until the session would have
-//! expired), a changed password or web_token changes the fingerprint, and
+//! id (kept in `web_session_revocations` for as long as any session can
+//! last), a changed password or API key changes the fingerprint, and
 //! a system account that is locked, expired or no longer an administrator
 //! stops working at once.
 //!
 //! Requests that change something with a session cookie must carry the
 //! session's CSRF token in X-Veer-CSRF and, when the browser sends one, an
-//! Origin naming this host. Bearer requests need neither.
+//! Origin naming this host. A browser sends the cookie to every port of the
+//! panel's host, so only the sign-in hands that token out: whoever serves
+//! something else there and keeps the cookie can read with it, not write.
+//! Bearer requests need neither. A Bearer token is
+//! the API key or a read-only key (crate::read_only_keys), which never
+//! becomes a session.
 //!
 //! The middleware runs on the handler thread (blocking pool): it may read
 //! the account files, the revocation table and the panel relay.
@@ -34,12 +39,14 @@ use veer_sys::goip::{self, IpNet};
 use crate::api::{api_auth_client_key, write_api_auth_rate_limit, write_json, ApiAuthFailureLimiter};
 use crate::api_listener::{api_addr_ip, api_plain_request_relayed};
 use crate::config::go_trim_space;
-use crate::config_web_auth::{parse_trusted_proxy, WEB_AUTH_REALM_SYSTEM, WEB_AUTH_REALM_TOKEN};
+use crate::config_web_auth::{parse_trusted_proxy, MAX_WEB_SESSION_MAX_HOURS, WEB_AUTH_REALM_SYSTEM, WEB_AUTH_REALM_TOKEN};
 use crate::gohttp::cookie::{set_cookie, Cookie, SameSite};
 use crate::gohttp::{self, BoxHandler, Request, ResponseWriter};
 use crate::gosync::Mutex;
+use crate::host_config::LiveConfig;
 use crate::management_token::management_token_matches;
 use crate::model::{Config, WebSessionTicket};
+use crate::read_only_keys::{is_read_only_key, read_only_key_allows, ReadOnlyKeys, READ_ONLY_KEY_ERROR, READ_ONLY_KEY_ERROR_CODE, READ_ONLY_KEY_INVALID};
 use crate::system_accounts::{default_system_account_files, new_system_account_store, SystemAccountFiles, SystemAccountStore, SystemLoginPolicy};
 use crate::web_auth_api::WEB_AUTH_LOGIN_PATH;
 
@@ -68,6 +75,17 @@ pub const WEB_SESSION_REALM_DISABLED: &str = "session_realm_disabled";
 pub const WEB_SESSION_ACCOUNT_REFUSED: &str = "session_account_refused";
 pub const WEB_SESSION_INSECURE: &str = "session_insecure_channel";
 
+/// What an identity may do. The default is the lesser one, so an identity
+/// made without saying which gets no more than that.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WebAccess {
+    /// The reads of crate::read_only_keys.
+    #[default]
+    ReadOnlyKey,
+    /// Everything: a session, the API key or root on the local socket.
+    Full,
+}
+
 /// Go `webIdentity`: who a request acts as.
 #[derive(Debug, Clone, Default)]
 pub struct WebIdentity {
@@ -76,13 +94,21 @@ pub struct WebIdentity {
     /// "session" or "bearer".
     pub via: String,
     pub ticket: Option<WebSessionTicket>,
+    pub access: WebAccess,
 }
 
 impl WebIdentity {
-    /// Go `Name`: root@system, alice@system, token.
+    /// Go `Name`: root@system, alice@system, token; not in Go: root@local on
+    /// the local socket, and a read-only key by its name.
     pub fn name(&self) -> String {
+        if self.access != WebAccess::Full {
+            return format!("read-only key {}", self.user);
+        }
         if self.realm == WEB_AUTH_REALM_SYSTEM {
             return format!("{}@system", self.user);
+        }
+        if self.realm == crate::api_local::LOCAL_API_REALM {
+            return format!("{}@local", self.user);
         }
         WEB_AUTH_REALM_TOKEN.to_string()
     }
@@ -99,6 +125,8 @@ pub struct WebAuthOptions {
     pub now: Option<NowFn>,
     /// Receives the formatted auth log lines (Go `logf`).
     pub logf: Option<LogFn>,
+    /// The read-only API keys; None accepts none.
+    pub read_only_keys: Option<Arc<ReadOnlyKeys>>,
 }
 
 /// Go `hashSlots`: at most two system password checks at once.
@@ -138,10 +166,17 @@ impl HashSlots {
 /// Go `webAuth`.
 pub struct WebAuth {
     pub cfg: Arc<Config>,
+    /// The settings of `cfg` the Settings page changes while the daemon
+    /// runs (session lifetimes among them).
+    pub live: Arc<LiveConfig>,
     key: Vec<u8>,
     pub accounts: SystemAccountStore,
     pub revoked: WebSessionRevocations,
     pub limiter: ApiAuthFailureLimiter,
+    pub read_only_keys: Option<Arc<ReadOnlyKeys>>,
+    /// Unknown read-only keys, counted apart: a monitor left with a revoked
+    /// key must not lock the administrator at the same address out.
+    read_only_limiter: ApiAuthFailureLimiter,
     proxies: Vec<IpNet>,
     panel_relay: Option<Arc<dyn Fn() -> String + Send + Sync>>,
     now: NowFn,
@@ -238,13 +273,18 @@ pub fn new_web_auth(
     accounts.set_now(Arc::clone(&now));
     let limiter = ApiAuthFailureLimiter::new();
     limiter.set_now(Arc::clone(&now));
+    let read_only_limiter = ApiAuthFailureLimiter::new();
+    read_only_limiter.set_now(Arc::clone(&now));
     let proxies = cfg.web_trusted_proxies.iter().filter_map(|v| parse_trusted_proxy(go_trim_space(v)).ok()).collect();
     WebAuth {
+        live: Arc::new(LiveConfig::new(&cfg)),
         revoked: WebSessionRevocations { db, now: Arc::clone(&now), state: Mutex::new((HashMap::new(), GoTime::default())) },
         cfg,
         key,
         accounts,
         limiter,
+        read_only_keys: opts.read_only_keys,
+        read_only_limiter,
         proxies,
         panel_relay,
         now,
@@ -509,15 +549,23 @@ impl WebAuth {
         raw_url_encode(&self.mac(&["csrf", &ticket.id])[..18])
     }
 
-    /// Go `tokenFingerprint`. With web_token_sha256 the MAC covers the
-    /// hash (under its own label); a plaintext web_token keeps Go's value,
+    /// Whether `r` carries the CSRF token of the session.
+    pub fn csrf_token_matches(&self, r: &Request, ticket: &WebSessionTicket) -> bool {
+        let provided = go_trim_space(r.header.get(WEB_CSRF_HEADER));
+        !provided.is_empty() && constant_time_eq(provided.as_bytes(), self.csrf_token(ticket).as_bytes())
+    }
+
+    /// Go `tokenFingerprint`, of the API key. With api_key_sha256 the MAC
+    /// covers the hash (under its own label); a plaintext api_key keeps Go's
+    /// value of the same web_token (the labels stay, so sessions outlive
+    /// the rename),
     /// so its sessions survive an upgrade.
     pub fn token_fingerprint(&self) -> String {
-        let hashed = go_trim_space(&self.cfg.web_token_sha256).to_ascii_lowercase();
+        let hashed = go_trim_space(&self.cfg.api_key_sha256).to_ascii_lowercase();
         if !hashed.is_empty() {
             return raw_url_encode(&self.mac(&["token-sha256", &hashed])[..16]);
         }
-        raw_url_encode(&self.mac(&["token", go_trim_space(&self.cfg.web_token)])[..16])
+        raw_url_encode(&self.mac(&["token", go_trim_space(&self.cfg.api_key)])[..16])
     }
 
     /// Go `systemFingerprint`.
@@ -532,7 +580,7 @@ impl WebAuth {
 
     /// Go `bearerMatches`.
     pub fn bearer_matches(&self, token: &str) -> bool {
-        management_token_matches(self.cfg.web_token_digest().as_ref(), token)
+        management_token_matches(self.cfg.api_key_digest().as_ref(), token)
     }
 
     /// Go `newSession`: issues a session and sets its cookie.
@@ -582,7 +630,14 @@ impl WebAuth {
 
     /// Go `sessionExpiry`.
     pub fn session_expiry(&self, ticket: &WebSessionTicket) -> GoTime {
-        GoTime::unix(ticket.issued_at, 0).add(GoDuration::from_std(self.cfg.web_session_lifetime()))
+        GoTime::unix(ticket.issued_at, 0).add(GoDuration::from_std(self.live.session_lifetime()))
+    }
+
+    /// Ends a session for good: longer than it lasts by the settings of this
+    /// moment, which may be raised while a copy of the cookie is about.
+    pub fn revoke_session(&self, ticket: &WebSessionTicket) -> Result<()> {
+        let longest = GoDuration::HOUR * MAX_WEB_SESSION_MAX_HOURS;
+        self.revoked.add(&ticket.id, &GoTime::unix(ticket.issued_at, 0).add(longest))
     }
 
     /// Go `checkSession`: "" when the ticket is still good for `r`.
@@ -595,7 +650,7 @@ impl WebAuth {
         if !now.before(&self.session_expiry(ticket)) {
             return WEB_SESSION_EXPIRED;
         }
-        if !now.before(&GoTime::unix(ticket.seen_at, 0).add(GoDuration::from_std(self.cfg.web_session_idle_timeout()))) {
+        if !now.before(&GoTime::unix(ticket.seen_at, 0).add(GoDuration::from_std(self.live.session_idle_timeout()))) {
             return WEB_SESSION_IDLE;
         }
         if !self.cfg.web_auth_realm_enabled(&ticket.realm) {
@@ -728,6 +783,27 @@ impl WebAuth {
         Arc::new(move |w: &mut ResponseWriter, r: &mut Request| auth.serve_middleware(w, r, &next))
     }
 
+    /// A request with a read-only key: only what such a key may do goes on.
+    /// It clears no count of failed sign-ins, or whoever has one could go on
+    /// guessing the API key.
+    fn serve_read_only_key(&self, w: &mut ResponseWriter, r: &mut Request, next: &BoxHandler, token: &str, client: &str) {
+        let mut state = WebAuthRequestState::default();
+        match self.read_only_keys.as_ref().and_then(|keys| keys.find(token)) {
+            Some(_) if !read_only_key_allows(r) => return write_web_auth_error(w, 403, READ_ONLY_KEY_ERROR_CODE, READ_ONLY_KEY_ERROR),
+            Some(key) => state.identity = Some(key.identity()),
+            None => {
+                let (allowed, retry_after) = self.read_only_limiter.allow_failure(client);
+                if !allowed {
+                    return write_api_auth_rate_limit(w, retry_after);
+                }
+                self.logf(&format!("auth: unknown or revoked read-only key client={client}"));
+                state.refused = READ_ONLY_KEY_INVALID.to_string();
+            }
+        }
+        r.ctx = r.ctx.with_value(Arc::new(state));
+        next.serve_http(w, r);
+    }
+
     fn serve_middleware(&self, w: &mut ResponseWriter, r: &mut Request, next: &BoxHandler) {
         if !web_auth_checked_path(&r.url.path) {
             next.serve_http(w, r);
@@ -742,10 +818,13 @@ impl WebAuth {
             let client = self.client_key(r);
             if self.bearer_matches(&token) {
                 self.limiter.reset(&client);
-                state.identity = Some(WebIdentity { realm: WEB_AUTH_REALM_TOKEN.into(), via: "bearer".into(), ..Default::default() });
+                state.identity = Some(WebIdentity { realm: WEB_AUTH_REALM_TOKEN.into(), via: "bearer".into(), access: WebAccess::Full, ..Default::default() });
                 attach(r, state);
                 next.serve_http(w, r);
                 return;
+            }
+            if is_read_only_key(&token) {
+                return self.serve_read_only_key(w, r, next, &token, &client);
             }
             let (allowed, retry_after) = self.limiter.allow_failure(&client);
             if !allowed {
@@ -776,14 +855,13 @@ impl WebAuth {
             return;
         }
         let ticket = ticket.expect("valid ticket");
-        let mut identity = WebIdentity { realm: ticket.realm.clone(), user: ticket.user.clone(), via: "session".into(), ticket: Some(ticket.clone()) };
+        let mut identity = WebIdentity { realm: ticket.realm.clone(), user: ticket.user.clone(), via: "session".into(), ticket: Some(ticket.clone()), access: WebAccess::Full };
         if unsafe_http_method(&r.method) && r.url.path != WEB_AUTH_LOGIN_PATH {
             if !self.same_origin_request(r) {
                 write_web_auth_error(w, 403, "cross_origin", "request origin does not match this panel");
                 return;
             }
-            let provided = go_trim_space(r.header.get(WEB_CSRF_HEADER));
-            if provided.is_empty() || !constant_time_eq(provided.as_bytes(), self.csrf_token(&ticket).as_bytes()) {
+            if !self.csrf_token_matches(r, &ticket) {
                 write_web_auth_error(w, 403, "csrf", &format!("missing or invalid {WEB_CSRF_HEADER} header"));
                 return;
             }

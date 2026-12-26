@@ -1,6 +1,6 @@
 [package]
 name = "veer-plugin-dns-core"
-version = "0.2.4"
+version = "0.7.3"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -16,6 +16,13 @@ veer-plugin = { path = "../../sdk/native/rust/veer-plugin" }
 # The service thread's event loop and its sockets (docs/plugins/dns_core/DESIGN.md §3).
 mio = { version = "1", default-features = false, features = ["os-poll", "net"] }
 socket2 = { version = "0.6", features = ["all"] }
+# The zlib data of sing-box rule sets (src/formats/packed.rs); pure Rust,
+# already in the lock file.
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+
+# DNS over TLS and over HTTPS to upstream servers (src/secure.rs), with the
+# features the host has it with.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 # malloc_trim after a list download (src/lists.rs).
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
@@ -23,3 +30,10 @@ libc = { workspace = true }
 
 [dev-dependencies]
 veer-plugin = { path = "../../sdk/native/rust/veer-plugin", features = ["testing"] }
+# The TLS and HTTP servers of src/secure_tests.rs; all in the lock file for
+# the host.
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

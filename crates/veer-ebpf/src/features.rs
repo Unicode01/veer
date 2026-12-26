@@ -242,6 +242,21 @@ pub fn have_program_type(program_type: ProgramType) -> Result<()> {
     })
 }
 
+/// Whether TC programs may call bpf_skb_set_tstamp (Linux 5.18), the
+/// helper of [`crate::fold::TERMINAL_PACING_VARIABLE`]. The probe passes its
+/// arguments (the context, a zero time of no type), which
+/// [`have_program_helper`]'s bare call leaves unset.
+pub fn have_skb_set_tstamp() -> Result<()> {
+    let helper = crate::fold::FN_SKB_SET_TSTAMP;
+    cached((3, ProgramType::SCHED_CLS.0, helper), || {
+        let insns = [Instruction::mov64_imm(2, 0), Instruction::mov64_imm(3, 0), Instruction::call(helper), Instruction::mov64_imm(0, 0), Instruction::exit()];
+        match probe_program(ProgramType::SCHED_CLS, &insns, 0) {
+            Ok(_) => Probe::Supported,
+            Err(err) => classify(err, format!("helper {helper} for program type {}", ProgramType::SCHED_CLS), &[libc::EINVAL, libc::E2BIG, libc::EACCES]),
+        }
+    })
+}
+
 /// features.HaveProgramHelper: whether programs of a type may call the
 /// helper.
 pub fn have_program_helper(program_type: ProgramType, helper: i32) -> Result<()> {

@@ -26,6 +26,7 @@ OBJECTS = (
     "forward-tc-bpf.o",
     "forward-xdp-bpf.o",
     "plugin-xdp-dispatcher-bpf.o",
+    "drop-watch-bpf.o",
     "veer-kfuncs-probe-bpf.o",
     "veer-kfuncs-wan-probe-bpf.o",
     "veer-kfuncs-ingress-probe-bpf.o",
@@ -42,7 +43,7 @@ RIIR_SPIKE=1 RIIR_SPIKE_OBJ_DIR=/repo/internal/app/ebpf ./veer.test -test.run '{
 echo "GUEST_RC $?"
 cat /tmp/out.txt
 rm -f ./veer.test
-/repo/veer-ebpf-spike load --tc ebpf/forward-tc-bpf.o --xdp ebpf/forward-xdp-bpf.o --dispatcher ebpf/plugin-xdp-dispatcher-bpf.o --stats both --profile smoke > /tmp/rust.txt 2>/tmp/rust.err
+/repo/veer-ebpf-spike load --tc ebpf/forward-tc-bpf.o --xdp ebpf/forward-xdp-bpf.o --dispatcher ebpf/plugin-xdp-dispatcher-bpf.o --drop-watch ebpf/drop-watch-bpf.o --stats both --profile smoke > /tmp/rust.txt 2>/tmp/rust.err
 echo "GUEST_RUST_RC $?"
 cat /tmp/rust.txt /tmp/rust.err
 /repo/veer-ebpf-spike load --probe ebpf/veer-kfuncs-probe-bpf.o --probe ebpf/veer-kfuncs-wan-probe-bpf.o --probe ebpf/veer-kfuncs-ingress-probe-bpf.o 2>/dev/null

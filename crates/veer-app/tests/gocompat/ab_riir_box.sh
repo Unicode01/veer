@@ -8,7 +8,8 @@
 #   handover   builds the shared install once, runs one hot restart per
 #              FROM:TO pair (ab_riir.py handover), prints handover-summary;
 #   rehearsal  the release upgrade rehearsal (ab_riir.py rehearsal):
-#              v0.4.2 -> the Rust candidate -> v0.4.2 with bootstrap.sh;
+#              old release -> the candidate -> old release -> the
+#              candidate with bootstrap.sh;
 #   apidump    5e: builds the shared install once, then one ab_riir.py
 #              apidump per version in [versions] (default "go rust go
 #              rust": tags go-1 rust-1 go-2 rust-2), and ab_apicompare.py

@@ -184,7 +184,7 @@ fn a_monitor_wake_ends_the_wait() {
     let seen = wake.generation();
     let start = Instant::now();
     assert_eq!(wake.wait_until(seen, start + Duration::from_millis(30)), seen, "no wake: the wait times out");
-    assert!(start.elapsed() >= Duration::from_millis(30));
+    assert!(start.elapsed() >= Duration::from_millis(30), "the wait ended early");
     let waker = wake.clone();
     let thread = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(20));
@@ -209,4 +209,88 @@ fn monitor_loop_ends_on_shutdown() {
     pm.begin_shutdown();
     runtime.block_on(async { tokio::time::timeout(Duration::from_secs(2), task).await }).expect("the monitor did not end").unwrap();
     assert!(pm.monitor_done.is_closed());
+}
+
+/// A kernel runtime whose plugin hooks run where the test says.
+#[derive(Default)]
+struct HookLinksRuntime(Mutex<PluginHookLinks>);
+
+impl crate::kernel_runtime::KernelRuleRuntime for HookLinksRuntime {
+    fn available(&self) -> (bool, String) {
+        (true, "ready".into())
+    }
+    fn reconcile(&self, _rules: &[Rule]) -> anyhow::Result<crate::kernel_runtime::KernelRuleApplyResults> {
+        Ok(Default::default())
+    }
+    fn snapshot_stats(&self) -> anyhow::Result<crate::kernel_runtime::KernelRuleStatsSnapshot> {
+        Ok(Default::default())
+    }
+    fn maintain(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn snapshot_assignments(&self) -> BTreeMap<i64, String> {
+        BTreeMap::new()
+    }
+    fn close(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn plugin_hook_links(&self) -> PluginHookLinks {
+        self.0.lock().clone()
+    }
+}
+
+/// `names` hooked by one plugin that runs on `hooked`, where `links` exist.
+fn hook_links(names: &[&str], hooked: &[i64], links: &[(&str, i64)]) -> PluginHookLinks {
+    let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+    let mut out = PluginHookLinks::default();
+    out.add(&names, |index| hooked.contains(&index), |name| links.iter().find(|(link, _)| *link == name).map(|(_, index)| *index));
+    out
+}
+
+#[test]
+fn an_interface_only_a_plugin_hook_uses_is_hooked_again_once_it_is_back() {
+    let runtime = Arc::new(HookLinksRuntime::default());
+    let pm = Arc::new(ProcessManager { kernel_runtime: Some(runtime.clone()), ..ProcessManager::bare() });
+    // The pass of the monitor that a change of the link brings; whether it
+    // asks for a full re-evaluation.
+    let pass = |links: PluginHookLinks| {
+        *runtime.0.lock() = links;
+        {
+            let mut st = pm.state.lock();
+            st.redistribute.redistribute_pending = false;
+            st.kernel.kernel_attachment_check_at = GoTime::default();
+        }
+        assert!(pm.monitor_pass());
+        pm.state.lock().redistribute.redistribute_pending
+    };
+    let names = ["eth0", "wg0"];
+    assert!(!pass(hook_links(&names, &[2, 5], &[("eth0", 2), ("wg0", 5)])), "both are hooked");
+    assert!(!pass(hook_links(&names, &[2, 5], &[("eth0", 2)])), "wg0 is gone: nothing to hook");
+    // It is made again, with another ifindex.
+    let back = hook_links(&names, &[2, 5], &[("eth0", 2), ("wg0", 9)]);
+    assert!(pass(back.clone()));
+    assert!(!pass(back.clone()), "asked for once: what stopped it may stay");
+    pm.state.lock().kernel.unhooked_links_at = GoTime::now().add(GoDuration(-PLUGIN_HOOK_RETRY_EVERY.0));
+    assert!(pass(back), "and again after a while");
+    // Made again before that worked: news.
+    assert!(pass(hook_links(&names, &[2, 5], &[("eth0", 2), ("wg0", 10)])));
+    assert!(!pass(hook_links(&names, &[2, 10], &[("eth0", 2), ("wg0", 10)])), "hooked");
+    // Gone and back once more, on the ifindex of the last request.
+    assert!(pass(hook_links(&names, &[2], &[("eth0", 2), ("wg0", 10)])));
+}
+
+#[test]
+fn a_change_of_a_hooked_interface_brings_the_check_forward() {
+    let pm = ProcessManager { kernel_runtime: Some(Arc::new(HookLinksRuntime::default())), ..ProcessManager::bare() };
+    pm.state.lock().kernel.plugin_hook_links = ["Wg0".to_string()].into();
+    let changed = |name: &str| {
+        let before = pm.monitor_wake.generation();
+        // What an event of the link itself carries.
+        let mut trigger = crate::procmgr_kernel_netlink::new_kernel_netlink_recovery_trigger("link");
+        trigger.add_link_neighbor_interface(name);
+        pm.handle_kernel_netlink_recovery_trigger(trigger);
+        pm.monitor_wake.generation() != before
+    };
+    assert!(!changed("eth7"), "no plugin hook on it");
+    assert!(changed("Wg0"));
 }

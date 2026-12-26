@@ -22,7 +22,10 @@
   let sidebarOpen = false;
   let commandIndex = 0;
   let commands = [];
+  // A plugin page waits for the plugin list: from the address, or (from
+  // the start page) with the rules to fall back to.
   let pendingHash = '';
+  let pendingStart = false;
   let selectedNetworkID = 0;
   let networkSubview = 'overview';
   const shell = {};
@@ -63,17 +66,24 @@
   function portLabel(parts) {
     const label = node('span', { className: 'port-label' });
     if (parts[0]) label.appendChild(node('span', { className: 'port-interface', text: parts[0] }));
-    label.appendChild(node('span', { className: 'port-address', text: parts[1] || '—' }));
+    // A long IPv6 address breaks between its groups, not inside one.
+    const address = String(parts[1] || '—').match(/[^:]*:|[^:]+$/g) || [];
+    label.appendChild(node('span', { className: 'port-address', children: address.length > 2 ? address.flatMap((group) => [document.createTextNode(group), node('wbr')]) : [document.createTextNode(parts[1] || '—')] }));
     if (parts[2]) label.appendChild(node('strong', { className: 'port-number', text: ':' + parts[2] }));
     label.title = parts.filter(Boolean).join(' · ');
     return label;
   }
 
   function routeNode(cfg, item) {
-    const parts = routeParts(cfg, item);
+    const labels = routeParts(cfg, item).map(portLabel);
+    // A long route, such as one with an IPv6 address, does not fit one line beside the other columns (less still
+    // beside a traffic column): it breaks between its labels, one that is a little shorter only on a narrower page.
+    const lengths = labels.map((label) => label.textContent.length), length = lengths[0] + lengths[1];
+    const wide = length > (cfg.stats ? 54 : 64);
+    const long = !!cfg.stats && (Math.max(...lengths) > 30 || (cfg.state === 'rules' && length > 45));
     return node('div', {
-      className: 'patch-route route-' + cfg.color + (item.enabled === false ? ' route-off' : ''),
-      children: [portLabel(parts[0]), node('span', { className: 'patch-cable', attrs: { 'aria-hidden': 'true' } }), portLabel(parts[1])]
+      className: 'patch-route route-' + cfg.color + (item.enabled === false ? ' route-off' : '') + (wide ? ' is-wide' : '') + (long ? ' is-long' : ''),
+      children: [labels[0], node('span', { className: 'patch-cable', attrs: { 'aria-hidden': 'true' } }), labels[1]]
     });
   }
 
@@ -90,17 +100,24 @@
     if (list.length > TRAFFIC_SLOTS) list.shift();
   }
   async function sampleTraffic(cfg) {
-    if (!cfg || !cfg.stats || !app.isAuthenticated() || document.hidden) return;
+    if (!cfg || !cfg.stats || !app.isAuthenticated() || document.hidden || !app.hasPart(cfg.tab)) return;
     const store = trafficFor(cfg);
     if (store.busy || Date.now() - store.at < 4000) return;
     store.busy = true;
     store.at = Date.now();
     try {
-      const query = cfg.state === 'sites' ? '' : '?page=1&page_size=500';
-      const response = await app.authFetch(cfg.stats + query, { cache: 'no-store' }, { background: true });
-      if (!response.ok) return;
-      const payload = await response.json();
-      const items = Array.isArray(payload) ? payload : (payload && payload.items) || [];
+      // Every row counts in the total: the pages are read to the end.
+      const items = [];
+      for (let page = 1, total = 1; items.length < total; page++) {
+        const query = cfg.state === 'sites' ? '' : '?page=' + page + '&page_size=5000';
+        const response = await app.authFetch(cfg.stats + query, { cache: 'no-store' }, { background: true });
+        if (!response.ok) return;
+        const payload = await response.json();
+        const part = Array.isArray(payload) ? payload : (payload && payload.items) || [];
+        items.push(...part);
+        total = part.length && !Array.isArray(payload) ? Number(payload.total) || 0 : 0;
+      }
+      await readCounting().catch(() => {});
       const seen = new Set();
       let totalIn = 0;
       let totalOut = 0;
@@ -158,6 +175,20 @@
     return svg;
   }
 
+  // Kernel-forwarded traffic is only counted with the setting on. Without it a
+  // busy row has zeros too, so a zero is no figure. The flag is read apart from
+  // the diagnostics page's view, and again now and then: a restart changes it.
+  const counting = { at: 0, off: false };
+  async function readCounting() {
+    if (Date.now() - counting.at < 60000) return;
+    counting.at = Date.now();
+    const response = await app.authFetch('/api/kernel/runtime', { cache: 'no-store' }, { background: true });
+    if (response.ok) counting.off = (await response.json()).traffic_stats === false;
+  }
+  function uncounted(cfg, item) {
+    return counting.off && (cfg.state === 'egressNATs' || (cfg.state !== 'sites' && item.effective_engine === 'kernel'));
+  }
+
   function trafficNode(cfg, item) {
     const slot = trafficFor(cfg).byId.get(Number(item.id));
     const flowing = !!(slot && slot.rate > 0 && item.enabled !== false);
@@ -167,7 +198,7 @@
       return box;
     }
     box.appendChild(sparkline(slot ? slot.samples : [], { live: flowing }));
-    box.appendChild(node('span', { className: 'traffic-rate mono' + (flowing ? '' : ' is-idle'), text: slot ? (flowing ? app.formatSpeed(slot.rate) : text('patchbay.traffic.idle')) : '—' }));
+    box.appendChild(node('span', { className: 'traffic-rate mono' + (flowing ? '' : ' is-idle'), text: slot ? (flowing ? app.formatSpeed(slot.rate) : text(uncounted(cfg, item) ? 'patchbay.traffic.uncounted' : 'patchbay.traffic.idle')) : '—', attrs: { title: uncounted(cfg, item) ? text('patchbay.traffic.uncountedHint') : '' } }));
     return box;
   }
 
@@ -180,7 +211,7 @@
       const cell = row.querySelector('.resource-traffic');
       if (!item || !cell) return;
       const next = trafficNode(cfg, item);
-      cell.replaceChildren(next);
+      app.patchChildren(cell, [next]);
       const route = row.querySelector('.resource-route .patch-route');
       if (route) route.classList.toggle('is-flowing', next.classList.contains('is-flowing'));
     });
@@ -196,8 +227,13 @@
     return box;
   }
 
+  const emptyHints = { rules: 'noRules', sites: 'noSites', ranges: 'noRanges', managedNetworks: 'noManagedNetworks', egressNATs: 'noEgressNATs', ipv6Assignments: 'noIPv6Assignments' };
+  function unread(state) { return app.listUnread(app.$(emptyHints[state])); }
+
   function renderKPIs(cfg) {
     const rows = app.state[cfg.state].data || [];
+    // No figure before the list was read: a zero would say the rules are gone.
+    const figure = (value) => unread(cfg.state) ? '—' : value.toLocaleString();
     const count = (key) => rows.filter((item) => tone(item) === key).length;
     const live = count('live');
     const attention = count('attention');
@@ -205,18 +241,21 @@
     const items = [];
     if (cfg.stats) {
       const store = trafficFor(cfg);
-      items.push(kpiNode(text('patchbay.kpi.throughput'), store.ready ? app.formatSpeed(store.in + store.out) : '—', {
-        detail: store.ready ? text('patchbay.kpi.inOut', { in: app.formatSpeed(store.in), out: app.formatSpeed(store.out) }) : '',
+      const none = store.ready && !(store.in + store.out > 0) && rows.some((item) => item.enabled !== false && uncounted(cfg, item));
+      // "In" is what the clients of a forward send to it, and what the LAN sends out through an Egress NAT.
+      const directions = cfg.state === 'egressNATs' ? 'patchbay.kpi.upDown' : 'patchbay.kpi.inOut';
+      items.push(kpiNode(text('patchbay.kpi.throughput'), store.ready && !none ? app.formatSpeed(store.in + store.out) : '—', {
+        detail: none ? text('patchbay.traffic.uncounted') : store.ready ? text(directions, { in: app.formatSpeed(store.in), out: app.formatSpeed(store.out) }) : '',
         className: 'kpi-hero route-' + cfg.color,
         chart: sparkline(store.total, { width: 160, height: 32, live: store.in + store.out > 0 })
       }));
     } else {
-      items.push(kpiNode(text('patchbay.status.total'), rows.length.toLocaleString()));
+      items.push(kpiNode(text('patchbay.status.total'), figure(rows.length)));
     }
-    items.push(kpiNode(text('patchbay.kpi.liveOf'), live.toLocaleString() + ' / ' + rows.length.toLocaleString()));
-    items.push(kpiNode(text('patchbay.kpi.attention'), attention.toLocaleString(), { className: attention ? 'kpi-alert' : '' }));
-    items.push(kpiNode(text('patchbay.kpi.paused'), paused.toLocaleString()));
-    shell.kpis.replaceChildren(...items);
+    items.push(kpiNode(text('patchbay.kpi.liveOf'), unread(cfg.state) ? '—' : figure(live) + ' / ' + figure(rows.length)));
+    items.push(kpiNode(text('patchbay.kpi.attention'), figure(attention), { className: attention ? 'kpi-alert' : '' }));
+    items.push(kpiNode(text('patchbay.kpi.paused'), figure(paused)));
+    app.patchChildren(shell.kpis, items);
   }
 
   function configForTab(tab) { return configs.find((cfg) => cfg.tab === tab); }
@@ -229,7 +268,7 @@
   function groupKey(tab) {
     if (['rules', 'sites', 'ranges'].includes(tab)) return 'patchbay.nav.entry';
     if (['managed-networks', 'egress-nats', 'ipv6-assignments', 'devices'].includes(tab)) return 'patchbay.nav.network';
-    return tab === 'diagnostics' ? 'patchbay.nav.runtime' : 'patchbay.nav.extensions';
+    return ['diagnostics', 'settings'].includes(tab) ? 'patchbay.nav.runtime' : 'patchbay.nav.extensions';
   }
 
   function icon(path, size) {
@@ -243,6 +282,7 @@
     svg.appendChild(line);
     return svg;
   }
+  app.icon = icon;
 
   const ICON_EDIT = 'M4 20h4L19 9l-4-4L4 16v4Z M13.5 6.5l4 4';
   const ICON_REFRESH = 'M20 12a8 8 0 1 1-2.34-5.66 M20 4v4.5h-4.5';
@@ -393,8 +433,11 @@
     shell.networkTools = node('div', { className: 'page-heading-tools', children: ['managedNetworkRuntimeStatusBtn', 'repairManagedNetworkRuntimeBtn', 'reloadManagedNetworkRuntimeBtn'].map((id) => app.$(id)).filter(Boolean) });
     // The devices page's cleanup (docs/DEVICES.md 9.5) likewise.
     shell.deviceTools = app.$('devicesTools') || node('div');
-    shell.deviceTools.classList.add('page-heading-tools');
-    shell.heading.appendChild(node('div', { className: 'page-heading-actions', children: [shell.networkTools, shell.deviceTools, shell.create] }));
+    // One action each: the plugin manager, and the counts Diagnostics reads only on request.
+    shell.pluginTools = app.$('pluginsTools') || node('div');
+    shell.diagnosticsTools = app.$('diagnosticsTools') || node('div');
+    [shell.deviceTools, shell.pluginTools, shell.diagnosticsTools].forEach((tools) => tools.classList.add('page-heading-tools'));
+    shell.heading.appendChild(node('div', { className: 'page-heading-actions', children: [shell.networkTools, shell.deviceTools, shell.pluginTools, shell.diagnosticsTools, shell.create] }));
     shell.content.appendChild(shell.heading);
     Array.from(root.children).forEach((child) => {
       if (child === shell.sidebar || child === oldHeader) return;
@@ -442,8 +485,8 @@
   // The sidebar badge: a resource's rows, the plugins, and the devices the
   // router knows (devices.js keeps their count).
   function navCount(id, resource) {
-    if (resource) return (app.state[resource.state].data || []).length;
-    if (id === 'plugins') return (app.state.plugins.data || []).length;
+    if (resource) return unread(resource.state) ? null : (app.state[resource.state].data || []).length;
+    if (id === 'plugins') return app.listUnread(app.el.noPlugins) ? null : (app.state.plugins.data || []).length;
     if (id === 'devices') {
       const devices = app.state.devices;
       return devices && Number.isFinite(devices.count) ? devices.count : null;
@@ -451,24 +494,55 @@
     return null;
   }
 
+  // Every refresh comes through here, also between the press and the release
+  // of a click: the browser drops a click whose element was moved or rebuilt
+  // in between, so only what differs is written.
+  function setNavContent(button, title, count, failed) {
+    app.patchChildren(button, [
+      node('span', { className: 'nav-label', text: title }),
+      // A plugin that failed has no page, so this is all the sidebar shows of it.
+      failed.length ? node('span', { className: 'nav-alert', text: text('patchbay.nav.failed', { count: failed.length }), title: failed.map((plugin) => plugin.name || plugin.id).join(', ') }) : null,
+      count === null ? null : node('span', { className: 'nav-count', text: Number(count).toLocaleString() })
+    ]);
+  }
+
+  // A sidebar taller than its window shows the entry of the current page when
+  // a page opens, and when the plugins' pages come in above it; `place` counts
+  // the entries down to it. Any other refresh leaves the sidebar where it is.
+  function showCurrentEntry(tab, place) {
+    const opened = shell.navTab !== tab, pushed = place > shell.navPlace;
+    if (!opened) shell.navPlace = place;
+    if (!opened && !pushed) return;
+    const nav = shell.sidebar.querySelector('nav'), button = app.$('tab-' + tab + '-button');
+    const view = nav.getBoundingClientRect(), box = button && button.getBoundingClientRect();
+    // Behind the sign-in form nothing has a size yet.
+    if (!view.height || !box) return;
+    shell.navTab = tab;
+    shell.navPlace = place;
+    // Nothing moves away under the pointer: a second click would open the next page.
+    if ((box.top >= view.top && box.bottom <= view.bottom) || (opened ? button : nav).matches(':hover')) return;
+    // With the entry next to it, so that the list is seen to go on.
+    nav.scrollTop += box.top < view.top ? box.top - view.top - box.height : box.bottom - view.bottom + box.height;
+  }
+
   function renderNav() {
     const tab = app.state.activeTab || 'rules';
-    document.querySelectorAll('.tabs .tab').forEach((button) => {
+    const buttons = document.querySelectorAll('.tabs .tab');
+    const failed = (app.state.plugins.data || []).filter((plugin) => plugin.status === 'error');
+    buttons.forEach((button) => {
       const id = button.dataset.tab;
       const resource = configForTab(id);
       button.setAttribute('aria-current', id === tab ? 'page' : 'false');
-      if (!button.dataset.pageTitle || resource || !id.startsWith('plugin-')) {
-        button.dataset.pageTitle = resource ? text(resource.title) : ['plugins', 'diagnostics', 'devices'].includes(id) ? text('tab.' + id) : button.textContent;
-      }
+      // A plugin page's tab has its title from plugins.js.
+      if (!id.startsWith('plugin-')) button.dataset.pageTitle = text(resource ? resource.title : 'tab.' + id);
       if (resource) button.dataset.resourceColor = resource.color;
       if (id.startsWith('plugin-')) {
         const plugin = (app.state.plugins.data || []).find((item) => item.id === button.title);
         button.dataset.pluginStatus = plugin ? plugin.status : '';
       }
-      const count = navCount(id, resource);
-      button.replaceChildren(node('span', { className: 'nav-label', text: button.dataset.pageTitle }));
-      if (count !== null) button.appendChild(node('span', { className: 'nav-count', text: Number(count).toLocaleString() }));
+      setNavContent(button, button.dataset.pageTitle, navCount(id, resource), id === 'plugins' ? failed : []);
     });
+    showCurrentEntry(tab, Array.from(buttons).filter((button) => !button.hidden).findIndex((button) => button.dataset.tab === tab));
   }
   app.renderNavCounts = function renderNavCounts() { if (shell.heading) renderNav(); };
 
@@ -482,12 +556,12 @@
     const crumbs = [node('span', { text: text(groupKey(tab)) }), node('span', { className: 'breadcrumb-separator', text: '/' })];
     if (network) crumbs.push(node('span', { text: title }), node('span', { className: 'breadcrumb-separator', text: '/' }));
     crumbs.push(node('strong', { text: network ? network.name || network.bridge || '#' + network.id : title }));
-    shell.breadcrumb.replaceChildren(...crumbs);
-    app.$('pageTitle').textContent = network ? network.name || network.bridge || '#' + network.id : title;
+    app.patchChildren(shell.breadcrumb, crumbs);
+    app.setText(app.$('pageTitle'), network ? network.name || network.bridge || '#' + network.id : title);
     app.documentTitlePage = app.$('pageTitle').textContent;
     if (typeof app.updateDocumentTitle === 'function') app.updateDocumentTitle();
-    app.$('pageEyebrow').textContent = network ? title : text(groupKey(tab));
-    app.$('pageDescription').textContent = network ? [network.bridge, network.ipv4_cidr, network.ipv6_parent_prefix].filter(Boolean).join(' · ') : text('patchbay.desc.' + (cfg ? cfg.state : ['diagnostics', 'devices'].includes(tab) ? tab : 'plugins'));
+    app.setText(app.$('pageEyebrow'), network ? title : text(groupKey(tab)));
+    app.setText(app.$('pageDescription'), network ? [network.bridge, network.ipv4_cidr, network.ipv6_parent_prefix].filter(Boolean).join(' · ') : text('patchbay.desc.' + (cfg ? cfg.state : ['diagnostics', 'devices', 'settings'].includes(tab) ? tab : 'plugins')));
     app.$('pageDescription').classList.toggle('mono', !!network);
     shell.kpis.hidden = !!network;
     shell.heading.className = 'page-heading' + (cfg ? ' resource-' + cfg.color : '');
@@ -495,7 +569,9 @@
     shell.create.hidden = !cfg || (tab === 'managed-networks' && selectedNetworkID > 0);
     shell.networkTools.hidden = tab !== 'managed-networks' || selectedNetworkID > 0;
     shell.deviceTools.hidden = tab !== 'devices';
-    if (cfg) shell.create.textContent = text('patchbay.create.' + cfg.state);
+    shell.pluginTools.hidden = tab !== 'plugins';
+    shell.diagnosticsTools.hidden = tab !== 'diagnostics';
+    if (cfg) app.setText(shell.create, text('patchbay.create.' + cfg.state));
     renderNav();
     if (cfg) {
       renderKPIs(cfg);
@@ -504,12 +580,13 @@
     const caps = app.state.kernelRuntime && app.state.kernelRuntime.data && app.state.kernelRuntime.data.kernel_capabilities;
     const host = app.hostSummary || caps || {};
     const platform = [host.os, host.arch].filter(Boolean).join(' / ');
-    app.$('hostName').textContent = host.name || window.location.hostname || 'Veer';
+    shell.host.classList.toggle('is-unread', !app.hostAnswered || app.hostReached === false);
+    app.setText(app.$('hostName'), host.name || window.location.hostname || 'Veer');
     app.$('hostName').title = app.$('hostName').textContent;
-    app.$('hostPlatform').textContent = platform || '—';
-    app.$('hostKernel').textContent = host.kernel_release || '—';
+    app.setText(app.$('hostPlatform'), platform || '—');
+    app.setText(app.$('hostKernel'), host.kernel_release || '—');
     app.$('hostKernel').title = host.kernel_release || '';
-    app.$('hostUptime').textContent = Number.isFinite(host.uptime_seconds) ? text('patchbay.uptimeValue', { days: Math.floor(host.uptime_seconds / 86400), hours: Math.floor(host.uptime_seconds % 86400 / 3600) }) : '—';
+    app.setText(app.$('hostUptime'), Number.isFinite(host.uptime_seconds) ? text('patchbay.uptimeValue', { days: Math.floor(host.uptime_seconds / 86400), hours: Math.floor(host.uptime_seconds % 86400 / 3600) }) : '—');
     if (activeDrawer) updatePreview(activeDrawer);
   }
 
@@ -687,32 +764,46 @@
     cfg.preview.replaceChildren(routeNode(cfg, draft), node('p', { className: 'field-hint', text: text('patchbay.previewHint') }));
   }
 
-  function decorateTable(cfg) {
-    const table = app.$(cfg.state + 'Table');
-    const body = app.$(cfg.state + 'Body');
-    if (!table || !body) return;
-    table.classList.add('resource-table');
-    table.dataset.resource = cfg.state;
-    const oldHeader = table.querySelector('thead tr');
+  // The header of a resource table is built once; each drawing then writes
+  // its texts and the sort order.
+  const tableHeaders = {};
+  function buildTableHeader(cfg, table) {
     const select = cfg.state === 'rules' ? app.$('rulesSelectAll') : null;
-    const headers = [];
-    if (select) headers.push(node('th', { className: 'cell-select', children: [select] }));
+    const cells = [];
+    if (select) cells.push(node('th', { className: 'cell-select', children: [select] }));
     const sortKeys = { status: 'status', name: cfg.state === 'sites' ? 'domain' : cfg.state === 'managedNetworks' ? 'name' : cfg.state === 'egressNATs' ? 'parent_interface' : 'remark', route: cfg.state === 'sites' ? 'listen_ip' : ['managedNetworks', 'egressNATs', 'ipv6Assignments'].includes(cfg.state) ? 'id' : 'in_ip', protocol: 'protocol' };
-    ['status', 'name', 'route'].concat(cfg.stats ? ['traffic'] : [], ['protocol', 'actions']).forEach((key) => {
+    const columns = ['status', 'name', 'route'].concat(cfg.stats ? ['traffic'] : [], ['protocol', 'actions']).map((key) => {
       const th = node('th', { className: 'resource-' + key, attrs: { scope: 'col' } });
       const sort = sortKeys[key];
+      let button = null;
       if (sort) {
-        const state = app.state[cfg.state];
-        const button = node('button', { className: 'column-sort', text: text('patchbay.column.' + key) + (state.sortKey === sort ? (state.sortAsc ? ' ↑' : ' ↓') : ''), attrs: { type: 'button' }, dataset: { column: key } });
-        th.setAttribute('aria-sort', state.sortKey === sort ? (state.sortAsc ? 'ascending' : 'descending') : 'none');
-        button.addEventListener('click', () => { app.toggleSort(state, sort); app[cfg.render](); table.querySelector('[data-column="' + key + '"]').focus(); });
+        button = node('button', { className: 'column-sort', attrs: { type: 'button' }, dataset: { column: key } });
+        button.addEventListener('click', () => { app.toggleSort(app.state[cfg.state], sort); app[cfg.render](); button.focus(); });
         th.appendChild(button);
-      } else th.textContent = text('patchbay.column.' + key);
-      headers.push(th);
+      }
+      cells.push(th);
+      return { key, sort, th, button };
     });
-    oldHeader.replaceChildren(...headers);
+    table.classList.add('resource-table');
+    table.dataset.resource = cfg.state;
+    table.querySelector('thead tr').replaceChildren(...cells);
+    return columns;
+  }
+
+  function renderTableHeader(cfg, table) {
+    const state = app.state[cfg.state];
+    tableHeaders[cfg.state] = tableHeaders[cfg.state] || buildTableHeader(cfg, table);
+    tableHeaders[cfg.state].forEach(({ key, sort, th, button }) => {
+      const order = sort && state.sortKey === sort ? (state.sortAsc ? 'ascending' : 'descending') : 'none';
+      app.setText(button || th, text('patchbay.column.' + key) + (order === 'none' ? '' : order === 'ascending' ? ' ↑' : ' ↓'));
+      if (sort) th.setAttribute('aria-sort', order);
+    });
+  }
+
+  // Lays out the rows a table was given, before they go into the page.
+  function decorateRows(cfg, rows) {
     const byID = new Map((app.state[cfg.state].data || []).map((item) => [Number(item.id), item]));
-    Array.from(body.children).forEach((row) => {
+    rows.forEach((row) => {
       const cells = Array.from(row.children);
       const item = byID.get(Number(cells[cfg.idColumn] && cells[cfg.idColumn].textContent));
       if (!item) return;
@@ -724,24 +815,26 @@
       const status = cells[cells.length - 2];
       status.className = 'resource-status';
       status.dataset.label = text('patchbay.column.status');
+      // A network says what the figures above count it as, not only that it is switched on.
+      const networkStatus = { live: ['badge-running', 'status.running'], attention: ['badge-error', 'status.error'] }[state];
+      if (cfg.state === 'managedNetworks' && networkStatus) status.replaceChildren(app.createBadgeNode(networkStatus[0], text(networkStatus[1])));
       // Name cell: a fixed first line (name, id, tag) and at most one second line, the runtime
       // reason when there is one, otherwise a single line of detail tags. Rows never exceed two lines.
       const label = item.remark || item.name || item.domain || '';
       const title = cfg.state === 'managedNetworks'
-        ? node('button', { className: 'network-detail-link mono', text: item.name || item.bridge || '#' + item.id, attrs: { type: 'button', title: item.name || item.bridge || '#' + item.id } })
+        ? node('button', { className: 'network-detail-link mono', text: item.name || item.bridge || '#' + item.id, attrs: { type: 'button', title: item.name || item.bridge || '#' + item.id }, on: { click: () => openNetworkDetail(item.id) } })
         : node('strong', { className: 'mono', text: label || '#' + item.id, attrs: { title: label || '#' + item.id } });
-      if (cfg.state === 'managedNetworks') title.addEventListener('click', () => openNetworkDetail(item.id));
       const firstLine = node('div', { className: 'resource-name-line', children: [title] });
       if (label) firstLine.appendChild(node('span', { className: 'resource-id mono', text: '#' + item.id }));
       if (item.tag && typeof app.createTagBadgeNode === 'function') firstLine.appendChild(app.createTagBadgeNode(cfg.state, item.tag, app.state[cfg.state].filterTag === item.tag));
       const name = node('div', { className: 'resource-name-content', children: [firstLine] });
-      const reason = item.runtime_error || item.runtime_detail || item.ipv4_runtime_detail || item.ipv6_runtime_detail || item.fallback_reason || item.kernel_reason;
-      const meta = [item.domain && item.remark ? item.domain : '', item.out_source_ip || item.backend_source_ip ? text('form.outSourceIP') + ' ' + (item.out_source_ip || item.backend_source_ip) : '', item.transparent ? text('form.transparent') : '', item.nat_type || '', item.quic ? 'HTTP/3' : ''];
+      const reason = app.translateRuntimeReason(item.runtime_error) || item.runtime_detail || item.ipv4_runtime_detail || item.ipv6_runtime_detail || item.fallback_reason || item.kernel_reason;
+      const meta = [item.domain && item.remark ? item.domain : '', cfg.state !== 'egressNATs' && (item.out_source_ip || item.backend_source_ip) ? text('form.outSourceIP') + ' ' + (item.out_source_ip || item.backend_source_ip) : '', item.transparent ? text('form.transparent') : '', item.nat_type ? app.formatEgressNATNatType(item.nat_type) : '', item.quic ? 'HTTP/3' : ''];
       if (cfg.state === 'managedNetworks') {
         // Tags come from the network itself; the CIDR is already in the route, so it is not repeated.
         const children = Array.isArray(item.child_interfaces) ? item.child_interfaces.length : Number(item.child_interface_count) || 0;
         meta.push(text('managedNetwork.list.targets') + ' ' + children);
-        if (item.ipv4_enabled !== false && (item.ipv4_pool_start || item.ipv4_pool_end)) meta.push('DHCPv4');
+        if (item.ipv4_enabled !== false && item.ipv4_cidr) meta.push('DHCPv4');
         if (item.ipv6_enabled !== false) meta.push('IPv6 ' + (item.ipv6_assignment_mode === 'prefix_64' ? '/64' : '/128'));
         if (item.auto_egress_nat !== false && item.generated_egress_nat) meta.push(text('managedNetwork.form.autoEgressNAT'));
         if (item.remark) meta.push(item.remark);
@@ -771,9 +864,29 @@
         route.classList.toggle('is-flowing', flow.classList.contains('is-flowing'));
         output.push(app.createCell(flow, 'resource-traffic'));
       }
-      output.push(app.createCell(String(item.protocol || (cfg.state === 'sites' ? (item.quic ? 'HTTP · H3' : 'HTTP · TLS') : cfg.state === 'ipv6Assignments' ? 'IPv6' : 'IPv4 / IPv6')).toUpperCase(), 'resource-protocol'), actions);
+      const protocol = item.protocol ? String(item.protocol).toUpperCase()
+        : cfg.state === 'sites' ? (item.quic ? 'HTTP · H3' : 'HTTP · TLS')
+          : cfg.state === 'ipv6Assignments' ? 'IPv6'
+            : [item.ipv4_enabled !== false && 'IPv4', item.ipv6_enabled !== false && 'IPv6'].filter(Boolean).join(' / ');
+      output.push(app.createCell(protocol, 'resource-protocol'), actions);
       row.replaceChildren(...output);
     });
+  }
+
+  // On a phone a row is a card without the table's header: each cell brings its column's name.
+  function labelCells(body, rows) {
+    const table = body && body.closest('table');
+    const heads = table && table.tHead ? Array.from(table.tHead.rows[0].cells) : [];
+    rows.forEach((row) => Array.from(row.children).forEach((cell, index) => {
+      const label = heads[index] ? heads[index].textContent.trim() : '';
+      if (label) cell.dataset.label = label;
+    }));
+  }
+
+  function decorateTable(cfg) {
+    const table = app.$(cfg.state + 'Table');
+    if (!table) return;
+    renderTableHeader(cfg, table);
     renderChips(cfg);
     if (cfg.state === 'managedNetworks' && selectedNetworkID) renderNetworkDetail();
     renderShell();
@@ -817,22 +930,25 @@
   function renderNetworkDetail() {
     const item = (app.state.managedNetworks.data || []).find((entry) => Number(entry.id) === selectedNetworkID);
     if (!item) { selectedNetworkID = 0; shell.networkDetail.hidden = true; shell.networkList.hidden = false; renderShell(); return; }
-    shell.networkTitle.textContent = item.name || item.bridge || '#' + item.id;
-    shell.networkTabs.replaceChildren(...['overview', 'leases', 'devices'].map((key, index) => {
-      const button = node('button', { text: text('patchbay.network.' + key), attrs: { type: 'button', role: 'tab', id: 'networkDetail-tab-' + key, 'aria-controls': 'networkDetail-' + key, 'aria-selected': String(networkSubview === key), tabindex: networkSubview === key ? '0' : '-1' } });
-      button.addEventListener('click', () => { networkSubview = key; renderNetworkDetail(); app.$('networkDetail-tab-' + key).focus(); });
-      button.addEventListener('keydown', (event) => {
-        if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
-        event.preventDefault(); networkSubview = ['overview', 'leases', 'devices'][(index + (event.key === 'ArrowRight' ? 1 : 2)) % 3]; renderNetworkDetail(); app.$('networkDetail-tab-' + networkSubview).focus();
-      });
-      return button;
-    }));
+    app.setText(shell.networkTitle, item.name || item.bridge || '#' + item.id);
+    const show = (key) => { networkSubview = key; renderNetworkDetail(); app.$('networkDetail-tab-' + key).focus(); };
+    app.patchChildren(shell.networkTabs, ['overview', 'leases', 'devices'].map((key, index, keys) => node('button', {
+      text: text('patchbay.network.' + key),
+      attrs: { type: 'button', role: 'tab', id: 'networkDetail-tab-' + key, 'aria-controls': 'networkDetail-' + key, 'aria-selected': String(networkSubview === key), tabindex: networkSubview === key ? '0' : '-1' },
+      on: {
+        click: () => show(key),
+        keydown: (event) => {
+          if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
+          event.preventDefault();
+          show(keys[(index + (event.key === 'ArrowRight' ? 1 : 2)) % 3]);
+        }
+      }
+    })));
     [shell.networkOverview, shell.leaseList, shell.deviceList].forEach((panel, index) => { const key = ['overview', 'leases', 'devices'][index]; panel.hidden = networkSubview !== key; panel.setAttribute('aria-labelledby', 'networkDetail-tab-' + key); });
-    shell.networkOverview.replaceChildren(routeNode(configs[3], item));
     const fields = [['form.remark', item.remark], ['managedNetwork.form.bridge', item.bridge], ['patchbay.network.ipv4', item.ipv4_cidr], ['patchbay.network.ipv6', item.ipv6_parent_prefix], ['patchbay.network.devices', (item.child_interfaces || []).join(', ')]];
     const list = node('dl', { className: 'network-facts' });
     fields.forEach(([key, value]) => { if (value) list.append(node('dt', { text: text(key) }), node('dd', { className: 'mono', text: value })); });
-    shell.networkOverview.appendChild(list);
+    app.patchChildren(shell.networkOverview, [routeNode(configs[3], item), list]);
   }
 
   function renderChips(cfg) {
@@ -843,11 +959,14 @@
     if (!chips) { chips = node('div', { className: 'status-chips', attrs: { 'aria-label': text('patchbay.filterStatus') }, dataset: { i18nAriaLabel: 'patchbay.filterStatus' } }); toolbar.appendChild(chips); }
     const state = app.state[cfg.state];
     const rows = state.data || [];
-    chips.replaceChildren(...['all', 'live', 'attention', 'off'].map((key) => {
+    app.patchChildren(chips, ['all', 'live', 'attention', 'off'].map((key) => {
       const count = key === 'all' ? rows.length : rows.filter((item) => tone(item) === key).length;
-      const button = node('button', { className: 'status-chip', attrs: { type: 'button', 'aria-pressed': String((state.statusFilter || 'all') === key) }, children: [node('span', { text: text('patchbay.status.' + key) }), node('span', { className: 'mono', text: String(count) })] });
-      button.addEventListener('click', () => { state.statusFilter = key; state.page = 1; app[cfg.render](); });
-      return button;
+      return node('button', {
+        className: 'status-chip',
+        attrs: { type: 'button', 'aria-pressed': String((state.statusFilter || 'all') === key) },
+        children: [node('span', { text: text('patchbay.status.' + key) }), node('span', { className: 'mono', text: unread(cfg.state) ? '—' : String(count) })],
+        on: { click: () => { state.statusFilter = key; state.page = 1; app[cfg.render](); } }
+      });
     }));
   }
 
@@ -884,7 +1003,7 @@
       const title = button.dataset.pageTitle || button.textContent;
       commands.push({ title, detail: text('patchbay.goToPage'), run: () => app.activateTab(button.dataset.tab) });
     });
-    configs.forEach((cfg) => {
+    configs.filter((cfg) => app.hasPart(cfg.tab)).forEach((cfg) => {
       commands.push({ title: text('patchbay.create.' + cfg.state), detail: text(cfg.title), run: () => { app.activateTab(cfg.tab); startCreate(cfg); } });
       (app.state[cfg.state].data || []).forEach((item) => {
         const title = item.remark || item.name || item.domain || '#' + item.id;
@@ -950,6 +1069,13 @@
   app.hasActiveFilters = (state) => originalHasFilters(state) || !!(state && state.statusFilter && state.statusFilter !== 'all');
   wrap('resetTableView', (key) => { if (app.state[key]) app.state[key].statusFilter = 'all'; });
   configs.forEach((cfg) => wrap(cfg.render, () => decorateTable(cfg)));
+  const originalRows = app.renderRows;
+  app.renderRows = function (table, body, rows) {
+    const cfg = configs.find((entry) => entry.state === table);
+    if (cfg) decorateRows(cfg, rows);
+    else labelCells(body, rows);
+    originalRows(table, body, rows);
+  };
   wrap('renderOverview', renderShell);
   wrap('renderRulesToolbar', () => {
     const selected = app.getRuleSelection().size;
@@ -963,25 +1089,16 @@
       cancel.addEventListener('click', () => { app.clearRuleSelection(); app.renderRulesTable(); });
       toolbar.appendChild(cancel);
     }
-    cancel.textContent = text('patchbay.clearSelection');
+    app.setText(cancel, text('patchbay.clearSelection'));
     cancel.hidden = selected === 0;
   });
   wrap('refreshLocalizedUI', () => {
     renderSettings();
     if (typeof app.renderManagedNetworkRuntimeStatusButton === 'function' && app.state.managedNetworkRuntimeReloadStatus) app.renderManagedNetworkRuntimeStatusButton();
-    document.querySelectorAll('.tabs .tab').forEach((button) => { delete button.dataset.pageTitle; });
     renderShell();
     if (selectedNetworkID) renderNetworkDetail();
   });
   wrap('applyTheme', renderSettings);
-  // The runtime "button" only reveals details on hover/focus, so it reads as a status line:
-  // a tone dot, a "Runtime" label and the current state; the detail popover stays on the element.
-  wrap('renderManagedNetworkRuntimeStatusButton', () => {
-    const button = app.el.managedNetworkRuntimeStatusBtn;
-    if (!button) return;
-    const value = button.textContent;
-    button.replaceChildren(node('span', { className: 'runtime-status-label', text: text('patchbay.runtime') }), node('span', { className: 'runtime-status-value', text: value }));
-  });
   const originalActivate = app.activateTab;
   app.activateTab = function (target, options) {
     if (!/^[a-z0-9_-]+$/.test(target || '')) return;
@@ -992,6 +1109,8 @@
     originalActivate(target, options);
     if (app.state.activeTab !== target || !app.$('tab-' + target)) return;
     setSidebar(false);
+    // A page someone opened meanwhile wins over the one that was waited for.
+    if (!options || options.persist !== false) pendingHash = '';
     if (!pendingHash || pendingHash === target) { pendingHash = ''; writeHash(target, options && options.persist === false); }
     renderShell();
   };
@@ -1003,19 +1122,22 @@
     openDrawer(cfg, field);
   };
   wrap('renderPluginsTable', () => {
+    if (app.state.plugins.catalog) app.clearStoppedPluginFailures(app.state.plugins.data);
     const group = document.querySelector('.nav-group-runtime');
+    // A new page's tab goes above this group; the others are there already.
     document.querySelectorAll('.plugin-page-tab').forEach((button) => {
-      button.dataset.pageTitle = button.textContent;
-      if (group && group.parentNode === button.parentNode) group.parentNode.insertBefore(button, group);
+      const misplaced = group && group.parentNode === button.parentNode && (group.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING);
+      if (misplaced) group.parentNode.insertBefore(button, group);
     });
-    if (pendingHash && app.$('tab-' + pendingHash)) app.activateTab(pendingHash, { persist: false });
-    else if (pendingHash && app.state.plugins.catalog) { pendingHash = ''; app.activateTab('plugins', { persist: false }); }
+    if (pendingHash && app.$('tab-' + pendingHash)) app.activateTab(pendingHash, { persist: false, remember: !pendingStart });
+    else if (pendingHash && app.state.plugins.catalog) { pendingHash = ''; app.activateTab(pendingStart ? 'rules' : 'plugins', { persist: false }); }
     renderShell();
+    if (app.state.activeTab === 'settings') app.renderSettings();
   });
   wrap('showTokenModal', () => { closeDrawer(); if (shell.command) closeCommand(); closeThemeMenu(false); setSidebar(false); });
   window.addEventListener('hashchange', () => {
     const tab = tabFromHash();
-    if (tab && app.$('tab-' + tab)) app.activateTab(tab, { persist: false });
+    if (tab && app.$('tab-' + tab)) app.activateTab(tab, { persist: false, remember: true });
     else { pendingHash = ''; app.activateTab('rules', { persist: false }); }
   });
   window.addEventListener('resize', () => {
@@ -1051,8 +1173,11 @@
     }
   });
   const requested = tabFromHash();
-  if (requested && (configForTab(requested) || ['diagnostics', 'plugins', 'devices'].includes(requested))) app.state.activeTab = requested;
-  else if (requested.startsWith('plugin-')) { pendingHash = requested; app.state.activeTab = 'plugins'; }
+  if (requested && (configForTab(requested) || ['diagnostics', 'plugins', 'devices', 'settings'].includes(requested))) {
+    app.state.activeTab = requested;
+    app.rememberTab(requested);
+  } else if (requested.startsWith('plugin-')) { pendingHash = requested; app.state.activeTab = 'plugins'; }
+  else if (app.state.activeTab.startsWith('plugin-')) { pendingHash = app.state.activeTab; pendingStart = true; app.state.activeTab = 'plugins'; }
   else if (!app.$('tab-' + app.state.activeTab)) app.state.activeTab = 'rules';
   app.patchbay = { configs, tone, routeParts, openDrawer, requestCloseDrawer, activeDrawer: () => activeDrawer };
 })();

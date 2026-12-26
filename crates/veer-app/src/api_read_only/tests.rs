@@ -6,7 +6,7 @@ use std::sync::Arc;
 use veer_gocompat::json;
 
 use super::*;
-use crate::api::{build_api_handlers, build_api_mux, ApiHandlers};
+use crate::api::{build_api_handlers, build_api_mux, ApiDeps, ApiHandlers};
 use crate::db::test_support::{open_test_db, TempDir, TestDb};
 use crate::gohttp::server::UnixPeer;
 use crate::gohttp::{BoxHandler, Request, ResponseWriter};
@@ -60,7 +60,7 @@ impl Fixture {
     fn with(configure: impl FnOnce(&std::path::Path), plugins: bool) -> Fixture {
         let dir = TempDir::new();
         configure(&dir.0);
-        let mut cfg = Config { web_bind: "127.0.0.1".into(), web_port: 8080, web_token: TOKEN.into(), ..Default::default() };
+        let mut cfg = Config { web_bind: "127.0.0.1".into(), web_port: 8080, api_key: TOKEN.into(), ..Default::default() };
         if plugins {
             cfg = plugins_enabled_test_config(Config { plugins_dir: dir.0.to_string_lossy().into_owned(), ..cfg });
         }
@@ -75,7 +75,7 @@ impl Fixture {
         };
         let mode = ReadOnlyMode::in_dir(&dir.0.to_string_lossy());
         let auth = Arc::new(new_web_auth(Arc::clone(&cfg), Some(db.db.clone()), None, WebAuthOptions::default()));
-        let handlers = build_api_handlers(cfg, Some(db.db.clone()), Some(Arc::clone(&pm)), auth, Some(Arc::clone(&mode)));
+        let handlers = build_api_handlers(cfg, Some(db.db.clone()), Some(Arc::clone(&pm)), auth, Some(Arc::clone(&mode)), None);
         Fixture { _dir: dir, mode, handlers, pm: plugins.then_some(pm), _db: db }
     }
 
@@ -225,7 +225,7 @@ fn read_only_mode_refuses_writes_over_tcp_and_says_so() {
     let rec = f.tcp("GET", "/api/rules", "");
     assert_eq!(rec.code(), 200, "{}", rec.body_string());
     assert_eq!(rec.result_header().get(READ_ONLY_HEADER), "1");
-    for (method, path) in [("POST", "/api/rules"), ("PUT", "/api/rules"), ("DELETE", "/api/rules?id=1"), ("POST", "/api/rules/toggle?id=1"), ("POST", "/api/dataplane/flows/evict"), ("PUT", "/api/plugins/state"), ("PUT", "/api/devices/aa:bb:cc:dd:ee:01/policy"), ("DELETE", "/api/devices/192.168.1.50/policy"), ("DELETE", "/api/devices/aa:bb:cc:dd:ee:01"), ("POST", "/api/devices/cleanup"), ("PUT", "/api/devices/settings")] {
+    for (method, path) in [("POST", "/api/rules"), ("PUT", "/api/rules"), ("DELETE", "/api/rules?id=1"), ("POST", "/api/rules/toggle?id=1"), ("POST", "/api/dataplane/flows/evict"), ("PUT", "/api/plugins/state"), ("PUT", "/api/devices/aa:bb:cc:dd:ee:01/policy"), ("DELETE", "/api/devices/192.168.1.50/policy"), ("PUT", "/api/devices/aa:bb:cc:dd:ee:01/name"), ("DELETE", "/api/devices/aa:bb:cc:dd:ee:01"), ("POST", "/api/devices/cleanup"), ("PUT", "/api/devices/settings")] {
         let rec = f.tcp(method, path, "{}");
         assert!(is_refusal(&rec), "{method} {path}: {} {}", rec.code(), rec.body_string());
         assert_eq!(rec.result_header().get(READ_ONLY_HEADER), "1");
@@ -233,6 +233,9 @@ fn read_only_mode_refuses_writes_over_tcp_and_says_so() {
     }
     // Validation changes nothing.
     assert_ne!(f.tcp("POST", "/api/rules/validate", "{}").code(), 423);
+    // Neither does watching packet drops.
+    assert_ne!(f.tcp("POST", "/api/diagnostics/drops", r#"{"seconds":1}"#).code(), 423);
+    assert_ne!(f.tcp("DELETE", "/api/diagnostics/drops", "").code(), 423);
     assert_eq!(f.tcp("GET", "/api/devices", "").code(), 200, "reads go on");
     assert_ne!(f.tcp("GET", "/api/devices/settings", "").code(), 423, "the cleanup setting is a read");
     assert_eq!(f.tcp("GET", "/api/kernel/memory", "").code(), 200, "the kernel memory view is a read");
@@ -284,13 +287,13 @@ fn the_local_socket_serves_root_and_is_never_read_only() {
 }
 
 #[test]
-fn the_local_socket_passes_the_plugin_admin_checks() {
+fn the_local_socket_passes_the_install_gate() {
     let f = Fixture::new();
-    // No plugin administrator token is configured: over TCP the package
-    // routes are closed, on the socket they are root's.
+    // Over TCP the package routes are closed, on the socket they are root's
+    // (veer plugin install).
     let tcp = f.tcp("GET", "/api/plugin-trust", "");
     let local = serve(&f.handlers.local, local_request("GET", "/api/plugin-trust", "", 0));
-    assert_ne!(local.code(), tcp.code(), "tcp {} {} local {} {}", tcp.code(), tcp.body_string(), local.code(), local.body_string());
+    assert!(tcp.code() == 403 && tcp.body_string().contains("veer plugin install"), "{} {}", tcp.code(), tcp.body_string());
     assert!(local.code() < 400, "{} {}", local.code(), local.body_string());
 }
 
@@ -363,19 +366,20 @@ fn an_action_read_only_field_is_checked_by_the_manifest() {
 fn every_route_has_been_reviewed_for_read_only_mode() {
     let cfg = Arc::new(Config::default());
     let auth = Arc::new(new_web_auth(Arc::clone(&cfg), None, None, WebAuthOptions::default()));
-    let patterns = build_api_mux(cfg, None, None, &auth).patterns();
+    let patterns = build_api_mux(ApiDeps { cfg, db: None, pm: None, settings: None, auth: None }, &auth).patterns();
     let want: &[&str] = REVIEWED_ROUTES;
     if patterns != want {
         panic!("the API routes changed; review the new ones for read-only mode and update REVIEWED_ROUTES:\n{patterns:#?}");
     }
 }
 
-const REVIEWED_ROUTES: &[&str] = &[
+pub(crate) const REVIEWED_ROUTES: &[&str] = &[
     "/api/auth/session",
     "/api/auth/login",
     "/api/auth/logout",
     "/healthz",
     "/readyz",
+    "/api/settings/",
     "/metrics",
     "/debug/pprof/",
     "/debug/pprof/cmdline",
@@ -425,13 +429,10 @@ const REVIEWED_ROUTES: &[&str] = &[
     "/api/rules/validate",
     "/api/rules/batch",
     "/api/rules",
-    "/api/sites",
     "/api/ranges",
     "/api/egress-nats",
     "/api/rules/toggle",
-    "/api/sites/toggle",
     "/api/rules/enabled",
-    "/api/sites/enabled",
     "/api/ranges/toggle",
     "/api/egress-nats/toggle",
     "/api/workers",
@@ -441,11 +442,16 @@ const REVIEWED_ROUTES: &[&str] = &[
     "/api/rules/stats",
     "/api/ranges/stats",
     "/api/egress-nats/stats",
+    "/api/sites",
+    "/api/sites/toggle",
+    "/api/sites/enabled",
     "/api/sites/stats",
     "/api/stats/current-conns",
     "/api/egress-targets",
     "/api/dataplane/accounting",
+    "/api/dataplane/latency",
     "/api/dataplane/flows/evict",
+    "/api/diagnostics/drops",
     "/api/devices",
     "/api/devices/",
 ];

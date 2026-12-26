@@ -34,7 +34,9 @@ pub const VEER_USAGE: &str = r#"Usage:
   veer kfuncs <command>    optional kernel helper module status and rebuild
   veer hot-restart check   tell whether the next hot restart keeps kernel NAT state
   veer tls <command>       panel certificate fingerprint and renewal
-  veer token <command>     keep panel tokens as SHA-256 only, or issue new ones
+  veer token <command>     the API key as SHA-256 only or renewed, and read-only keys
+  veer config check        find misspelled and ineffective settings in config.json
+  veer backup <command>    full backup and restore of this installation
   veer version [--json]    show build information
   veer help                show this help
 
@@ -45,6 +47,7 @@ With the daemon running (as root, through its local API socket):
   veer plugin list|show|enable|disable|action|logs|records <...>
   veer show <what>         interfaces, workers, runtime, stats, egress targets
   veer flows evict <...>   end matching active flows
+  veer drops [--seconds N] list the packets the kernel drops, and why
   veer api [METHOD] PATH   call any API route
 
 Run "veer <command> help" for command details.
@@ -145,6 +148,7 @@ pub fn veer_build_info(stamp: &BuildStamp) -> VeerBuildInformation {
     info.revision = stamp.revision.clone();
     info.modified = stamp.modified;
     info.commit_time = stamp.commit_time.clone();
+    info.edition = crate::edition::summary();
     info
 }
 
@@ -166,9 +170,8 @@ pub fn release_version_pattern_matches(s: &str) -> bool {
     }
 }
 
-/// Go `writeVeerBuildInfo`, with the `rust:` line of docs/RIIR.md §5.1
-/// where Go printed `go:`.
-pub fn write_veer_build_info(w: &mut dyn Write, info: &VeerBuildInformation) {
+/// The commit in 12 digits, `-dirty` when the tree had changes.
+pub fn short_revision(info: &VeerBuildInformation) -> String {
     let mut revision = info.revision.clone();
     if revision.len() > 12 {
         revision = String::from_utf8_lossy(&revision.as_bytes()[..12]).into_owned();
@@ -176,15 +179,32 @@ pub fn write_veer_build_info(w: &mut dyn Write, info: &VeerBuildInformation) {
     if !revision.is_empty() && info.modified {
         revision.push_str("-dirty");
     }
-    let label = if release_version_pattern_matches(&info.module_version) {
+    revision
+}
+
+/// Whether a build is of a release (`v1.2.3`).
+pub fn is_release_build(info: &VeerBuildInformation) -> bool {
+    release_version_pattern_matches(&info.module_version)
+}
+
+/// What to call a build: its release, else its commit.
+pub fn veer_version_label(info: &VeerBuildInformation) -> String {
+    let revision = short_revision(info);
+    if is_release_build(info) {
         info.module_version.clone()
     } else if !revision.is_empty() {
-        revision.clone()
+        revision
     } else if !info.module_version.is_empty() {
         info.module_version.clone()
     } else {
         "devel".to_string()
-    };
+    }
+}
+
+/// Go `writeVeerBuildInfo`, with the `rust:` line of docs/RIIR.md §5.1
+/// where Go printed `go:`.
+pub fn write_veer_build_info(w: &mut dyn Write, info: &VeerBuildInformation) {
+    let (revision, label) = (short_revision(info), veer_version_label(info));
     let mut out = format!("veer {label}\n");
     if !revision.is_empty() && label != revision {
         out.push_str(&format!("  revision:       {revision}\n"));
@@ -198,6 +218,9 @@ pub fn write_veer_build_info(w: &mut dyn Write, info: &VeerBuildInformation) {
     out.push_str(&format!("  rust:           {} {}\n", info.go_version, info.platform));
     let helper = if info.kernel_helper { "yes (veer kfuncs status)" } else { "no" };
     out.push_str(&format!("  kernel helper:  {helper}\n"));
+    if !info.edition.is_empty() {
+        out.push_str(&format!("  edition:        {}\n", info.edition));
+    }
     let _ = w.write_all(out.as_bytes());
 }
 

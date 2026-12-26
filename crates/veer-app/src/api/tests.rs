@@ -8,13 +8,13 @@ use veer_gocompat::json::{self, GoValue};
 use veer_gocompat::time::GoTime;
 
 use super::*;
-use crate::dataplane::{RuleDataplanePlan, RULE_ENGINE_KERNEL, RULE_ENGINE_USERSPACE};
+use crate::dataplane::{RuleDataplanePlan, RULE_ENGINE_FALLBACK, RULE_ENGINE_KERNEL};
 use crate::db::test_support::{open_test_db, TempDir};
 use crate::kernel_runtime::KERNEL_ENGINE_TC;
 use crate::procmgr::{ProcessManager, WorkerInfo};
 
 fn cfg(token: &str) -> Arc<Config> {
-    Arc::new(Config { web_bind: "127.0.0.1".into(), web_port: 8080, web_token: token.into(), ..Default::default() })
+    Arc::new(Config { web_bind: "127.0.0.1".into(), web_port: 8080, api_key: token.into(), ..Default::default() })
 }
 
 fn serve(handler: &BoxHandler, mut req: Request) -> ResponseWriter {
@@ -59,6 +59,18 @@ fn api_bind_exposes_remote_clients_matches_go() {
     ] {
         assert_eq!(api_bind_exposes_remote_clients(Some(&cfg)), want, "{name}");
     }
+}
+
+/// A host name is what it stands for. "127.1" is no address to Go, and the
+/// resolver of Unix finds 127.0.0.1 for it without asking anyone.
+#[test]
+fn a_name_of_this_host_alone_reaches_no_other() {
+    let reaches = |bind: &str| panel_reaches_remote_clients(&Config { web_bind: bind.into(), ..Default::default() });
+    assert!(api_bind_exposes_remote_clients(Some(&Config { web_bind: "127.1".into(), ..Default::default() })));
+    #[cfg(unix)]
+    assert!(!reaches("127.1"));
+    assert_eq!(["localhost", "127.0.0.1", "::1", ""].map(reaches), [false; 4]);
+    assert_eq!(["0.0.0.0", "::", "192.0.2.10", "no such host"].map(reaches), [true; 4]);
 }
 
 // TestBuildAPIHandlerRateLimitsInvalidBearerTokens.
@@ -247,7 +259,7 @@ fn build_api_handler_readyz_rejects_unavailable_egress_nat() {
             7,
             RuleDataplanePlan {
                 kernel_eligible: true,
-                effective_engine: RULE_ENGINE_USERSPACE.into(),
+                effective_engine: RULE_ENGINE_FALLBACK.into(),
                 fallback_reason: "tc map ABI mismatch".into(),
                 ..Default::default()
             },
@@ -270,7 +282,7 @@ fn build_api_handler_readyz_rejects_unavailable_egress_nat() {
         st.plans.enabled_egress_nats.remove(&7);
         st.plans
             .egress_nat_plans
-            .insert(7, RuleDataplanePlan { effective_engine: RULE_ENGINE_USERSPACE.into(), fallback_reason: "disabled".into(), ..Default::default() });
+            .insert(7, RuleDataplanePlan { effective_engine: RULE_ENGINE_FALLBACK.into(), fallback_reason: "disabled".into(), ..Default::default() });
         st.kernel.kernel_egress_nats.remove(&7);
         st.kernel.kernel_egress_nat_engines.remove(&7);
     }
@@ -311,7 +323,7 @@ fn build_api_handler_can_disable_static_web_ui_only() {
     let cfg = Arc::new(Config {
         web_bind: "127.0.0.1".into(),
         web_port: 8080,
-        web_token: "test-token".into(),
+        api_key: "test-token".into(),
         web_ui_enabled_setting: Some(Box::new(false)),
         ..Default::default()
     });
@@ -326,6 +338,7 @@ fn build_api_handler_can_disable_static_web_ui_only() {
 
 // TestStartAPIReportsBindFailure.
 #[test]
+#[cfg_attr(not(feature = "net-api"), ignore = "this build has no network API (edition::NET_API)")]
 fn start_api_reports_bind_failure() {
     // startAPI keeps its state (session key, certificate) in its base
     // directory (Go's test chdirs to a temporary one).
@@ -335,8 +348,9 @@ fn start_api_reports_bind_failure() {
     let db = open_test_db();
     let ln = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = ln.local_addr().unwrap().port() as i64;
-    let cfg = Arc::new(Config { web_bind: "127.0.0.1".into(), web_port: port, web_token: "test-token".into(), ..Default::default() });
-    match start_api_in(cfg, Some(db.db.clone()), Some(Arc::new(ProcessManager::bare())), &dir.0.to_string_lossy()) {
+    let cfg = Arc::new(Config { web_bind: "127.0.0.1".into(), web_port: port, api_key: "test-token".into(), ..Default::default() });
+    let host = ApiHost { base_dir: dir.0.to_string_lossy().into_owned(), config_path: "config.json".into(), ..Default::default() };
+    match start_api(cfg, Some(db.db.clone()), Some(Arc::new(ProcessManager::bare())), host) {
         Ok(server) => {
             server.close();
             panic!("startAPI() error = nil, want bind failure for port {port}");
@@ -348,7 +362,7 @@ fn start_api_reports_bind_failure() {
 #[test]
 fn route_table_auth_and_method_order() {
     let db = open_test_db();
-    let cfg = Arc::new(Config { web_token: "tok".into(), plugin_admin_token: "admin-tok".into(), ..Default::default() });
+    let cfg = Arc::new(Config { api_key: "tok".into(), ..Default::default() });
     let handler = build_api_handler(Arc::clone(&cfg), Some(db.db.clone()), Some(Arc::new(ProcessManager::bare())));
     let call = |method: &str, path: &str, headers: &[(&str, &str)]| {
         let mut r = Request::new(method, path, Vec::new());
@@ -374,21 +388,17 @@ fn route_table_auth_and_method_order() {
     assert_eq!((rec.code(), rec.body_string().as_str()), (200, "[]
 "));
     assert_eq!(rec.result_header().get("Content-Type"), "application/json");
-    // Plugin admin before the method; the install gate before both.
+    // The install gate answers before the handler.
     let rec = call("POST", "/api/plugin-packages/stage", &[bearer]);
     assert_eq!(rec.code(), 403, "{}", rec.body_string());
-    assert_eq!(rec.body_string(), "{\"error\":\"remote plugin installation is disabled; configure plugins_remote_install_enabled locally and restart Veer\"}\n");
-    // GET under /api/plugin-packages/ stays readable: the admin check answers.
-    let rec = call("GET", "/api/plugin-packages/stage", &[bearer]);
-    assert_eq!(rec.body_string(), "{\"error\":\"plugin administrator authorization is required\"}\n");
-    let rec = call("POST", "/api/plugin-event-dead-letters/retry", &[bearer]);
-    assert_eq!(rec.body_string(), "{\"error\":\"plugin administrator authorization is required\"}\n");
-    // With the admin token the handler's own method check answers.
-    let rec = call("GET", "/api/plugin-event-dead-letters/retry", &[bearer, ("X-Veer-Plugin-Admin", "admin-tok")]);
+    assert_eq!(rec.body_string(), format!("{{\"error\":\"{}\"}}\n", crate::api_plugin_install_policy::PLUGIN_INSTALL_ON_HOST));
+    // The API key is all plugin administration takes: the handler's own
+    // method check answers.
+    let rec = call("GET", "/api/plugin-event-dead-letters/retry", &[bearer]);
     assert_eq!((rec.code(), rec.body_string().as_str()), (405, "method not allowed
 "));
-    let rec = call("GET", "/api/plugin-admin/status", &[bearer, ("X-Veer-Plugin-Admin", "admin-tok")]);
-    assert_eq!(rec.body_string(), "{\"authorized\":true,\"configured\":true,\"exec_enabled\":true,\"remote_install_enabled\":false}\n");
+    let rec = call("GET", "/api/plugin-admin/status", &[bearer]);
+    assert_eq!(rec.body_string(), "{\"exec_enabled\":true,\"remote_install_enabled\":false}\n");
     // /api/plugins/ subtree: auth without the JSON preset headers.
     let rec = call("GET", "/api/plugins/x/assets/a.js", &[]);
     assert_eq!((rec.code(), rec.result_header().get("Cache-Control")), (401, "no-store"));
@@ -396,24 +406,15 @@ fn route_table_auth_and_method_order() {
     assert_eq!((rec.code(), rec.body_string().as_str()), (404, "404 page not found
 "), "an unknown plugin's asset");
     assert_eq!(rec.result_header().get("Cache-Control"), "");
-    let no_admin = build_api_handler(Arc::new(Config { web_token: "tok".into(), ..Default::default() }), Some(db.db.clone()), None);
-    let mut r = Request::new("POST", "/api/plugin-event-dead-letters/discard", Vec::new());
-    r.header.set("Authorization", "Bearer tok");
-    let rec = serve(&no_admin, r);
-    assert_eq!(rec.body_string(), "{\"error\":\"plugin administration API is disabled; configure plugin_admin_token\"}\n");
 }
 
-// A config that keeps only the SHA-256 of its tokens authorizes the same
-// requests; the stored hashes are not tokens.
+// A config that keeps only the SHA-256 of its API key authorizes the same
+// requests; the stored hash is not a key.
 #[test]
-fn hashed_tokens_authorize_api_and_plugin_admin_requests() {
+fn a_hashed_api_key_authorizes_requests() {
     use crate::management_token::management_token_sha256_hex;
     let db = open_test_db();
-    let cfg = Arc::new(Config {
-        web_token_sha256: management_token_sha256_hex("tok"),
-        plugin_admin_token_sha256: management_token_sha256_hex("admin-tok"),
-        ..Default::default()
-    });
+    let cfg = Arc::new(Config { api_key_sha256: management_token_sha256_hex("tok"), ..Default::default() });
     let handler = build_api_handler(Arc::clone(&cfg), Some(db.db.clone()), Some(Arc::new(ProcessManager::bare())));
     let call = |path: &str, headers: &[(&str, &str)]| {
         let mut r = Request::new("GET", path, Vec::new());
@@ -424,17 +425,48 @@ fn hashed_tokens_authorize_api_and_plugin_admin_requests() {
         serve(&handler, r)
     };
     assert_eq!(call("/api/rules", &[("Authorization", "Bearer tok")]).code(), 200);
-    assert_eq!(call("/api/rules", &[("Authorization", &format!("Bearer {}", cfg.web_token_sha256))]).code(), 401);
+    assert_eq!(call("/api/rules", &[("Authorization", &format!("Bearer {}", cfg.api_key_sha256))]).code(), 401);
     assert_eq!(call("/api/rules", &[]).code(), 401);
-    let rec = call("/api/plugin-admin/status", &[("Authorization", "Bearer tok"), ("X-Veer-Plugin-Admin", "admin-tok")]);
-    assert_eq!(rec.body_string(), "{\"authorized\":true,\"configured\":true,\"exec_enabled\":true,\"remote_install_enabled\":false}
-");
-    let hash = cfg.plugin_admin_token_sha256.clone();
-    let rec = call("/api/plugin-admin/status", &[("Authorization", "Bearer tok"), ("X-Veer-Plugin-Admin", &hash)]);
-    assert_eq!(rec.body_string(), "{\"authorized\":false,\"configured\":true,\"exec_enabled\":true,\"remote_install_enabled\":false}
-");
+    // A config with the key under its former name, as loaded.
+    let legacy = crate::config::load_config_data(format!(r#"{{"web_token_sha256":"{}"}}"#, management_token_sha256_hex("tok")).as_bytes()).unwrap();
+    let handler = build_api_handler(Arc::new(legacy), Some(db.db.clone()), Some(Arc::new(ProcessManager::bare())));
+    let mut r = Request::new("POST", "/api/plugin-event-dead-letters/retry", b"{}".to_vec());
+    r.header.set("Authorization", "Bearer tok");
+    assert_ne!(serve(&handler, r).code(), 401);
 }
 
+#[test]
+fn a_build_without_a_plugin_host_refuses_installs() {
+    let cfg = cfg("test-token");
+    let mut mux = ServeMux::new();
+    register_no_plugin_host_routes(&mut mux, &cfg);
+    let handler: BoxHandler = Arc::new(move |w: &mut ResponseWriter, r: &mut Request| mux.serve_http(w, r));
+    let call = |path: &str| {
+        let mut req = Request::new("GET", path, Vec::new());
+        req.header.set("Authorization", "Bearer test-token");
+        serve(&handler, req)
+    };
+    let rec = call("/api/plugin-packages/history?plugin_id=x");
+    assert_eq!((rec.code(), rec.body_string().as_str()), (200, "[]\n"));
+    for path in ["/api/plugin-packages/stage", "/api/plugin-repositories/plan", "/api/plugin-trust", "/api/plugins/reload"] {
+        let rec = call(path);
+        assert_eq!(rec.code(), 501, "{path}");
+        assert!(rec.body_string().contains("no plugin host"), "{path}");
+    }
+    assert_eq!(serve(&handler, Request::new("GET", "/api/plugin-trust", Vec::new())).code(), 401);
+}
+
+#[cfg(not(feature = "webui"))]
+#[test]
+fn a_build_without_the_panel_serves_no_page() {
+    let db = open_test_db();
+    let handler = build_api_handler(cfg("test-token"), Some(db.db.clone()), None);
+    assert!(WEB_FILES.is_empty());
+    assert_eq!(get(&handler, "/").code(), 404);
+    assert_eq!(get(&handler, "/healthz").code(), 200);
+}
+
+#[cfg(feature = "webui")]
 #[test]
 fn embedded_web_ui_is_served_like_go() {
     let db = open_test_db();
@@ -457,6 +489,42 @@ fn embedded_web_ui_is_served_like_go() {
     assert_eq!((rec.code(), rec.result_header().get("Cache-Control")), (404, ""), "serveError drops Cache-Control");
     assert_eq!(rec.result_header().get("Pragma"), "no-cache");
     assert_eq!(get(&handler, "/api/").code(), 404);
-    assert!(WEB_FILES.iter().all(|(name, _)| !name.split('/').any(|p| p.starts_with('.') || p.starts_with('_'))));
-    assert!(WEB_FILES.iter().any(|(name, _)| *name == "fonts/LICENSE.txt"));
+    assert!(WEB_FILES.iter().all(|file| !file.name.split('/').any(|p| p.starts_with('.') || p.starts_with('_'))));
+    assert!(WEB_FILES.iter().any(|file| file.name == "fonts/LICENSE.txt"));
+}
+
+// The files are embedded compressed: a browser gets those bytes, everyone
+// else the text, and a range is always of the text.
+#[cfg(feature = "webui")]
+#[test]
+fn the_panel_is_sent_compressed_to_a_browser() {
+    use std::io::Read as _;
+    let db = open_test_db();
+    let handler = build_api_handler(cfg("test-token"), Some(db.db.clone()), None);
+    let ask = |method: &str, target: &str, headers: &[(&str, &str)]| {
+        let mut r = Request::new(method, target, Vec::new());
+        for (name, value) in headers {
+            r.header.set(name, value);
+        }
+        serve(&handler, r)
+    };
+    let browser = ("Accept-Encoding", "gzip, deflate, br, zstd");
+    for (target, name, ctype) in [("/", "index.html", "text/html; charset=utf-8"), ("/js/core.js", "js/core.js", "text/javascript; charset=utf-8"), ("/css/tables.css", "css/tables.css", "text/css; charset=utf-8")] {
+        let text = web_fs().get(name).unwrap();
+        let rec = ask("GET", target, &[browser]);
+        let h = rec.result_header();
+        assert_eq!((rec.code(), h.get("Content-Type"), h.get("Content-Encoding"), h.get("Vary")), (200, ctype, "gzip", "Accept-Encoding"), "{target}");
+        assert_eq!((h.get("Cache-Control"), h.get("Content-Length")), ("no-store, no-cache, must-revalidate", rec.body().len().to_string().as_str()));
+        assert!(rec.body().len() * 2 < text.len(), "{target}: {} of {}", rec.body().len(), text.len());
+        let mut got = Vec::new();
+        flate2::read::GzDecoder::new(rec.body()).read_to_end(&mut got).unwrap();
+        assert!(got == text, "{target}");
+        let rec = ask("GET", target, &[]);
+        assert!(rec.body() == text && !rec.result_header().has("Content-Encoding"), "{target}");
+        let rec = ask("GET", target, &[browser, ("Range", "bytes=0-99")]);
+        assert_eq!((rec.code(), rec.body(), rec.result_header().get("Content-Encoding")), (206, &text[..100], ""), "{target}");
+    }
+    let font = WEB_FILES.iter().find(|file| file.name.ends_with(".woff2")).expect("a font");
+    let rec = ask("GET", &format!("/{}", font.name), &[browser]);
+    assert!(font.gzip_of.is_none() && rec.body() == font.data && !rec.result_header().has("Content-Encoding"));
 }

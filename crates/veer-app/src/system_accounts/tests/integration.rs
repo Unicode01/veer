@@ -53,7 +53,7 @@ impl Drop for RemoveUsers {
 
 #[test]
 #[ignore = "root: creates and removes two host accounts (VEER_RUN_SYSTEM_ACCOUNT_TEST=1)"]
-fn system_account_login_linux_integration() {
+fn root_system_account_login_linux_integration() {
     if std::env::var("VEER_RUN_SYSTEM_ACCOUNT_TEST").as_deref() != Ok("1") {
         eprintln!("set VEER_RUN_SYSTEM_ACCOUNT_TEST=1 to create temporary host accounts");
         return;
@@ -94,7 +94,7 @@ fn system_account_login_linux_integration() {
     assert_eq!(root.map(|r| r.uid), Some(0), "root from the real files");
 
     let cfg = Arc::new(Config {
-        web_token: "integration-web-token-0123456789".into(),
+        api_key: "integration-web-token-0123456789".into(),
         web_auth_realms_setting: vec!["system".to_string(), "token".to_string()].into_iter().collect(),
         ..Default::default()
     });

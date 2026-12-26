@@ -37,11 +37,11 @@ use crate::kernel_runtime::{empty_kernel_rule_stats_snapshot, KernelRuleStats, K
 use crate::kernel_runtime_linux::{
     kernel_monotonic_now_ns, TcFlowKeyV4, TcFlowValueV4, TcNATPeerKeyV4, TcNATPeerKeyV6, TcNATPeerValue, TcNATPortKeyV4, TcNATPortValue,
     TcRuleKeyV4, TcRuleValueV4, XdpFlowValueV4, KERNEL_FLOW_FLAG_COUNTED, KERNEL_FLOW_FLAG_FRONT_CLOSING, KERNEL_FLOW_FLAG_FRONT_ENTRY,
-    KERNEL_FLOW_FLAG_FULL_CONE, KERNEL_FLOW_FLAG_FULL_NAT, KERNEL_FLOW_FLAG_NAT_PEER, KERNEL_FLOW_FLAG_REPLY_CLOSING,
+    KERNEL_FLOW_FLAG_FULL_CONE, KERNEL_FLOW_FLAG_FULL_NAT, KERNEL_FLOW_FLAG_HALF_OPEN, KERNEL_FLOW_FLAG_NAT_PEER, KERNEL_FLOW_FLAG_REPLY_CLOSING,
     KERNEL_FLOW_FLAG_REPLY_SEEN, KERNEL_ICMP_FLOW_IDLE_TIMEOUT, KERNEL_NAT_PORT_DRAINING, KERNEL_NAT_PORT_EXCLUSIVE,
     KERNEL_NAT_PORT_SHARED, KERNEL_RULE_FLAG_BRIDGE_L2, KERNEL_RULE_FLAG_EGRESS_NAT, KERNEL_RULE_FLAG_FULL_CONE,
     KERNEL_RULE_FLAG_FULL_NAT, KERNEL_RULE_FLAG_PREPARED_L2, KERNEL_RULE_FLAG_TRAFFIC_STATS, KERNEL_TCP_CLOSING_GRACE_NS,
-    KERNEL_TCP_FLOW_IDLE_TIMEOUT, KERNEL_TCP_ORPHAN_FRONT_IDLE_TIMEOUT, KERNEL_TCP_UNREPLIED_TIMEOUT, KERNEL_UDP_FLOW_IDLE_TIMEOUT,
+    KERNEL_TCP_FLOW_IDLE_TIMEOUT, KERNEL_TCP_HALF_CLOSED_TIMEOUT, KERNEL_TCP_HALF_OPEN_TIMEOUT, KERNEL_TCP_ORPHAN_FRONT_IDLE_TIMEOUT, KERNEL_TCP_UNREPLIED_TIMEOUT, KERNEL_UDP_FLOW_IDLE_TIMEOUT,
 };
 use crate::kernel_runtime_observability_linux::KernelFlowPruneMetrics;
 use crate::kernel_runtime_occupancy_linux::{
@@ -832,10 +832,19 @@ pub fn kernel_datagram_flow_idle_timeout(proto: u8) -> u64 {
 pub fn prune_orphan_kernel_flow_front_banks(
     refs: &KernelRuntimeMapRefs<'_>,
     snapshot: &KernelFlowOrphanBankSnapshot,
+    active_state: KernelFlowPruneState,
+    old_state: KernelFlowPruneState,
+) -> (KernelFlowPruneState, KernelFlowPruneState, i64, Result<()>) {
+    prune_orphan_kernel_flow_front_banks_at(refs, snapshot, active_state, old_state, kernel_monotonic_now_ns())
+}
+
+fn prune_orphan_kernel_flow_front_banks_at(
+    refs: &KernelRuntimeMapRefs<'_>,
+    snapshot: &KernelFlowOrphanBankSnapshot,
     mut active_state: KernelFlowPruneState,
     mut old_state: KernelFlowPruneState,
+    (now_ns, have_now): (u64, bool),
 ) -> (KernelFlowPruneState, KernelFlowPruneState, i64, Result<()>) {
-    let (now_ns, have_now) = kernel_monotonic_now_ns();
     let mut deleted = 0;
 
     let (next, count, result) = prune_orphan_kernel_flow_fronts_v4(
@@ -2040,17 +2049,6 @@ pub fn prune_stale_kernel_flows_v6_in_collection(
     prune_stale_flows_v6(rules_map, flows_map, nat, Some(state), budget, tcp_idle_timeout_ns)
 }
 
-/// Go `pruneStaleKernelFlowsV6InCollection(..., nil, ...)`: a full scan.
-pub fn prune_stale_kernel_flows_v6_full(
-    rules_map: Option<&Map>,
-    flows_map: &Map,
-    nat: KernelNATBankMaps<'_>,
-    budget: i64,
-    tcp_idle_timeout_ns: u64,
-) -> (BTreeMap<u32, KernelRuleStats>, KernelFlowPruneMetrics, Result<()>) {
-    prune_stale_flows_v6(rules_map, flows_map, nat, None, budget, tcp_idle_timeout_ns)
-}
-
 fn prune_stale_flows_v6(
     rules_map: Option<&Map>,
     flows_map: &Map,
@@ -2139,7 +2137,17 @@ pub fn kernel_flow_delete_reason_with_tcp_idle_timeout(
         return if age_ns > KERNEL_TCP_UNREPLIED_TIMEOUT { "tcp_unreplied_timeout" } else { "" };
     }
     let closing = KERNEL_FLOW_FLAG_FRONT_CLOSING | KERNEL_FLOW_FLAG_REPLY_CLOSING;
-    if flags & closing == closing {
+    if flags & KERNEL_FLOW_FLAG_FRONT_CLOSING != 0 && flags & KERNEL_FLOW_FLAG_FULL_CONE != 0 {
+        // One of the connections that share the mapping has ended; the port
+        // stays for the others while they have traffic. The client's mark may
+        // be all that is left of an end too: what it sends between the two
+        // FINs takes the first one off (update_full_cone_close_v4). A FIN
+        // from outside says nothing by itself, since anybody can send one.
+        let quiet = if flags & closing == closing { KERNEL_TCP_HALF_OPEN_TIMEOUT } else { KERNEL_TCP_HALF_CLOSED_TIMEOUT };
+        if age_ns > quiet {
+            return "tcp_full_cone_closed";
+        }
+    } else if flags & closing == closing {
         let close_seen_ns = if value.front_close_seen_ns == 0 { value.last_seen_ns } else { value.front_close_seen_ns };
         if now_ns >= close_seen_ns && now_ns - close_seen_ns > KERNEL_TCP_CLOSING_GRACE_NS {
             return "tcp_closing_grace_expired";
@@ -2147,6 +2155,9 @@ pub fn kernel_flow_delete_reason_with_tcp_idle_timeout(
         return "";
     }
     let tcp_idle_timeout_ns = if tcp_idle_timeout_ns == 0 { KERNEL_TCP_FLOW_IDLE_TIMEOUT } else { tcp_idle_timeout_ns };
+    if flags & KERNEL_FLOW_FLAG_HALF_OPEN != 0 && age_ns > KERNEL_TCP_HALF_OPEN_TIMEOUT {
+        return "tcp_half_open_timeout";
+    }
     if age_ns > tcp_idle_timeout_ns {
         return "tcp_idle_timeout";
     }
@@ -2196,7 +2207,7 @@ pub fn kernel_flow_should_delete_v6_with_tcp_idle_timeout(
         return now_ns >= close_seen_ns && now_ns - close_seen_ns > KERNEL_TCP_CLOSING_GRACE_NS;
     }
     let tcp_idle_timeout_ns = if tcp_idle_timeout_ns == 0 { KERNEL_TCP_FLOW_IDLE_TIMEOUT } else { tcp_idle_timeout_ns };
-    age_ns > tcp_idle_timeout_ns
+    age_ns > tcp_idle_timeout_ns || flags & KERNEL_FLOW_FLAG_HALF_OPEN != 0 && age_ns > KERNEL_TCP_HALF_OPEN_TIMEOUT
 }
 
 // ---- deleting a flow session ----

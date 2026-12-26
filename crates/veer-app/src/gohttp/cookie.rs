@@ -236,4 +236,22 @@ mod tests {
         let parsed = parse_set_cookie(&clear.string()).unwrap();
         assert_eq!((parsed.max_age, parsed.http_only, parsed.same_site), (-1, true, SameSite::Strict));
     }
+
+    #[test]
+    fn random_cookies() {
+        let tokens = [";", "=", "\"", ",", " ", "veer_session=", "\u{e9}", "\u{0}", "\\"];
+        veer_plugin::testing::fuzz::run("cookies", 20_000, |fuzz| {
+            let text = fuzz.damaged_text("a=1; veer_session=\"x.y\"; b=2; veer_session=z", &tokens);
+            let mut h = Header::new();
+            h.add("Cookie", &text);
+            let all = read_cookies(&h, "");
+            assert!(all.len() <= text.matches(';').count() + 1);
+            for cookie in &all {
+                assert!(is_token(&cookie.name) && cookie.value.bytes().all(valid_cookie_value_byte) , "{text:?}: {cookie:?}");
+            }
+            let named = all.iter().filter(|cookie| cookie.name == "veer_session").count();
+            assert_eq!(read_cookies(&h, "veer_session").len(), named, "{text:?}");
+            parse_set_cookie(&text);
+        });
+    }
 }

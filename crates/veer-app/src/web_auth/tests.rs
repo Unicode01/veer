@@ -61,7 +61,7 @@ pub(crate) struct WebAuthFixture {
 impl WebAuthFixture {
     pub fn new(configure: impl FnOnce(&mut Config)) -> WebAuthFixture {
         let mut cfg = Config {
-            web_token: "fixture-web-token-0123456789".into(),
+            api_key: "fixture-web-token-0123456789".into(),
             web_auth_realms_setting: vec![WEB_AUTH_REALM_SYSTEM.to_string(), WEB_AUTH_REALM_TOKEN.to_string()].into_iter().collect(),
             ..Default::default()
         };
@@ -95,6 +95,7 @@ impl WebAuthFixture {
                 accounts: files.clone(),
                 now: Some(Arc::new(move || clock.lock().clone())),
                 logf: Some(Arc::new(move |line: &str| sink.lock().push(line.to_string()))),
+                read_only_keys: None,
             },
         ));
         let handler = build_api_handler_with_auth(cfg, Some(db.db.clone()), Some(Arc::new(crate::procmgr::ProcessManager::bare())), Arc::clone(&auth));
@@ -203,7 +204,7 @@ fn web_login_system_account_issues_session() {
 
     assert_eq!(f.do_req("GET", "/api/tags", None, &[with_cookie(&cookie.value)]).code(), 200);
     let session = decode_session_view(&f.do_req("GET", WEB_AUTH_SESSION_PATH, None, &[with_cookie(&cookie.value)]));
-    assert!(session.authenticated && session.identity.unwrap().name == "root@system" && session.csrf_token == view.csrf_token);
+    assert!(session.authenticated && session.identity.unwrap().name == "root@system");
 
     let alice = f.login(&login_body(WEB_AUTH_REALM_SYSTEM, "alice", TEST_PASSWORD, ""), &[]);
     assert_eq!(alice.view.identity.unwrap().name, "alice@system");
@@ -311,7 +312,7 @@ fn web_login_token_realm() {
         f.do_req("POST", WEB_AUTH_LOGIN_PATH, body(&login_body(WEB_AUTH_REALM_TOKEN, "", "", "wrong")), &[from_addr("198.51.100.7:5000")]).code(),
         401
     );
-    let token = f.cfg.web_token.clone();
+    let token = f.cfg.api_key.clone();
     let login = f.login(&login_body(WEB_AUTH_REALM_TOKEN, "", "", &token), &[from_addr("198.51.100.7:5000")]);
     let identity = login.view.identity.clone().unwrap();
     assert!(identity.name == "token" && identity.via == "session");
@@ -319,30 +320,30 @@ fn web_login_token_realm() {
     assert_eq!(f.do_req("GET", "/api/tags", None, &[from_addr("198.51.100.7:5000"), with_cookie(&login.cookie)]).code(), 200);
     let bearer = decode_session_view(&f.do_req("GET", WEB_AUTH_SESSION_PATH, None, &[with_header("Authorization", &format!("Bearer {token}"))]));
     assert!(bearer.authenticated && bearer.identity.unwrap().via == "bearer" && bearer.csrf_token.is_empty());
-    // Rotating web_token ends token sessions.
-    f.cfg.web_token = "rotated-web-token-0123456789".into();
+    // Rotating the API key ends the sessions signed in with it.
+    f.cfg.api_key = "rotated-web-token-0123456789".into();
     f.build();
     let rec = f.do_req("GET", "/api/tags", None, &[from_addr("198.51.100.7:5000"), with_cookie(&login.cookie)]);
     assert!(rec.code() == 401 && reason(&rec) == WEB_SESSION_CREDENTIALS_CHANGED, "{} {:?}", rec.code(), reason(&rec));
 }
 
-// A config that keeps only web_token_sha256: the token still signs in,
+// A config that keeps only api_key_sha256: the token still signs in,
 // works as Bearer, and the hash itself is no token. Moving the same token
 // from plaintext to the hash (`veer token hash`) ends token sessions once.
 #[test]
 fn web_login_token_realm_with_hashed_token() {
     let token = "hashed-web-token-0123456789abcd".to_string();
-    let mut f = WebAuthFixture::new(|cfg| cfg.web_token = token.clone());
+    let mut f = WebAuthFixture::new(|cfg| cfg.api_key = token.clone());
     let plain = f.login(&login_body(WEB_AUTH_REALM_TOKEN, "", "", &token), &[from_addr("198.51.100.7:5000")]);
     let plain_fingerprint = f.auth.token_fingerprint();
-    f.cfg.web_token = String::new();
-    f.cfg.web_token_sha256 = crate::management_token::management_token_sha256_hex(&token);
+    f.cfg.api_key = String::new();
+    f.cfg.api_key_sha256 = crate::management_token::management_token_sha256_hex(&token);
     f.build();
     assert_ne!(f.auth.token_fingerprint(), plain_fingerprint);
     let rec = f.do_req("GET", "/api/tags", None, &[from_addr("198.51.100.7:5000"), with_cookie(&plain.cookie)]);
     assert!(rec.code() == 401 && reason(&rec) == WEB_SESSION_CREDENTIALS_CHANGED, "{} {:?}", rec.code(), reason(&rec));
 
-    let hash = f.cfg.web_token_sha256.clone();
+    let hash = f.cfg.api_key_sha256.clone();
     assert_eq!(
         f.do_req("POST", WEB_AUTH_LOGIN_PATH, body(&login_body(WEB_AUTH_REALM_TOKEN, "", "", &hash)), &[from_addr("198.51.100.7:5000")]).code(),
         401,
@@ -356,7 +357,7 @@ fn web_login_token_realm_with_hashed_token() {
     let rejected = decode_session_view(&f.do_req("GET", WEB_AUTH_SESSION_PATH, None, &[with_header("Authorization", &format!("Bearer {hash}"))]));
     assert!(!rejected.authenticated);
     // A new token (`veer token reset`) ends the sessions of the old one.
-    f.cfg.web_token_sha256 = crate::management_token::management_token_sha256_hex("another-web-token-0123456789ab");
+    f.cfg.api_key_sha256 = crate::management_token::management_token_sha256_hex("another-web-token-0123456789ab");
     f.build();
     let rec = f.do_req("GET", "/api/tags", None, &[from_addr("198.51.100.7:5000"), with_cookie(&login.cookie)]);
     assert!(rec.code() == 401 && reason(&rec) == WEB_SESSION_CREDENTIALS_CHANGED, "{} {:?}", rec.code(), reason(&rec));
@@ -435,7 +436,7 @@ fn web_session_logout_revokes_across_restarts() {
     let rec = f.do_req("GET", "/api/tags", None, &[with_cookie(&kept.cookie)]);
     assert_eq!(rec.code(), 200, "session after restart: {:?}", reason(&rec));
     assert_eq!(f.do_req("GET", "/api/tags", None, &[with_cookie(&ended.cookie)]).code(), 401);
-    let view = decode_session_view(&f.do_req("GET", WEB_AUTH_SESSION_PATH, None, &[with_cookie(&kept.cookie)]));
+    let view = decode_session_view(&f.do_req("GET", WEB_AUTH_SESSION_PATH, None, &[with_cookie(&kept.cookie), with_header(WEB_CSRF_HEADER, &kept.csrf)]));
     assert_eq!(view.csrf_token, kept.csrf, "CSRF token changed across restart");
 
     // A new key (auth/session.key deleted) ends every session.
@@ -443,6 +444,54 @@ fn web_session_logout_revokes_across_restarts() {
     f.build();
     let rec = f.do_req("GET", "/api/tags", None, &[with_cookie(&kept.cookie)]);
     assert!(rec.code() == 401 && reason(&rec) == WEB_SESSION_INVALID, "{} {:?}", rec.code(), reason(&rec));
+}
+
+// A service on another port of the panel's host gets the cookie too.
+#[test]
+fn the_cookie_alone_does_not_yield_the_csrf_token() {
+    let f = WebAuthFixture::new(|_| {});
+    let login = f.login(&root_login(), &[]);
+    let other = f.login(&login_body(WEB_AUTH_REALM_SYSTEM, "alice", TEST_PASSWORD, ""), &[]);
+    let token = |opts: &[Opt]| {
+        let view = decode_session_view(&f.do_req("GET", WEB_AUTH_SESSION_PATH, None, opts));
+        assert!(view.authenticated && view.session.is_some());
+        view.csrf_token
+    };
+    assert_eq!(token(&[with_cookie(&login.cookie)]), "");
+    assert_eq!(token(&[with_cookie(&login.cookie), with_header(WEB_CSRF_HEADER, &other.csrf)]), "", "the token of another session");
+    assert_eq!(token(&[with_cookie(&login.cookie), with_header(WEB_CSRF_HEADER, &login.csrf)]), login.csrf);
+}
+
+#[test]
+fn a_page_of_another_site_cannot_sign_the_browser_out() {
+    let f = WebAuthFixture::new(|_| {});
+    // The cookie is SameSite=Strict, so such a request comes without it.
+    for foreign in [with_header("Sec-Fetch-Site", "cross-site"), with_header("Origin", "https://evil.example")] {
+        let rec = f.do_req("POST", WEB_AUTH_LOGOUT_PATH, None, &[foreign]);
+        assert_eq!((rec.code(), decode_auth_error(&rec).as_str()), (403, "cross_origin"));
+        assert!(session_cookie(&rec).is_none(), "the answer deletes the cookie");
+    }
+    let rec = f.do_req("POST", WEB_AUTH_LOGOUT_PATH, None, &[]);
+    assert!(rec.code() == 200 && session_cookie(&rec).is_some_and(|cookie| cookie.max_age < 0), "{}", rec.code());
+}
+
+#[test]
+fn a_session_that_was_signed_out_stays_out_when_sessions_get_longer() {
+    let mut f = WebAuthFixture::new(|cfg| cfg.web_session_max_hours = 1);
+    let login = f.login(&root_login(), &[]);
+    let mut cookie = login.cookie.clone();
+    for _ in 0..2 {
+        f.advance(GoDuration::MINUTE * 25);
+        cookie = session_cookie(&f.do_req("GET", "/api/tags", None, &[with_cookie(&cookie)])).expect("a refreshed cookie").value;
+    }
+    let rec = f.do_req("POST", WEB_AUTH_LOGOUT_PATH, None, &[with_cookie(&cookie), with_header(WEB_CSRF_HEADER, &login.csrf)]);
+    assert_eq!(rec.code(), 200, "{}", rec.body_string());
+    f.advance(GoDuration::MINUTE * 20);
+    let refused = |f: &WebAuthFixture| reason(&f.do_req("GET", "/api/tags", None, &[with_cookie(&cookie)]));
+    assert_eq!(refused(&f), WEB_SESSION_EXPIRED);
+    f.cfg.web_session_max_hours = 24;
+    f.build();
+    assert_eq!(refused(&f), WEB_SESSION_REVOKED);
 }
 
 // TestWebSessionEndsWhenTheAccountChanges.
@@ -473,7 +522,7 @@ fn web_session_system_realm_stays_on_secure_transport() {
     assert!(rec.code() == 401 && reason(&rec) == WEB_SESSION_INSECURE, "{} {:?}", rec.code(), reason(&rec));
     f.cfg.web_auth_realms_setting = vec![WEB_AUTH_REALM_TOKEN.to_string()].into_iter().collect();
     f.build();
-    let token = f.cfg.web_token.clone();
+    let token = f.cfg.api_key.clone();
     let login2 = f.login(&login_body(WEB_AUTH_REALM_TOKEN, "", "", &token), &[]);
     let rec = f.do_req("GET", "/api/tags", None, &[with_cookie(&login.cookie)]);
     assert!(rec.code() == 401 && reason(&rec) == WEB_SESSION_REALM_DISABLED, "{}", rec.code());
@@ -546,7 +595,7 @@ fn web_session_csrf_protection() {
         assert!(rec.code() == 200 && rec.body_string().contains("at least one batch operation is required"), "{name}: {}", rec.body_string());
     }
     assert_eq!(f.do_req("GET", "/api/tags", None, &[with_cookie(&login.cookie)]).code(), 200);
-    let token = f.cfg.web_token.clone();
+    let token = f.cfg.api_key.clone();
     let rec = f.do_req(
         "POST",
         "/api/rules/validate",
@@ -594,7 +643,7 @@ fn web_login_rate_limit() {
     }
     let rec = f.do_req("POST", WEB_AUTH_LOGIN_PATH, body(&root_login()), &via_proxy("203.0.113.1"));
     assert!(rec.code() == 429 && !rec.result_header().get("Retry-After").is_empty(), "{}", rec.code());
-    let token = f.cfg.web_token.clone();
+    let token = f.cfg.api_key.clone();
     assert_eq!(f.do_req("POST", WEB_AUTH_LOGIN_PATH, body(&login_body(WEB_AUTH_REALM_TOKEN, "", "", &token)), &via_proxy("203.0.113.1")).code(), 429);
     f.login(&root_login(), &via_proxy("203.0.113.2"));
     f.advance(API_AUTH_FAILURE_WINDOW);
@@ -640,7 +689,7 @@ fn web_login_rate_limit_holds_under_concurrency() {
         );
         let why = if realm == WEB_AUTH_REALM_TOKEN { "reason=bad_token" } else { "reason=bad_password" };
         assert_eq!(f.log_text().matches(why).count() as i64, API_AUTH_FAILURE_LIMIT, "{realm} checked credentials");
-        let token = f.cfg.web_token.clone();
+        let token = f.cfg.api_key.clone();
         let right = if realm == WEB_AUTH_REALM_TOKEN { login_body(realm, "", "", &token) } else { root_login() };
         assert_eq!(f.do_req("POST", WEB_AUTH_LOGIN_PATH, body(&right), &[from_addr(client)]).code(), 429, "{realm} correct credentials after the burst");
     }
@@ -658,7 +707,7 @@ fn web_login_works_when_the_failure_table_is_full() {
     }
     assert_eq!(f.auth.limiter.len(), API_AUTH_FAILURE_MAX_CLIENTS);
     f.login(&root_login(), &[]);
-    let token = f.cfg.web_token.clone();
+    let token = f.cfg.api_key.clone();
     f.login(&login_body(WEB_AUTH_REALM_TOKEN, "", "", &token), &[from_addr("198.51.100.50:1")]);
     assert_eq!(f.do_req("GET", "/api/tags", None, &[from_addr("198.51.100.51:1"), with_header("Authorization", &format!("Bearer {token}"))]).code(), 200);
     for i in 0..API_AUTH_FAILURE_LIMIT {
@@ -687,7 +736,7 @@ fn web_login_rate_limit_counts_an_ipv6_prefix_as_one_client() {
     }
     assert_eq!(refused, API_AUTH_FAILURE_MAX_CLIENTS - API_AUTH_FAILURE_LIMIT as usize);
     assert!(f.log_text().contains("login failed client=2001:db8:1:2:0:1:0:1 "), "{}", &f.log_text()[..200]);
-    let token = f.cfg.web_token.clone();
+    let token = f.cfg.api_key.clone();
     let right = login_body(WEB_AUTH_REALM_TOKEN, "", "", &token);
     assert_eq!(f.do_req("POST", WEB_AUTH_LOGIN_PATH, body(&right), &[from_addr("[2001:db8:1:2:ffff::9]:1")]).code(), 429);
     f.login(&right, &[from_addr("[2001:db8:1:3::9]:1")]);

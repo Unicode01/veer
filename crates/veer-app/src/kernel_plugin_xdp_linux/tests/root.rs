@@ -305,6 +305,44 @@ fn root_kernel_xdp_plugin_pipeline_chain_hot_update_and_conflict() {
     assert!(frame(&veth.peer, &veth.target, 2), "updated xdp plugin packet did not pass");
     wait_advance(&runtime, plugin.id(), first_before, second_after_update);
 
+    // Any plugin's update puts the whole catalog in another directory: the
+    // same object there changes nothing.
+    let chain = |plugin: &LoadedPlugin, dir: &Path, source: &str| {
+        let mut plugin = plugin.clone();
+        let object = compile_bpf(dir, "xdp_chain", source, false).expect("compile the chain again");
+        plugin.root_dir = path_str(dir);
+        plugin.objects[0].resolved_sha256 = crate::plugin_object::sha256_hex(&std::fs::read(object).unwrap());
+        plugin
+    };
+    let counters_id = || runtime.state.lock().loaded[0].map("counters").unwrap().id().unwrap();
+    let (kept_map, bank) = (counters_id(), runtime.state.lock().active_bank);
+    let moved_dir = TempDir::new();
+    let mut moved = plugin.clone();
+    std::fs::copy(&object, moved_dir.0.join("xdp_chain.o")).unwrap();
+    moved.root_dir = path_str(&moved_dir.0);
+    let state = runtime.reconcile(&test_catalog(&moved)).state_for(plugin.id()).unwrap();
+    assert!(state.error.is_empty() && state.attached, "state after the directory changed = {state:?}");
+    assert_eq!(runtime.state.lock().active_bank, bank, "the same object in another directory was loaded again");
+
+    // An update that cannot load keeps the chain, and leaves no error behind
+    // once it is taken back.
+    let mut broken = moved.clone();
+    broken.objects[0].resolved_sha256 = "0".repeat(64);
+    let state = runtime.reconcile(&test_catalog(&broken)).state_for(plugin.id()).unwrap();
+    assert!(state.attached && !state.error.is_empty() && state.reason.contains("previous chain preserved"), "state of the refused update = {state:?}");
+    let state = runtime.reconcile(&test_catalog(&moved)).state_for(plugin.id()).unwrap();
+    assert!(state.attached && state.error.is_empty() && state.reason.is_empty(), "state after the refused update was taken back = {state:?}");
+
+    // A new object in a new directory takes over the preserved counters.
+    let update_dir = TempDir::new();
+    plugin = chain(&moved, &update_dir.0, &XDP_CHAIN_TEST_SOURCE.replace("return 0;", "return 1;"));
+    assert_ne!(plugin.objects[0].resolved_sha256, moved.objects[0].resolved_sha256, "the update has the same object");
+    catalog.plugins[1] = plugin.clone();
+    let state = runtime.reconcile(&catalog).state_for(plugin.id()).unwrap();
+    assert!(state.error.is_empty() && state.attached, "state after the object update = {state:?}");
+    assert_ne!(runtime.state.lock().active_bank, bank, "the new object was not installed");
+    assert_eq!(counters_id(), kept_map, "the preserved map was made anew");
+
     // The interface goes away and comes back with a new ifindex.
     let _ = Command::new("ip").args(["link", "del", &veth.target]).status();
     assert!(runtime.maintain().is_err(), "xdp plugin runtime reported healthy after its interface disappeared");
@@ -334,6 +372,85 @@ fn root_kernel_xdp_plugin_pipeline_chain_hot_update_and_conflict() {
     runtime.close().expect("close xdp plugin runtime");
     let xdp = link_xdp(&veth.target);
     assert!(!xdp.as_ref().is_some_and(|xdp| xdp.attached), "xdp dispatcher remained attached after close: {xdp:?}");
+}
+
+/// A plugin on two interfaces of which the second one goes away: before its
+/// hooks are attached, for good, or refuses them. The first one stays
+/// filtered all the time.
+#[test]
+#[ignore]
+fn root_a_chain_stays_on_one_interface_whatever_happens_to_the_other() {
+    let state_dir = TempDir::new();
+    let _env = EnvGuard::set(&[(VEER_RUNTIME_STATE_DIR_ENV, &path_str(&state_dir.0))]);
+    let dir = TempDir::new();
+    let Some(object) = compile_bpf(&dir.0, "xdp_chain", XDP_CHAIN_TEST_SOURCE, false) else { return };
+    let (Some(first), Some(second)) = (Veth::new("vxa", 1500), Veth::new("vxb", 1500)) else { return };
+    let mut plugin = super::xdp_test_plugin(&dir.0.to_string_lossy(), &object, &first.target);
+    for hook in plugin.hooks.iter_mut() {
+        hook.interfaces = vec![first.target.clone(), second.target.clone()].into();
+    }
+    let runtime = new_kernel_xdp_plugin_pipeline_runtime(Some(plugins_config()));
+    let _close = Defer(|| {
+        let _ = runtime.close();
+    });
+    let catalog = test_catalog(&plugin);
+    let make_again = || {
+        let _ = Command::new("ip").args(["link", "del", &second.target]).status();
+        let ok = Command::new("ip").args(["link", "add", &second.target, "type", "veth", "peer", "name", &second.peer]).status().map(|status| status.success());
+        assert!(ok.unwrap_or(false), "recreate the second veth");
+        let _ = Command::new("ip").args(["link", "set", &second.target, "up"]).status();
+    };
+    let runs_on = |veth: &Veth| {
+        let st = runtime.state.lock();
+        let index = veth.index();
+        st.attachments.iter().any(|att| att.ifindex == index && xdp_attachment_exists(att, st.program_id))
+    };
+    let unhooked = || runtime.hook_links().unhooked.into_keys().collect::<Vec<_>>();
+    let state = runtime.reconcile(&catalog).state_for(plugin.id()).unwrap();
+    assert!(state.error.is_empty() && runs_on(&first) && runs_on(&second), "{state:?}");
+    assert!(unhooked().is_empty());
+
+    // Made again, and gone once more between its lookup and the attach.
+    make_again();
+    assert_eq!(unhooked(), [second.target.clone()]);
+    let gone = std::cell::Cell::new(false);
+    let state = runtime
+        .reconcile_with(&catalog, &|name| {
+            let link = plugin_hook_link(name)?;
+            if name == second.target && !gone.replace(true) {
+                let _ = Command::new("ip").args(["link", "del", name]).status();
+            }
+            Ok(link)
+        })
+        .state_for(plugin.id())
+        .unwrap();
+    assert!(gone.get() && state.error.is_empty() && state.attached, "{state:?}");
+    assert!(runs_on(&first), "the healthy interface lost its filter");
+    assert!(unhooked().is_empty(), "nothing to hook while it is gone");
+    let ok = Command::new("ip").args(["link", "add", &second.target, "type", "veth", "peer", "name", &second.peer]).status().map(|status| status.success());
+    assert!(ok.unwrap_or(false), "recreate the second veth");
+    assert_eq!(unhooked(), [second.target.clone()], "it is back without its hooks");
+
+    // Somebody else's program is on it: the first one keeps its chain.
+    let other = xdp_pass_program("other");
+    set_xdp(second.index(), &other, XDP_FLAGS_SKB_MODE);
+    let state = runtime.reconcile(&catalog).state_for(plugin.id()).unwrap();
+    assert!(!state.error.is_empty() && state.reason.contains("previous chain preserved"), "{state:?}");
+    assert!(runs_on(&first), "the healthy interface lost its filter");
+    assert_eq!(unhooked(), [second.target.clone()], "it is asked for again");
+    make_again();
+    let state = runtime.reconcile(&catalog).state_for(plugin.id()).unwrap();
+    assert!(state.error.is_empty() && runs_on(&first) && runs_on(&second), "{state:?}");
+
+    // With none of its interfaces left the chain waits for them.
+    for veth in [&first, &second] {
+        let _ = Command::new("ip").args(["link", "del", &veth.target]).status();
+    }
+    runtime.reconcile(&catalog);
+    make_again();
+    assert_eq!(unhooked(), [second.target.clone()]);
+    let state = runtime.reconcile(&catalog).state_for(plugin.id()).unwrap();
+    assert!(state.attached && runs_on(&second), "{state:?}");
 }
 
 /// The test full name of a helper in this module.

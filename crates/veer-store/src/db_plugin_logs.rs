@@ -3,20 +3,29 @@
 use std::collections::BTreeSet;
 
 use anyhow::Result;
-use rusqlite::types::Value;
+use crate::sql::Value;
 
 use crate::db::arg_refs;
 use crate::goshim;
 use crate::sql::{query_row, query_rows, RuleStore};
 use crate::types::PluginLog;
 
+#[cfg(feature = "store-sqlite")]
 const PLUGIN_LOG_RETENTION_PER_PLUGIN: i64 = 5000;
+#[cfg(feature = "store-sqlite")]
 const PLUGIN_LOG_RETENTION_GLOBAL: i64 = 50000;
+/// The file store keeps its rows in memory: fewer of them on the small
+/// devices it is for.
+#[cfg(not(feature = "store-sqlite"))]
+const PLUGIN_LOG_RETENTION_PER_PLUGIN: i64 = 500;
+#[cfg(not(feature = "store-sqlite"))]
+const PLUGIN_LOG_RETENTION_GLOBAL: i64 = 4000;
 
 /// Go `AddPluginLogs`: one multi-row insert (empty `fields_json` becomes
 /// `{}`, empty `created_at` becomes now in RFC3339Nano UTC), then trims
 /// every touched plugin to its newest 5000 rows and the table to its newest
-/// 50000. A nil store (`None`) or no items is a no-op.
+/// 50000 (500 and 4000 in the file store). A nil store (`None`) or no items
+/// is a no-op.
 pub fn add_plugin_logs(db: Option<&dyn RuleStore>, items: &[PluginLog]) -> Result<()> {
     let Some(db) = db else { return Ok(()) };
     if items.is_empty() {

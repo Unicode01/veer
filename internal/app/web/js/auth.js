@@ -2,14 +2,17 @@
   'use strict';
 
   // Panel sign-in. The browser keeps no credential: logging in (with a
-  // system account or the access token) gets an HttpOnly session cookie, and
-  // requests that change something carry the session's CSRF token. A token
+  // system account or the API key) gets an HttpOnly session cookie, and
+  // requests that change something carry the session's CSRF token. Only the
+  // sign-in hands out that token. It stays in localStorage, which belongs to
+  // this port, while the cookie goes to every port of the host. A token
   // that an older panel saved in localStorage is exchanged for a session once
   // and then deleted.
   const app = window.VeerApp;
   const $ = app.$;
   const legacyTokenKeys = ['veer_token', 'forward_token'];
   const realmStorageKey = 'veer_login_realm';
+  const csrfStorageKey = 'veer_csrf';
   const activityThrottleMS = 1000;
 
   const el = {
@@ -70,6 +73,12 @@
     legacyTokenKeys.forEach((key) => storageSet(localStorage, key, null));
   };
 
+  // Another tab may have signed in again, which ends the session this page
+  // knows: what is stored counts first.
+  function csrfToken() {
+    return storageGet(localStorage, csrfStorageKey) || (app.state.session && app.state.session.csrf) || '';
+  }
+
   app.isAuthenticated = function isAuthenticated() {
     return !!app.state.session;
   };
@@ -79,8 +88,8 @@
   app.authHeaders = function authHeaders(method, extra, options) {
     const headers = Object.assign({}, extra || {});
     const upper = String(method || 'GET').toUpperCase();
-    const session = app.state.session;
-    if (upper !== 'GET' && upper !== 'HEAD' && session && session.csrf) headers['X-Veer-CSRF'] = session.csrf;
+    const csrf = app.state.session ? csrfToken() : '';
+    if (upper !== 'GET' && upper !== 'HEAD' && csrf) headers['X-Veer-CSRF'] = csrf;
     if (options && options.background && app.state.lastActivityAt <= app.state.activityReportedAt) {
       headers['X-Veer-Background'] = '1';
     } else {
@@ -89,21 +98,35 @@
     return headers;
   };
 
+  // The session is over. The status tells it from a request that got no answer.
+  function unauthorized(response) {
+    return Object.assign(new Error('unauthorized'), { status: response.status });
+  }
+
   app.authFetch = async function authFetch(path, init, options) {
     const request = Object.assign({ credentials: 'same-origin' }, init || {});
     request.headers = app.authHeaders(request.method || 'GET', request.headers, options);
-    const response = await fetch(path, request);
+    let response;
+    try {
+      response = await fetch(path, request);
+      // A proxy in front of the panel answers for a host that is down; the host's own answers have the header.
+      app.hostReached = ![502, 503, 504].includes(response.status) || !!(response.headers && typeof response.headers.get === 'function' && response.headers.get('X-Veer-Read-Only'));
+    } catch (error) {
+      // Nobody answered at all; a request the page gave up says nothing.
+      if (error.name !== 'AbortError') app.hostReached = false;
+      throw error;
+    }
     const readOnly = response && response.headers && typeof response.headers.get === 'function' ? response.headers.get('X-Veer-Read-Only') : null;
     if (readOnly === '1' || readOnly === '0') app.setReadOnly(readOnly === '1');
     if (response.status === 401) {
       app.handleUnauthorized(response);
-      throw new Error('unauthorized');
+      throw unauthorized(response);
     }
     if (response.status === 403) {
       const payload = await response.clone().json().catch(() => null);
       if (payload && (payload.code === 'csrf' || payload.code === 'cross_origin')) {
         app.handleUnauthorized(response);
-        throw new Error('unauthorized');
+        throw unauthorized(response);
       }
     }
     return response;
@@ -119,7 +142,25 @@
     if (typeof app.renderReadOnly === 'function') app.renderReadOnly();
     // The devices page turns its actions off (docs/DEVICES.md 8.3).
     if (app.state.activeTab === 'devices' && typeof app.renderDevicesTable === 'function') app.renderDevicesTable();
+    if (typeof app.renderSettings === 'function') app.renderSettings();
     if (typeof app.syncPluginTheme === 'function') app.syncPluginTheme();
+  };
+
+  // Parts this build of veer was made without (docs/EDITIONS.md): the session
+  // view names them. Their pages and loads are left out instead of showing
+  // what every request would answer (501).
+  app.hasPart = function hasPart(name) {
+    return (app.state.missingParts || []).indexOf(name) < 0;
+  };
+
+  app.setMissingParts = function setMissingParts(parts) {
+    const next = Array.isArray(parts) ? parts.map(String) : [];
+    if ((app.state.missingParts || []).join() === next.join()) return;
+    app.state.missingParts = next;
+    document.querySelectorAll('[data-part]').forEach((item) => { item.hidden = !app.hasPart(item.dataset.part); });
+    if (!app.hasPart(app.state.activeTab) && typeof app.activateTab === 'function') {
+      app.activateTab('rules', { persist: false });
+    }
   };
 
   app.handleUnauthorized = function handleUnauthorized(response) {
@@ -133,6 +174,9 @@
   function applySessionView(view) {
     app.state.authMethods = view && view.methods ? view.methods : null;
     app.state.authTransport = view && view.transport ? view.transport : null;
+    // A cookie without its token, from a sign-in on another port of this host
+    // or by an older panel, could only read: signing in again gets both.
+    if (view && view.session && !view.csrf_token) view = Object.assign({}, view, { authenticated: false });
     if (view && view.authenticated && view.identity) {
       app.state.session = {
         identity: view.identity,
@@ -144,8 +188,14 @@
       app.state.session = null;
     }
     app.setReadOnly(!!(view && view.authenticated && view.read_only));
+    if (view && view.authenticated) app.setMissingParts(view.missing_parts);
     app.renderSessionIdentity();
     return app.state.session;
+  }
+
+  function fetchSession() {
+    const csrf = csrfToken();
+    return fetch('/api/auth/session', { credentials: 'same-origin', cache: 'no-store', headers: csrf ? { 'X-Veer-CSRF': csrf } : {} });
   }
 
   async function postLogin(body) {
@@ -156,6 +206,7 @@
       body: JSON.stringify(body)
     });
     const payload = await response.json().catch(() => ({}));
+    if (response.ok) storageSet(localStorage, csrfStorageKey, payload.csrf_token || null);
     return { response, payload };
   }
 
@@ -183,7 +234,7 @@
       }
     }
     try {
-      const response = await fetch('/api/auth/session', { credentials: 'same-origin', cache: 'no-store' });
+      const response = await fetchSession();
       if (!response.ok) throw new Error(response.statusText || String(response.status));
       const view = await response.json();
       if (applySessionView(view)) return true;
@@ -195,7 +246,7 @@
   };
 
   app.refreshSessionInfo = async function refreshSessionInfo() {
-    const response = await fetch('/api/auth/session', { credentials: 'same-origin', cache: 'no-store' });
+    const response = await fetchSession();
     if (!response.ok) throw new Error(response.statusText || String(response.status));
     return applySessionView(await response.json());
   };
@@ -282,6 +333,7 @@
     if (typeof app.stopPolling === 'function') app.stopPolling();
     if (typeof app.closeDropdowns === 'function') app.closeDropdowns();
     app.el.appRoot.style.display = 'none';
+    if (typeof app.syncPluginVisibility === 'function') app.syncPluginVisibility();
     // Signed out there is no page to name; the host stays, so a tab whose
     // session ended still says which Veer it belongs to.
     app.documentTitlePage = '';
@@ -348,6 +400,7 @@
       return app.t('auth.error.rateLimited', { seconds });
     }
     if (code === 'invalid_credentials') return app.t(realm === 'system' ? 'auth.error.invalid' : 'auth.error.invalidToken');
+    if (code === 'read_only_key') return app.t('auth.error.readOnlyKey');
     if (code === 'insecure_channel') return app.t('auth.systemUnavailable.insecure_channel');
     if (code === 'realm_disabled') return app.t('auth.error.realmDisabled');
     if (code === 'unavailable') return app.t('auth.error.unavailable');
@@ -420,8 +473,8 @@
       return false;
     }
     app.state.session = null;
+    storageSet(localStorage, csrfStorageKey, null);
     app.clearLegacyToken();
-    if (typeof app.clearPluginAdminToken === 'function') app.clearPluginAdminToken();
     app.renderSessionIdentity();
     app.showTokenModal({ loggedOut: true });
     return true;
@@ -445,7 +498,7 @@
     // user, so it shows the method instead.
     const user = system ? (identity.user || String(identity.name || '').replace(/@system$/, '')) : '';
     el.identityName.textContent = system ? user : app.t('auth.realm.token');
-    if (el.identityRealm) el.identityRealm.textContent = system ? app.t('auth.realm.system') : 'web_token';
+    if (el.identityRealm) el.identityRealm.textContent = app.t(system ? 'auth.realm.system' : 'auth.realm.keySession');
     if (el.identityAvatar) {
       el.identityAvatar.dataset.realm = system ? 'system' : 'token';
       el.identityAvatar.dataset.initial = system ? (Array.from(user)[0] || '?').toUpperCase() : '';

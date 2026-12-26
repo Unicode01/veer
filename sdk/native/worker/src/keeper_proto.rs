@@ -230,6 +230,40 @@ pub fn token_matches(given: &str, want: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// The same lines however the stream is cut into pieces, and none longer
+    /// than the limit.
+    #[test]
+    fn lines_of_a_damaged_stream() {
+        veer_plugin::testing::fuzz::run("keeper lines", 10_000, |fuzz| {
+            let mut stream = Vec::new();
+            for _ in 0..1 + fuzz.below(4) {
+                stream.extend_from_slice(br#"{"version":1,"op":"attach","name":"veer-keeper-x","token":"abc"}"#);
+                stream.push(b'\n');
+            }
+            let stream = fuzz.damaged(&stream);
+            let read = |pieces: &[&[u8]]| {
+                let (mut lines, mut read) = (Lines::new(80), Vec::new());
+                for piece in pieces {
+                    lines.push(piece);
+                    loop {
+                        match lines.next_line() {
+                            Ok(Some(line)) => read.push(line),
+                            Ok(None) => break,
+                            Err(TooLong) => return (read, true),
+                        }
+                    }
+                }
+                (read, false)
+            };
+            let (whole, too_long) = read(&[&stream]);
+            assert_eq!(read(&fuzz.pieces(&stream)), (whole.clone(), too_long));
+            for line in &whole {
+                assert!(line.len() <= 80 && !line.contains(&b'\n'));
+                let _ = parse_request(line);
+            }
+        });
+    }
+
     #[test]
     fn base64_matches_the_standard_encoding() {
         let cases: [(&[u8], &str); 7] = [

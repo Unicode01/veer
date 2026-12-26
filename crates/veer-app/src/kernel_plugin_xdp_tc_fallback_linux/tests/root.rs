@@ -413,11 +413,11 @@ fn same_position(left: &KernelXDPPluginTCFallback, right: &KernelXDPPluginTCFall
     left.key == right.key && left.link_id() == right.link_id()
 }
 
-fn test_catalog(plugin: &LoadedPlugin) -> PluginCatalog {
+pub(crate) fn test_catalog(plugin: &LoadedPlugin) -> PluginCatalog {
     PluginCatalog { plugins: vec![crate::plugin_runtime::builtin_veer_plugin(), plugin.clone()].into(), ..Default::default() }
 }
 
-fn tcx_modes() -> Vec<bool> {
+pub(crate) fn tcx_modes() -> Vec<bool> {
     let mut modes = vec![false];
     if kernel_tcx_supported() {
         modes.insert(0, true);
@@ -425,7 +425,7 @@ fn tcx_modes() -> Vec<bool> {
     modes
 }
 
-fn mode_name(tcx: bool) -> &'static str {
+pub(crate) fn mode_name(tcx: bool) -> &'static str {
     if tcx {
         "tcx"
     } else {
@@ -445,7 +445,7 @@ fn read_ready_ids(path: &Path) -> (u32, u32) {
 /// the plugin and closes for a hot restart; returns its position's link
 /// and program IDs.
 #[allow(clippy::too_many_arguments)]
-fn run_handoff_helper(helper: &str, flag: &str, dir: &Path, object: &str, veth: &Veth, tcx: bool, control: &Path, marker: &Path) -> (u32, u32) {
+fn run_handoff_helper(helper: &str, flag: &str, dir: &Path, object: &str, veth: &Veth, tcx: bool, control: &Path, marker: &Path, first_position: bool) -> (u32, u32) {
     let (ready, close, log) = (control.join("ready"), control.join("close"), control.join("helper.log"));
     let mut child = HelperProcess(spawn_test_helper(
         &format!("kernel_plugin_xdp_tc_fallback_linux::tests::root::{helper}"),
@@ -457,6 +457,7 @@ fn run_handoff_helper(helper: &str, flag: &str, dir: &Path, object: &str, veth: 
             ("VEER_XDP_PLUGIN_TEST_READY", ready.to_string_lossy().into_owned()),
             ("VEER_XDP_PLUGIN_TEST_CLOSE", close.to_string_lossy().into_owned()),
             ("VEER_XDP_TC_FALLBACK_TEST_LEGACY", if tcx { "0" } else { "1" }.into()),
+            ("VEER_XDP_TC_EGRESS_TEST_FIRST_POSITION", if first_position { "1" } else { "0" }.into()),
             (VEER_HOT_RESTART_MARKER_ENV, marker.to_string_lossy().into_owned()),
         ],
         &log,
@@ -487,9 +488,22 @@ fn handoff_helper(flag: &str, plugin: impl Fn(&str, &str, &str) -> LoadedPlugin,
     } else {
         assert!(state.as_ref().is_some_and(|state| state.error.is_empty() && state.attached) && all.len() == 1, "helper state = {state:?} tc fallbacks = {all:?}");
     }
-    let position = &positions[0];
+    let mut position = positions[0].clone();
+    if env("VEER_XDP_TC_EGRESS_TEST_FIRST_POSITION") == "1" {
+        // Where the releases before KERNEL_XDP_PLUGIN_TC_EGRESS_FIRST had it.
+        // A tcx hook takes a program only once.
+        let prog = Program::from_id(tc_position_program_id(&position.key, position.link_id())).expect("the egress program");
+        let key = kernel_xdp_plugin_tc_position_key(position.key.link_index, 0, tcx, true);
+        position.detach().expect("detach the position");
+        let first = attach_kernel_xdp_plugin_tc_fallback(&key, &position.name, Some(&prog), None, None).expect("attach at the first position");
+        let first = KernelXDPPluginTCFallback { plugin_id: position.plugin_id.clone(), hook_id: position.hook_id.clone(), ..first };
+        runtime.state.lock().tc_fallbacks.iter_mut().filter(|item| item.egress()).for_each(|item| *item = first.clone());
+        position = first;
+    }
     let prog_id = tc_position_program_id(&position.key, position.link_id());
-    std::fs::write(env("VEER_XDP_PLUGIN_TEST_READY"), format!("{} {prog_id}\n", position.link_id())).expect("write ready file");
+    let ready = env("VEER_XDP_PLUGIN_TEST_READY");
+    std::fs::write(format!("{ready}.new"), format!("{} {prog_id}\n", position.link_id())).expect("write ready file");
+    std::fs::rename(format!("{ready}.new"), &ready).expect("show the ready file");
     let close = env("VEER_XDP_PLUGIN_TEST_CLOSE");
     while !Path::new(&close).exists() {
         std::thread::sleep(Duration::from_millis(20));
@@ -520,7 +534,7 @@ fn root_kernel_xdp_plugin_tc_fallback_hot_restart_hands_off_in_place() {
         let marker = control.0.join("hot-restart");
         std::fs::write(&marker, "").unwrap();
         let (predecessor_link, predecessor_prog) =
-            run_handoff_helper("helper_kernel_xdp_plugin_tc_fallback_handoff", "VEER_XDP_TC_FALLBACK_HANDOFF_HELPER", &dir.0, &object, &veth, tcx, &control.0, &marker);
+            run_handoff_helper("helper_kernel_xdp_plugin_tc_fallback_handoff", "VEER_XDP_TC_FALLBACK_HANDOFF_HELPER", &dir.0, &object, &veth, tcx, &control.0, &marker, false);
 
         // The predecessor is gone; its tc fallback still runs ahead of the core.
         let key = kernel_xdp_plugin_tc_fallback_key(ifindex, 0, tcx);
@@ -759,10 +773,10 @@ fn root_kernel_xdp_plugin_tc_egress_hot_restart_hands_off_in_place() {
         let marker = control.0.join("hot-restart");
         std::fs::write(&marker, "").unwrap();
         let (predecessor_link, predecessor_prog) =
-            run_handoff_helper("helper_kernel_xdp_plugin_tc_egress_handoff", "VEER_XDP_TC_EGRESS_HANDOFF_HELPER", &dir.0, &object, &veth, tcx, &control.0, &marker);
+            run_handoff_helper("helper_kernel_xdp_plugin_tc_egress_handoff", "VEER_XDP_TC_EGRESS_HANDOFF_HELPER", &dir.0, &object, &veth, tcx, &control.0, &marker, false);
 
         // The predecessor is gone; its egress program still runs.
-        let key = kernel_xdp_plugin_tc_position_key(veth.index(), 0, tcx, true);
+        let key = kernel_xdp_plugin_tc_position_key(veth.index(), KERNEL_XDP_PLUGIN_TC_EGRESS_FIRST, tcx, true);
         let got = tc_position_program_id(&key, predecessor_link);
         assert_eq!(got, predecessor_prog, "{name}: egress program after predecessor exit = {got}, want {predecessor_prog}");
 
@@ -793,4 +807,90 @@ fn root_kernel_xdp_plugin_tc_egress_hot_restart_hands_off_in_place() {
 #[ignore = "helper process of root_kernel_xdp_plugin_tc_egress_hot_restart_hands_off_in_place"]
 fn helper_kernel_xdp_plugin_tc_egress_handoff() {
     handoff_helper("VEER_XDP_TC_EGRESS_HANDOFF_HELPER", tc_egress_test_plugin, true);
+}
+
+/// Stands in for the core's NPTv6 program.
+const NPTV6_TEST_SOURCE: &str = r#"
+#define SEC(name) __attribute__((section(name), used))
+struct __sk_buff;
+SEC("tc/nptv6") int nptv6_egress(struct __sk_buff *skb) { return -1; }
+char __license[] SEC("license") = "GPL";
+"#;
+
+/// The programs of a hook as the kernel runs them, by link ID (tcx) or
+/// handle (cls_bpf, whose filters it lists by priority).
+fn egress_order(ifindex: i64, tcx: bool) -> Vec<u32> {
+    if tcx {
+        return bpflink::query_programs(ifindex as i32, AttachType::TCX_EGRESS).unwrap().programs.iter().filter_map(|prog| prog.link_id()).collect();
+    }
+    let mut filters: Vec<(u16, u32)> =
+        tcnl::filter_list(ifindex as i32, HANDLE_MIN_EGRESS).unwrap().iter().filter(|filter| filter.bpf.is_some()).map(|filter| (filter.priority, filter.handle)).collect();
+    filters.sort();
+    filters.into_iter().map(|(_, handle)| handle).collect()
+}
+
+// An egress program that an earlier release attached first, ahead of the
+// NPTv6 program, moves behind it in the hot restart to this one.
+#[test]
+#[ignore = "root: needs clang, VEER_TEST_BPFFS and the wrapper's private network namespace"]
+fn root_kernel_xdp_plugin_tc_egress_hot_restart_moves_behind_nptv6() {
+    use crate::kernel_nptv6_linux::{KERNEL_NPTV6_FILTER_HANDLE, KERNEL_NPTV6_FILTER_PRIO};
+    for tcx in tcx_modes() {
+        let name = mode_name(tcx);
+        let Some((bpf_root, _remove_bpf_root)) = bpf_state_root(&format!("tc-egress-move-{name}")) else { return };
+        let state_root = crate::db::test_support::TempDir::new();
+        let _env = EnvGuard::set(&[(VEER_BPF_STATE_DIR_ENV, &bpf_root), (VEER_RUNTIME_STATE_DIR_ENV, &*state_root.0.to_string_lossy())]);
+        let _clear = Defer(|| clear_kernel_hot_restart_state(crate::kernel_plugin_xdp_linux::KERNEL_XDP_PLUGIN_RUNTIME_ENGINE));
+        let dir = crate::db::test_support::TempDir::new();
+        let Some(object) = compile_bpf(&dir.0, "xdp_egress", TC_EGRESS_TEST_SOURCE, false) else { return };
+        let Some(nptv6_object) = compile_bpf(&dir.0, "nptv6", NPTV6_TEST_SOURCE, false) else { return };
+        let Some(veth) = Veth::new("vtm", 9000) else { return };
+
+        let control = crate::db::test_support::TempDir::new();
+        let marker = control.0.join("hot-restart");
+        std::fs::write(&marker, "").unwrap();
+        let (predecessor_link, predecessor_prog) =
+            run_handoff_helper("helper_kernel_xdp_plugin_tc_egress_handoff", "VEER_XDP_TC_EGRESS_HANDOFF_HELPER", &dir.0, &object, &veth, tcx, &control.0, &marker, true);
+        let old_key = kernel_xdp_plugin_tc_position_key(veth.index(), 0, tcx, true);
+        assert_eq!(tc_position_program_id(&old_key, predecessor_link), predecessor_prog, "{name}: the predecessor's egress program");
+
+        let coll = veer_ebpf::Collection::new(&veer_ebpf::CollectionSpec::from_file(&nptv6_object).unwrap()).unwrap();
+        let prog = coll.program("nptv6_egress").unwrap();
+        let mut nptv6_link = None;
+        let nptv6 = if tcx {
+            let options = bpflink::TcxOptions { interface: veth.index() as i32, program: prog, attach: AttachType::TCX_EGRESS, anchor: None, expected_revision: 0 };
+            nptv6_link.insert(bpflink::attach_tcx(&options).unwrap()).id().unwrap()
+        } else {
+            let filter = BpfFilter {
+                link_index: veth.index() as i32,
+                parent: HANDLE_MIN_EGRESS,
+                priority: KERNEL_NPTV6_FILTER_PRIO,
+                handle: tcnl::make_handle(0, KERNEL_NPTV6_FILTER_HANDLE),
+                protocol: ETH_P_ALL,
+                fd: prog.fd(),
+                name: "nptv6_egress".into(),
+                direct_action: true,
+                ..Default::default()
+            };
+            tcnl::filter_replace(&filter).unwrap();
+            filter.handle
+        };
+        let old = if tcx { predecessor_link } else { old_key.handle };
+        assert_eq!(egress_order(veth.index(), tcx), [old, nptv6], "{name}: before the takeover");
+
+        std::fs::remove_file(&marker).unwrap();
+        let plugin = tc_egress_test_plugin(&dir.0.to_string_lossy(), &object, &veth.target);
+        let runtime = new_kernel_xdp_plugin_pipeline_runtime(Some(fallback_config(tcx)));
+        let _close = Defer(|| {
+            let _ = runtime.close();
+        });
+        let state = runtime.reconcile(&test_catalog(&plugin)).state_for(plugin.id());
+        let egress = egress_positions(&runtime);
+        assert!(state.as_ref().is_some_and(|state| state.error.is_empty()) && egress.len() == 1, "{name}: successor state = {state:?} egress = {egress:?}");
+        let new = if tcx { egress[0].link_id() } else { egress[0].key.handle };
+        assert_eq!(egress_order(veth.index(), tcx), [nptv6, new], "{name}: after the takeover");
+        assert!(!kernel_xdp_plugin_tc_fallback_pin_path(&old_key).exists(), "{name}: the old pin is still there");
+        assert!(frame(&veth.target, &veth.peer, 2), "{name}: send a frame out of the target");
+        wait_fb_counter(&runtime, 2, 1);
+    }
 }

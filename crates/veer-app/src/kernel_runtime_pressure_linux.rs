@@ -11,6 +11,7 @@ use veer_gocompat::log;
 use veer_gocompat::time::{GoDuration, GoTime};
 
 use crate::config::go_trim_space;
+use crate::kernel_capacity::kernel_map_is_placeholder;
 use crate::kernel_runtime::{KERNEL_ENGINE_TC, KERNEL_ENGINE_XDP};
 use crate::kernel_runtime_chain_linux::OrderedKernelRuleRuntime;
 use crate::kernel_runtime_degraded_linux::kernel_runtime_counts_for_idle_growth_decision;
@@ -49,12 +50,22 @@ pub struct KernelRuntimePressureState {
     pub flows_capacity: i64,
     pub nat_entries: i64,
     pub nat_capacity: i64,
+    /// The next maintenance pass reclaims unused shared NAT ports
+    /// ([`kernel_nat_ports_crowded`]). No pressure: nothing moves to
+    /// userspace for it.
+    pub nat_ports_crowded: bool,
     /// How long this sample is trusted; see
     /// [`kernel_runtime_pressure_sample_every`].
     pub sample_every: GoDuration,
 }
 
 impl KernelRuntimePressureState {
+    /// Every maintenance pass scans all maps: under pressure, as in Go, and
+    /// while unused shared NAT ports crowd a nat_ports map.
+    pub fn wants_full_maintenance(&self) -> bool {
+        self.active || self.nat_ports_crowded
+    }
+
     /// Go `trustedFor`.
     pub fn trusted_for(&self) -> GoDuration {
         if self.sample_every > GoDuration(0) {
@@ -72,6 +83,30 @@ impl KernelRuntimePressureState {
 /// (131072 per map by default) however few entries it holds.
 pub fn detail_counts_exact_at(counts: &KernelRuntimeMapCountSnapshot, now: &GoTime) -> bool {
     !now.is_zero() && counts.detail_sampled_at == *now
+}
+
+/// Whether an active nat_ports map of `capacity` entries is half full, its
+/// shared ports included.
+///
+/// A shared port keeps its entry when its last mapping ends, until the
+/// second full maintenance pass after that reclaims it, with passes one to
+/// two minutes apart, and the programs take ports in turn. So many short
+/// connections leave an entry for every port of the NAT port range (12768
+/// by default), for each protocol and uplink. Those do not count as NAT entries and cause no pressure, but a
+/// full map has no room for a port another uplink needs. Ports in use are
+/// no more than mappings, which always fit (kernelcap
+/// `nat_map_limit_for_flows`), so with a pass every ten seconds from half
+/// full on, the unused ones make room again. Not in Go, whose NAT maps had
+/// as many entries as the flow map.
+pub fn kernel_nat_ports_crowded(capacity: u32, entries: i64) -> bool {
+    !kernel_map_is_placeholder(capacity) && entries * 2 >= capacity as i64
+}
+
+/// [`kernel_nat_ports_crowded`] for either family's active map.
+fn kernel_runtime_nat_ports_crowded(refs: &KernelRuntimeMapRefs<'_>, counts: &KernelRuntimeMapCountSnapshot) -> bool {
+    [(refs.nat_v4, counts.nat_ports_map_entries_v4), (refs.nat_v6, counts.nat_ports_map_entries_v6)]
+        .into_iter()
+        .any(|(m, entries)| m.is_some_and(|m| kernel_nat_ports_crowded(m.max_entries(), entries)))
 }
 
 /// The level of a pressure state (Go reads `state.level`).
@@ -176,6 +211,7 @@ impl TcRuntimeState {
         self.runtime_map_counts = counts.clone();
         let mut next = build_kernel_runtime_pressure_state_from_detailed_counts(&self.pressure_state.level, &refs, &counts, true);
         next.sampled_at = now.clone();
+        next.nat_ports_crowded = kernel_runtime_nat_ports_crowded(&refs, &counts);
         next.sample_every = kernel_runtime_pressure_sample_every(&self.pressure_state, &next);
         log_kernel_runtime_pressure_transition(KERNEL_ENGINE_TC, &self.pressure_state, &next);
         self.pressure_state = next;
@@ -244,6 +280,7 @@ impl XdpRuntimeState {
         self.runtime_map_counts = counts.clone();
         let mut next = build_kernel_runtime_pressure_state_from_detailed_counts(&self.pressure_state.level, &refs, &counts, include_nat);
         next.sampled_at = now.clone();
+        next.nat_ports_crowded = kernel_runtime_nat_ports_crowded(&refs, &counts);
         next.sample_every = kernel_runtime_pressure_sample_every(&self.pressure_state, &next);
         log_kernel_runtime_pressure_transition(KERNEL_ENGINE_XDP, &self.pressure_state, &next);
         self.pressure_state = next;

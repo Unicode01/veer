@@ -67,6 +67,11 @@ fn handler(cfg: Config, db: Option<&Db>, pm: Option<Arc<ProcessManager>>) -> Box
     build_api_handler(Arc::new(cfg), db.cloned(), pm)
 }
 
+/// The local socket as root: where plugins are installed.
+fn local_handler(cfg: Config, db: Option<&Db>, pm: Option<Arc<ProcessManager>>) -> BoxHandler {
+    crate::api::local_api_handler_for_test(Arc::new(cfg), db.cloned(), pm)
+}
+
 // ---- api_plugin_audit_test.go ----
 
 #[test]
@@ -135,26 +140,24 @@ fn plugin_event_dead_letter_admin_api() {
     };
     make_dead("30000000000000000000000000000001");
     let dir = TempDir::new();
-    let cfg = plugins_enabled_test_config(Config { web_token: "event-token".into(), plugin_admin_token: "event-admin".into(), plugins_dir: dir.join("plugins"), ..Default::default() });
+    let cfg = plugins_enabled_test_config(Config { api_key: "event-token".into(), plugins_dir: dir.join("plugins"), ..Default::default() });
     let handler = handler(cfg, Some(&db.db), None);
-    let call = |method: &str, path: &str, body: &str, admin: bool| {
-        let mut headers = vec![("Authorization", "Bearer event-token")];
-        if admin {
-            headers.push((PLUGIN_ADMIN_TOKEN_HEADER, "event-admin"));
-        }
-        serve(&handler, request(method, path, body.as_bytes(), &headers))
+    // The API key is all a retry or a discard takes.
+    let call = |method: &str, path: &str, body: &str, key: bool| {
+        let headers: &[(&str, &str)] = if key { &[("Authorization", "Bearer event-token")] } else { &[] };
+        serve(&handler, request(method, path, body.as_bytes(), headers))
     };
-    let listed = call("GET", "/api/plugin-event-dead-letters?plugin_id=event_sink&limit=10", "", false);
+    let listed = call("GET", "/api/plugin-event-dead-letters?plugin_id=event_sink&limit=10", "", true);
     assert!(listed.code() == 200 && body_has(&listed, r#""last_error":"handler failed""#) && body_has(&listed, r#""id":"#), "{}", listed.body_string());
     let body = r#"{"plugin_id":"event_sink","delivery_id":"30000000000000000000000000000001"}"#;
-    assert_eq!(call("POST", "/api/plugin-event-dead-letters/retry", body, false).code(), 403);
+    assert_eq!(call("POST", "/api/plugin-event-dead-letters/retry", body, false).code(), 401);
     let retried = call("POST", "/api/plugin-event-dead-letters/retry", body, true);
     assert!(retried.code() == 200 && body_has(&retried, r#""status":"pending""#), "{}", retried.body_string());
     make_dead("30000000000000000000000000000002");
     let body = r#"{"plugin_id":"event_sink","delivery_id":"30000000000000000000000000000002"}"#;
     let discarded = call("POST", "/api/plugin-event-dead-letters/discard", body, true);
     assert!(discarded.code() == 200 && body_has(&discarded, r#""discarded":true"#), "{}", discarded.body_string());
-    let listed = call("GET", "/api/plugin-event-dead-letters", "", false);
+    let listed = call("GET", "/api/plugin-event-dead-letters", "", true);
     assert_eq!((listed.code(), listed.body_string().trim()), (200, "[]"));
 }
 
@@ -163,7 +166,7 @@ fn plugin_event_dead_letter_admin_api() {
 #[test]
 fn plugin_prometheus_metrics_requires_auth() {
     let db = open_test_db();
-    let handler = handler(Config { web_token: "metrics-token".into(), ..Default::default() }, Some(&db.db), None);
+    let handler = handler(Config { api_key: "metrics-token".into(), ..Default::default() }, Some(&db.db), None);
     assert_eq!(serve(&handler, request("GET", "/metrics", b"", &[])).code(), 401);
     let bearer = [("Authorization", "Bearer metrics-token")];
     assert_eq!(serve(&handler, request("POST", "/metrics", b"", &bearer)).code(), 405);
@@ -266,14 +269,12 @@ fn plugin_prometheus_identifiers_and_values_follow_go() {
 const PACKAGE_TOKEN: &str = "package-token";
 
 fn package_config(dir: &TempDir) -> Config {
-    let mut cfg = plugins_enabled_test_config(Config { web_token: PACKAGE_TOKEN.into(), plugins_dir: dir.join("plugins"), ..Default::default() });
-    cfg.plugins_remote_install_enabled = true;
-    cfg
+    plugins_enabled_test_config(Config { api_key: PACKAGE_TOKEN.into(), plugins_dir: dir.join("plugins"), ..Default::default() })
 }
 
 /// Go `performPluginPackageAPIRequest`.
 fn package_request(handler: &BoxHandler, method: &str, path: &str, body: &[u8]) -> ResponseWriter {
-    serve(handler, request(method, path, body, &[("Authorization", "Bearer package-token"), (PLUGIN_ADMIN_TOKEN_HEADER, "test-plugin-admin")]))
+    serve(handler, request(method, path, body, &[("Authorization", "Bearer package-token")]))
 }
 
 fn to_json<T: json::Marshal + ?Sized>(value: &T) -> Vec<u8> {
@@ -284,7 +285,8 @@ fn to_json<T: json::Marshal + ?Sized>(value: &T) -> Vec<u8> {
 fn plugin_package_apis_require_authentication() {
     let dir = TempDir::new();
     let db = open_test_db();
-    let mut cfg = Config { web_token: PACKAGE_TOKEN.into(), plugins_dir: dir.join("plugins"), ..Default::default() };
+    // The retired switch opens nothing; the network asks for credentials first.
+    let mut cfg = Config { api_key: PACKAGE_TOKEN.into(), plugins_dir: dir.join("plugins"), ..Default::default() };
     cfg.plugins_remote_install_enabled = true;
     let handler = handler(cfg, Some(&db.db), None);
     for (index, (method, path)) in [
@@ -324,50 +326,33 @@ fn plugin_package_apis_require_authentication() {
     }
 }
 
+/// Over the network not even the API key installs a package; root on the
+/// host does, through the local socket.
 #[test]
-fn plugin_package_mutations_require_separate_admin_token() {
+fn plugin_packages_install_only_from_the_host() {
     let dir = TempDir::new();
     let db = open_test_db();
-    let mut cfg = plugins_enabled_test_config(Config {
-        web_token: PACKAGE_TOKEN.into(),
-        plugin_admin_token: "package-admin".into(),
-        plugins_dir: dir.join("plugins"),
-        ..Default::default()
-    });
-    cfg.plugins_remote_install_enabled = true;
-    let handler = handler(cfg, Some(&db.db), None);
+    let network = handler(package_config(&dir), Some(&db.db), None);
     let archive = build_plugin_package_for_test(&PluginPackageTestSpec::new("admin_gate", "1.0.0"));
-    let stage = |admin: &str| {
-        let mut headers = vec![("Authorization", "Bearer package-token")];
-        if !admin.is_empty() {
-            headers.push((PLUGIN_ADMIN_TOKEN_HEADER, admin));
-        }
-        serve(&handler, request("POST", "/api/plugin-packages/stage", &archive, &headers))
-    };
-    assert_eq!(stage("").code(), 403);
-    assert_eq!(stage("wrong").code(), 403);
-    let rec = stage("package-admin");
+    let stage = |headers: &[(&str, &str)]| serve(&network, request("POST", "/api/plugin-packages/stage", &archive, headers));
+    assert_eq!(stage(&[]).code(), 401);
+    assert_eq!(stage(&[("Authorization", "Bearer wrong")]).code(), 401);
+    // A header of the old plugin administrator token neither helps nor hurts.
+    let rec = stage(&[("Authorization", "Bearer package-token"), ("X-Veer-Plugin-Admin", "whatever")]);
+    assert!(rec.code() == 403 && body_has(&rec, "veer plugin install"), "{} {}", rec.code(), rec.body_string());
+    let rec = serve(&network, request("GET", "/api/plugin-admin/status", b"", &[("Authorization", "Bearer package-token")]));
+    assert_eq!(rec.code(), 200, "{}", rec.body_string());
+    assert_eq!(rec.body_string().trim(), r#"{"exec_enabled":true,"remote_install_enabled":false}"#);
+    let host = local_handler(package_config(&dir), Some(&db.db), None);
+    let rec = serve(&host, request("POST", "/api/plugin-packages/stage", &archive, &[]));
     assert_eq!(rec.code(), 201, "{}", rec.body_string());
-    let rec = serve(&handler, request("GET", "/api/plugin-admin/status", b"", &[("Authorization", "Bearer package-token"), (PLUGIN_ADMIN_TOKEN_HEADER, "package-admin")]));
-    assert!(rec.code() == 200 && body_has(&rec, r#""configured":true"#) && body_has(&rec, r#""authorized":true"#), "{}", rec.body_string());
-}
-
-#[test]
-fn plugin_package_mutations_are_disabled_without_admin_token() {
-    let dir = TempDir::new();
-    let db = open_test_db();
-    let mut cfg = package_config(&dir);
-    cfg.plugin_admin_token = String::new();
-    let handler = handler(cfg, Some(&db.db), None);
-    let rec = serve(&handler, request("POST", "/api/plugin-packages/stage", b"invalid", &[("Authorization", "Bearer package-token")]));
-    assert!(rec.code() == 403 && body_has(&rec, "disabled"), "{}", rec.body_string());
 }
 
 #[test]
 fn plugin_package_apply_api_rejects_legacy_approval_field() {
     let dir = TempDir::new();
     let db = open_test_db();
-    let handler = handler(package_config(&dir), Some(&db.db), None);
+    let handler = local_handler(package_config(&dir), Some(&db.db), None);
     let rec = package_request(&handler, "POST", "/api/plugin-packages/apply", b"{\n  \"stage_id\": \"0123456789abcdef0123456789abcdef\",\n  \"allow_unsigned\": true\n}");
     assert!(rec.code() == 400 && body_has(&rec, "invalid request body"), "{}", rec.body_string());
 }
@@ -378,7 +363,7 @@ fn plugin_package_api_stages_first_seen_signed_publisher_without_pretrust() {
     let db = open_test_db();
     let mut cfg = package_config(&dir);
     cfg.plugins_require_signed = Some(Box::new(true));
-    let handler = handler(cfg, Some(&db.db), None);
+    let handler = local_handler(cfg, Some(&db.db), None);
     let signer = TestSigner::generate();
     let archive = build_plugin_package_for_test(&PluginPackageTestSpec::new("api_first_seen", "1.0.0"));
     let signature = sign_plugin_package_for_test(&signer, &archive);
@@ -401,7 +386,7 @@ fn plugin_package_api_stages_first_seen_signed_publisher_without_pretrust() {
 fn plugin_package_api_rejects_detached_signature_headers() {
     let dir = TempDir::new();
     let db = open_test_db();
-    let handler = handler(package_config(&dir), Some(&db.db), None);
+    let handler = local_handler(package_config(&dir), Some(&db.db), None);
     let archive = build_plugin_package_for_test(&PluginPackageTestSpec::new("detached_signature", "1.0.0"));
     let rec = serve(
         &handler,
@@ -409,7 +394,7 @@ fn plugin_package_api_rejects_detached_signature_headers() {
             "POST",
             "/api/plugin-packages/stage",
             &archive,
-            &[("Authorization", "Bearer package-token"), (PLUGIN_ADMIN_TOKEN_HEADER, "test-plugin-admin"), ("X-Veer-Plugin-Signature", "legacy-sidecar")],
+            &[("Authorization", "Bearer package-token"), ("X-Veer-Plugin-Signature", "legacy-sidecar")],
         ),
     );
     assert!(rec.code() == 400 && body_has(&rec, ".veerpkg"), "{}", rec.body_string());
@@ -419,7 +404,7 @@ fn plugin_package_api_rejects_detached_signature_headers() {
 fn plugin_package_batch_api_end_to_end() {
     let dir = TempDir::new();
     let db = open_test_db();
-    let handler = handler(package_config(&dir), Some(&db.db), None);
+    let handler = local_handler(package_config(&dir), Some(&db.db), None);
     let mut requests = Vec::new();
     for plugin_id in ["api_batch_a", "api_batch_b"] {
         let archive = build_plugin_package_for_test(&PluginPackageTestSpec::new(plugin_id, "1.0.0"));
@@ -443,13 +428,12 @@ fn plugin_package_batch_api_end_to_end() {
 fn plugin_package_provenance_api_reports_installed_trust_state() {
     let dir = TempDir::new();
     let db = open_test_db();
-    let mut cfg = plugins_enabled_test_config(Config { web_token: PACKAGE_TOKEN.into(), plugins_dir: dir.join("plugins"), ..Default::default() });
+    let cfg = plugins_enabled_test_config(Config { api_key: PACKAGE_TOKEN.into(), plugins_dir: dir.join("plugins"), ..Default::default() });
     {
         let manager = crate::plugin_package_trust::new_plugin_package_manager(Some(Arc::new(cfg.clone())), Some(db.db.clone()), None).unwrap();
         let provenance = plugin_package_provenance_for_test("api_origin", "1.0.0", "c");
         manager.apply_plugin_package_provenance("api_origin", Some(&provenance), &veer_gocompat::time::GoTime::now().utc().format(veer_gocompat::time::RFC3339_NANO)).unwrap();
     }
-    cfg.plugins_remote_install_enabled = true;
     let handler = handler(cfg, Some(&db.db), None);
     let rec = package_request(&handler, "GET", "/api/plugin-packages/provenance?plugin_id=api_origin", b"");
     assert_eq!(rec.code(), 200, "{}", rec.body_string());
@@ -462,7 +446,7 @@ fn plugin_package_provenance_api_reports_installed_trust_state() {
 fn plugin_package_api_end_to_end() {
     let dir = TempDir::new();
     let db = open_test_db();
-    let handler = handler(package_config(&dir), Some(&db.db), None);
+    let handler = local_handler(package_config(&dir), Some(&db.db), None);
     let signer = TestSigner::generate();
     let trust_body = to_json(&PluginTrustKeyRequest {
         name: "API Publisher".into(),
@@ -546,36 +530,32 @@ fn plugin_repository_api_manages_pinned_repository_configuration() {
     server.publish(1, &[]);
     let dir = TempDir::new();
     let db = open_test_db();
-    let mut cfg = plugins_enabled_test_config(Config {
-        web_token: "repository-token".into(),
-        plugin_admin_token: "repository-admin".into(),
-        plugins_dir: dir.join("plugins"),
-        ..Default::default()
-    });
-    cfg.plugins_remote_install_enabled = true;
-    let handler = handler(cfg, Some(&db.db), None);
+    let cfg = plugins_enabled_test_config(Config { api_key: "repository-token".into(), plugins_dir: dir.join("plugins"), ..Default::default() });
+    let network = handler(cfg.clone(), Some(&db.db), None);
+    let handler = local_handler(cfg, Some(&db.db), None);
     let body = to_json(&server.request("official", "stable"));
-    let perform = |method: &str, target: &str, body: &[u8], admin: bool| {
-        let mut headers = vec![("Authorization", "Bearer repository-token")];
-        if admin {
-            headers.push((PLUGIN_ADMIN_TOKEN_HEADER, "repository-admin"));
-        }
-        serve(&handler, request(method, target, body, &headers))
+    // Repositories are kept on the host: the network is refused even with the key.
+    let remote = |method: &str, target: &str, key: bool| {
+        let headers: &[(&str, &str)] = if key { &[("Authorization", "Bearer repository-token")] } else { &[] };
+        serve(&network, request(method, target, &body, headers)).code()
     };
-    assert_eq!(perform("POST", "/api/plugin-repositories", &body, false).code(), 403);
+    assert_eq!(remote("POST", "/api/plugin-repositories", false), 401);
+    assert_eq!(remote("POST", "/api/plugin-repositories", true), 403);
+    assert_eq!(remote("GET", "/api/plugin-repositories/updates", true), 403);
+    assert_eq!(remote("PUT", "/api/plugin-repository-policies", true), 403);
+    let perform = |method: &str, target: &str, body: &[u8], _root: bool| serve(&handler, request(method, target, body, &[]));
     let added = perform("POST", "/api/plugin-repositories", &body, true);
     assert!(added.code() == 201 && body_has(&added, r#""root_sha256""#) && !body_has(&added, r#""root":"#), "{}", added.body_string());
-    let listed = perform("GET", "/api/plugin-repositories", b"", false);
+    let listed = perform("GET", "/api/plugin-repositories", b"", true);
     assert!(listed.code() == 200 && body_has(&listed, r#""id":"official""#), "{}", listed.body_string());
-    let catalog = perform("GET", "/api/plugin-repositories/catalog?repository_id=official", b"", false);
+    let catalog = perform("GET", "/api/plugin-repositories/catalog?repository_id=official", b"", true);
     assert!(catalog.code() == 404 && body_has(&catalog, "has not been refreshed"), "{}", catalog.body_string());
     let policy_body = br#"{"plugin_id":"demo_plugin","repository_id":"official","channel":"stable","pinned_version":"1.0.0","hold":true}"#;
-    assert_eq!(perform("PUT", "/api/plugin-repository-policies", policy_body, false).code(), 403);
     let policy = perform("PUT", "/api/plugin-repository-policies", policy_body, true);
     assert!(policy.code() == 200 && body_has(&policy, r#""pinned_version":"1.0.0""#) && body_has(&policy, r#""hold":true"#), "{}", policy.body_string());
-    let policies = perform("GET", "/api/plugin-repository-policies", b"", false);
+    let policies = perform("GET", "/api/plugin-repository-policies", b"", true);
     assert!(policies.code() == 200 && body_has(&policies, r#""plugin_id":"demo_plugin""#), "{}", policies.body_string());
-    let updates = perform("GET", "/api/plugin-repositories/updates", b"", false);
+    let updates = perform("GET", "/api/plugin-repositories/updates", b"", true);
     assert_eq!((updates.code(), updates.body_string().trim()), (200, "[]"));
     let rec = perform("DELETE", "/api/plugin-repositories", br#"{"id":"official"}"#, true);
     assert!(rec.code() == 409 && body_has(&rec, "referenced by policy"), "{}", rec.body_string());
@@ -593,9 +573,7 @@ fn repository_fetch_from_a_handler_on_the_blocking_pool_works() {
     server.publish(1, &[]);
     let dir = TempDir::new();
     let db = open_test_db();
-    let mut cfg = plugins_enabled_test_config(Config { plugins_dir: dir.join("plugins"), ..Default::default() });
-    cfg.plugins_remote_install_enabled = true;
-    let cfg = Arc::new(cfg);
+    let cfg = Arc::new(plugins_enabled_test_config(Config { plugins_dir: dir.join("plugins"), ..Default::default() }));
     {
         let manager = crate::plugin_package_trust::new_plugin_package_manager(Some(Arc::clone(&cfg)), Some(db.db.clone()), None).unwrap();
         manager.add_repository(&server.request("official", "stable")).unwrap();
@@ -625,7 +603,7 @@ fn repository_fetch_from_a_handler_on_the_blocking_pool_works() {
 #[test]
 fn plugin_sdk_contract_api_requires_auth_and_matches_runtime() {
     let db = open_test_db();
-    let handler = handler(Config { web_token: "contract-token".into(), ..Default::default() }, Some(&db.db), None);
+    let handler = handler(Config { api_key: "contract-token".into(), ..Default::default() }, Some(&db.db), None);
     assert_eq!(serve(&handler, request("GET", "/api/plugin-sdk-contract", b"", &[])).code(), 401);
     let bearer = [("Authorization", "Bearer contract-token")];
     assert_eq!(serve(&handler, request("POST", "/api/plugin-sdk-contract", b"", &bearer)).code(), 405);
@@ -638,13 +616,17 @@ fn plugin_sdk_contract_api_requires_auth_and_matches_runtime() {
 
 // ---- api_plugin_install_policy_test.go ----
 
+/// Go's switch opened these routes to the network; nothing does now, the
+/// switch least of all. Reading what was installed stays.
 #[test]
 fn plugin_remote_install_policy() {
     let dir = TempDir::new();
     let db = open_test_db();
-    let cfg = Config { web_token: "web-token".into(), plugin_admin_token: "admin-token".into(), plugins_dir: dir.join("plugins"), ..Default::default() };
+    let mut cfg = Config { api_key: "web-token".into(), plugins_dir: dir.join("plugins"), ..Default::default() };
+    cfg.plugins_remote_install_enabled = true;
+    cfg.plugins_require_signed = Some(Box::new(false));
     let disabled = handler(cfg.clone(), Some(&db.db), None);
-    let admin = [("Authorization", "Bearer web-token"), (PLUGIN_ADMIN_TOKEN_HEADER, "admin-token")];
+    let admin = [("Authorization", "Bearer web-token")];
     for path in [
         "/api/plugins/reload",
         "/api/plugin-packages/stage",
@@ -659,21 +641,22 @@ fn plugin_remote_install_policy() {
         "/api/plugin-repositories/plan",
         "/api/plugin-repository-policies",
     ] {
-        let rec = serve(&disabled, request("POST", path, b"{}", &admin));
-        assert!(rec.code() == 403 && body_has(&rec, "plugins_remote_install_enabled"), "{path}: {} {}", rec.code(), rec.body_string());
+        // Reading the package routes stays (their own method check answers).
+        let methods: &[&str] = if path.starts_with("/api/plugin-packages/") { &["POST", "PUT", "DELETE"] } else { &["GET", "POST", "PUT", "DELETE"] };
+        for &method in methods {
+            let rec = serve(&disabled, request(method, path, b"{}", &admin));
+            assert!(rec.code() == 403 && body_has(&rec, "veer plugin install"), "{method} {path}: {} {}", rec.code(), rec.body_string());
+        }
     }
     for path in ["/api/plugins", "/api/plugin-admin/status", "/api/plugin-packages/history?plugin_id=demo", "/api/plugin-audit"] {
         let rec = serve(&disabled, request("GET", path, b"", &[("Authorization", "Bearer web-token")]));
         assert_eq!(rec.code(), 200, "{path}: {}", rec.body_string());
     }
-    assert!(!cfg.plugin_remote_install_enabled() && cfg.plugin_exec_enabled(), "default must allow local exec and disable remote installation");
-    let mut enabled_cfg = cfg;
-    enabled_cfg.plugins_remote_install_enabled = true;
-    assert!(!enabled_cfg.plugin_exec_enabled(), "remote installation must disable exec");
-    enabled_cfg.plugins_require_signed = Some(Box::new(false));
-    let enabled = handler(enabled_cfg, Some(&db.db), None);
     let archive = build_plugin_package_for_test(&PluginPackageTestSpec::new("policy_plugin", "1.0.0"));
-    let rec = serve(&enabled, request("POST", "/api/plugin-packages/stage", &archive, &admin));
+    let rec = serve(&disabled, request("POST", "/api/plugin-packages/stage", &archive, &admin));
+    assert_eq!(rec.code(), 403, "{}", rec.body_string());
+    let host = local_handler(cfg, Some(&db.db), None);
+    let rec = serve(&host, request("POST", "/api/plugin-packages/stage", &archive, &[]));
     assert_eq!(rec.code(), 201, "{}", rec.body_string());
 }
 
@@ -688,7 +671,7 @@ fn plugins_default_disabled_do_not_scan_and_core_api_stays_available() {
         r#"{"api_version":"v1","id":"disabled_plugin","name":"Disabled Plugin","version":"0.1.0","kind":"control","control":{"main":"control.js","permissions":["plugin.register"]}}"#,
     );
     write_plugin_control_script(&dir.0, "disabled_plugin", r#"throw new Error("must not execute");"#);
-    let cfg = Config { web_token: "test-token".into(), plugins_dir: dir.0.to_string_lossy().into_owned(), ..Default::default() };
+    let cfg = Config { api_key: "test-token".into(), plugins_dir: dir.0.to_string_lossy().into_owned(), ..Default::default() };
     assert!(!cfg.plugins_enabled(), "explicit opt-in");
     let catalog = crate::plugin_dataplane::load_plugin_catalog_with_control_registration(Some(&cfg));
     assert!(!catalog.external_plugins_enabled);
@@ -717,7 +700,10 @@ fn plugins_default_disabled_do_not_scan_and_core_api_stays_available() {
     let bearer = [("Authorization", "Bearer test-token")];
     for path in ["/api/plugins", "/api/rules", "/api/sites", "/api/ranges", "/api/egress-nats", "/api/managed-networks", "/api/ipv6-assignments", "/api/tags"] {
         let rec = serve(&handler, request("GET", path, b"", &bearer));
-        assert_eq!(rec.code(), 200, "{path}: {}", rec.body_string());
+        let managed = path.starts_with("/api/managed") || path == "/api/ipv6-assignments";
+        let missing = (path == "/api/sites" && !crate::edition::SITES) || (managed && !crate::edition::MANAGED_NET);
+        let want = if missing { 501 } else { 200 };
+        assert_eq!(rec.code(), want, "{path}: {}", rec.body_string());
         if path == "/api/plugins" {
             let response: GoValue = decode(&rec);
             let plugins = match &response {
@@ -751,7 +737,7 @@ fn plugins_default_disabled_do_not_initialize_control_or_dataplane_state() {
     let plugins_dir = root.join("plugins");
     let database_path = root.join("forward.db");
     let db = crate::db::init_db(&database_path).unwrap();
-    let cfg = Arc::new(Config { plugins_dir: plugins_dir.clone(), web_token: "test-token".into(), ..Default::default() });
+    let cfg = Arc::new(Config { plugins_dir: plugins_dir.clone(), api_key: "test-token".into(), ..Default::default() });
     let control = crate::plugin_control_runtime::new_plugin_control_runtime(&db, &cfg, std::sync::Weak::new());
     assert!(control.as_plugin_control_manager().is_none(), "plugins-disabled control runtime is the disabled one");
     let snapshot = control.reconcile(&crate::plugin_runtime::load_plugin_catalog(Some(&cfg)));
@@ -831,7 +817,7 @@ fn plugin_cfg(dir: &TempDir) -> Config {
     plugins_enabled_test_config(Config {
         web_bind: "127.0.0.1".into(),
         web_port: 8080,
-        web_token: "test-token".into(),
+        api_key: "test-token".into(),
         plugins_dir: dir.0.to_string_lossy().into_owned(),
         ..Default::default()
     })
@@ -1146,7 +1132,7 @@ plugin.resource({
 });
 "#,
     );
-    let cfg = plugins_enabled_test_config(Config { web_token: "schema-token".into(), plugins_dir: dir.0.to_string_lossy().into_owned(), ..Default::default() });
+    let cfg = plugins_enabled_test_config(Config { api_key: "schema-token".into(), plugins_dir: dir.0.to_string_lossy().into_owned(), ..Default::default() });
     let db = open_test_db();
     let handler = handler(cfg.clone(), Some(&db.db), None);
     let post = |body: &str| serve(&handler, request("POST", "/api/plugins/schema_plugin/resources/profiles", body.as_bytes(), &[("Authorization", "Bearer schema-token")]));
@@ -1211,7 +1197,7 @@ exports.onAction = function (ctx) {
 "#,
     );
     let db = open_test_db();
-    let cfg = Arc::new(plugins_enabled_test_config(Config { web_token: "test-token".into(), plugins_dir: dir.0.to_string_lossy().into_owned(), ..Default::default() }));
+    let cfg = Arc::new(plugins_enabled_test_config(Config { api_key: "test-token".into(), plugins_dir: dir.0.to_string_lossy().into_owned(), ..Default::default() }));
     let pm = Arc::new(ProcessManager { db: Some(db.db.clone()), cfg: Some(Arc::clone(&cfg)), ..ProcessManager::bare() });
     let _ = pm.plugin_control_runtime.set(crate::plugin_control_runtime::new_plugin_control_runtime(&db.db, &cfg, Arc::downgrade(&pm)));
     let handler = build_api_handler(Arc::clone(&cfg), Some(db.db.clone()), Some(Arc::clone(&pm)));
@@ -1414,7 +1400,7 @@ exports.onTimer = function () {
                 "PUT",
                 &format!("/api/plugins/{plugin}/state"),
                 format!("{{\"enabled\":{enabled}}}").as_bytes(),
-                &[("Authorization", "Bearer test-token"), (PLUGIN_ADMIN_TOKEN_HEADER, "test-plugin-admin")],
+                &[("Authorization", "Bearer test-token")],
             ),
         );
         assert_eq!(rec.code(), 200, "set {plugin} enabled={enabled}: {}", rec.body_string());
@@ -1472,7 +1458,7 @@ exports.onTimer = function () {
 fn plugin_action_waits_for_background_reconcile_pass() {
     let dir = TempDir::new();
     let db = open_test_db();
-    let cfg = Arc::new(plugins_enabled_test_config(Config { plugins_dir: dir.0.to_string_lossy().into_owned(), web_token: "gate-token".into(), ..Default::default() }));
+    let cfg = Arc::new(plugins_enabled_test_config(Config { plugins_dir: dir.0.to_string_lossy().into_owned(), api_key: "gate-token".into(), ..Default::default() }));
     write_test_plugin(
         &dir.0,
         "gate_a_writer",
@@ -1825,6 +1811,12 @@ exports.onAction = function (ctx) {
         use sha2::Digest;
         sha2::Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
     };
+    let content = |rec: &ResponseWriter| {
+        use std::io::Read as _;
+        let mut data = Vec::new();
+        (&*rec.file_body().expect("sent from the file").file).read_to_end(&mut data).unwrap();
+        data
+    };
 
     let good = b"DOMAIN-SUFFIX,example.com\n";
     let rec = put("good.txt", good, &[]);
@@ -1832,7 +1824,7 @@ exports.onAction = function (ctx) {
     assert!(body_has(&rec, &sha(good)), "{}", rec.body_string());
     let rec = serve(&handler, bearer_request("GET", "/api/plugins/files_plugin/files/rules/good.txt", ""));
     assert_eq!(rec.code(), 200);
-    assert_eq!(rec.body(), good);
+    assert_eq!(content(&rec), good);
     assert_eq!(rec.result_header().get("X-Veer-File-Sha256"), sha(good));
     assert_eq!(rec.result_header().get("Content-Type"), "application/octet-stream");
     let rec = serve(&handler, bearer_request("GET", "/api/plugins/files_plugin/files", ""));
@@ -1853,7 +1845,37 @@ exports.onAction = function (ctx) {
     assert_eq!(put("third.txt", b"x", &[]).code(), 409);
     // A replace keeps the count and swaps the content.
     assert_eq!(put("good.txt", b"replaced", &[]).code(), 200);
-    assert_eq!(serve(&handler, bearer_request("GET", "/api/plugins/files_plugin/files/rules/good.txt", "")).body(), b"replaced");
+    assert_eq!(content(&serve(&handler, bearer_request("GET", "/api/plugins/files_plugin/files/rules/good.txt", ""))), b"replaced");
+
+    // Over the network a file may take longer than one request is given, as
+    // long as the client goes on: a rule set over a slow uplink.
+    {
+        use std::io::Write as _;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let _enter = rt.enter();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let wait = Some(Duration::from_millis(700));
+        let params = crate::gohttp::server::ServerParams { read_timeout: wait, write_timeout: wait, ..api_server_params() };
+        let api = crate::api_listener::serve_api_listener(listener, Arc::clone(&handler), None, None, params).unwrap();
+        let slow = b"a rule set, sent in pieces";
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(stream, "PUT /api/plugins/files_plugin/files/rules/good.txt HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer test-token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", slow.len()).unwrap();
+        for piece in slow.chunks(6) {
+            std::thread::sleep(Duration::from_millis(300));
+            stream.write_all(piece).unwrap();
+        }
+        let answer = crate::gohttp::testclient::read_response(&mut std::io::BufReader::new(stream), false).unwrap();
+        assert_eq!(answer.status, 200, "{}", answer.body_string());
+        for (method, body) in [("GET", &slow[..]), ("HEAD", b"")] {
+            let ask = format!("{method} /api/plugins/files_plugin/files/rules/good.txt HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer test-token\r\nConnection: close\r\n\r\n");
+            let answer = crate::gohttp::testclient::raw_exchange(addr, ask.as_bytes(), method == "HEAD").unwrap();
+            assert_eq!((answer.status, answer.body_string().as_bytes()), (200, body), "{method}");
+            assert_eq!(answer.header("Content-Length"), slow.len().to_string(), "{method}");
+        }
+        api.close();
+    }
 
     // Deletes ask the plugin too.
     let rec = serve(&handler, bearer_request("DELETE", "/api/plugins/files_plugin/files/rules/locked.txt", ""));

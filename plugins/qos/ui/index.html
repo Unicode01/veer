@@ -8,11 +8,11 @@
     /* QoS */
     .qos-line { display: grid; gap: 12px; padding: 16px; border: 1px solid var(--veer-border); border-radius: var(--veer-radius); }
     .qos-line-grid { display: grid; grid-template-columns: minmax(0, 1.2fr) repeat(3, minmax(0, 1fr)); gap: 16px; align-items: end; }
-    .qos-line-name { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+    .qos-line-name { display: flex; flex-direction: column; justify-content: center; gap: 4px; min-width: 0; min-height: 32px; }
     .qos-line-name strong { color: var(--veer-text); font-size: var(--veer-fs-md); overflow-wrap: anywhere; }
     .qos-advanced-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; padding-top: 8px; align-items: end; }
     .qos-line-actions { display: flex; justify-content: flex-end; }
-    .qos-shares { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 16px; }
+    .qos-shares { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 16px; align-items: end; }
     .qos-check { display: flex; align-items: center; min-height: 32px; }
     .qos-check label { display: inline-flex; align-items: center; gap: 8px; color: var(--veer-text); font-size: var(--veer-fs-md); cursor: pointer; }
     /* A title or label with its "?" help beside it. */
@@ -63,11 +63,14 @@
           'state.on': '已启用',
           'state.off': '未启用',
           'shaped.title': '整形器',
-          'shaped.desc': '每个接口一行：上行在 WAN 物理口，下行在 LAN 网桥。',
+          'shaped.desc': '每个接口一行：上行在 WAN 物理口，下行在 LAN 网桥。“按设备”是先在设备之间平分，再在每台设备的连接之间平分；经代理核心出去的上行算作一台设备。',
           'col.role': '方向',
           'col.interface': '接口',
           'col.source': '线路 / LAN',
           'col.rate': '速率',
+          'col.fair': '平分',
+          'fair.device': '按设备',
+          'fair.flow': '按连接',
           'col.link': '线路类型',
           'col.state': '状态',
           'col.message': '原因',
@@ -75,6 +78,7 @@
           'role.download': '下行',
           'entry.active': '生效',
           'entry.waiting': '等待',
+          'entry.shaped': '不适用',
           'entry.conflict': '冲突',
           'entry.unsupported': '不支持',
           'entry.error': '错误',
@@ -82,6 +86,11 @@
           'settings.title': '设置',
           'settings.desc': '每条线路填上行和下行速率；留空或 0 表示这个方向不整形。',
           'field.enabled': '启用流控',
+          'field.pace': '设备限速时让包排队，不丢包',
+          'hint.pace': '对“设备”页面设了速率上限的设备生效：超速的包在端口上等到该发的时候再发，而不是丢掉再重传，速度一样，重传少得多。需要 Linux 5.18 以上。会把出口的队列换成 fq（LAN 网桥换的是每个成员口），不启用流控也能用。',
+          'pace.title': '设备限速排队',
+          'pace.shaped': '这个口上有上行整形，设备限速仍然丢包。',
+          'col.ports': '端口',
           'hint.rate': '填实测速率的 90%–95%：整形点要略低于线路速率，排队才发生在路由器上。',
           'hint.lan': '下行在 LAN 网桥上整形：发给路由器自己的下载不经过网桥，不整形；LAN 内部互访不受影响；路由器发往 LAN 的流量和跨 LAN 的流量算在目的 LAN 的下行额度里。',
           'hint.fastpath': 'LAN 网桥挂上整形后，下行不再走“直达成员端口”的快路径，包要经过网桥的队列。',
@@ -130,6 +139,7 @@
           'warn.xdp_engine': 'XDP 转发引擎直接把包交给网卡驱动，不经过 qdisc：走 XDP 的流量不被整形。',
           'warn.lan_shares': '各 LAN 的下行额度加起来超过可用线路的下行总额：没有分到额度的 LAN 按最小速率算。',
           'warn.remove_failed': '有整形器没能摘掉：{{message}}',
+          'warn.upload_per_flow': '内核不能在 cake 上挂分类器（模块 cls_bpf），上行只能按连接平分，不能按设备平分。',
           'warn.unsupported': '内核没有 cake（模块 sch_cake 不可用）：{{interfaces}} 没有整形。',
           'warn.conflict': '{{interfaces}} 上有不属于本插件的队列，没有整形。',
           'action.save': '保存设置',
@@ -171,11 +181,14 @@
           'state.on': 'Enabled',
           'state.off': 'Off',
           'shaped.title': 'Shapers',
-          'shaped.desc': 'One row per interface: the upload on the WAN\'s physical interface, the download on the LAN bridge.',
+          'shaped.desc': 'One row per interface: the upload on the WAN\'s physical interface, the download on the LAN bridge. "Device" shares the rate between devices first, then between each device\'s connections; what a proxy core sends counts as one device.',
           'col.role': 'Direction',
           'col.interface': 'Interface',
           'col.source': 'Line / LAN',
           'col.rate': 'Rate',
+          'col.fair': 'Shared by',
+          'fair.device': 'Device',
+          'fair.flow': 'Connection',
           'col.link': 'Line Type',
           'col.state': 'State',
           'col.message': 'Reason',
@@ -183,6 +196,7 @@
           'role.download': 'Download',
           'entry.active': 'Active',
           'entry.waiting': 'Waiting',
+          'entry.shaped': 'Not applicable',
           'entry.conflict': 'Conflict',
           'entry.unsupported': 'Unsupported',
           'entry.error': 'Error',
@@ -190,6 +204,11 @@
           'settings.title': 'Settings',
           'settings.desc': 'Give each line its upload and download rate; empty or 0 leaves that direction unshaped.',
           'field.enabled': 'Enable QoS',
+          'field.pace': 'Queue packets over a device limit instead of dropping them',
+          'hint.pace': 'For devices with a rate limit on the Devices page: packets over the limit wait at the port until it is their turn instead of being dropped and sent again. The speed is the same, with far fewer retransmissions. Needs Linux 5.18 or later. The egress queue becomes fq (on a LAN bridge, that of every member port); works without QoS enabled.',
+          'pace.title': 'Device Limit Queues',
+          'pace.shaped': 'This port has an upload shaper: device limits still drop.',
+          'col.ports': 'Ports',
           'hint.rate': 'Enter 90%–95% of the measured rate: the shaper must sit a little below the line rate for the queue to form on the router.',
           'hint.lan': 'The download is shaped on the LAN bridge: downloads to the router itself do not cross the bridge and are not shaped; traffic between hosts of one LAN is not affected; traffic from the router to a LAN and between LANs counts against the destination LAN\'s download.',
           'hint.fastpath': 'With a shaper on a LAN bridge, the download no longer takes the fast path straight to the member ports: packets go through the bridge\'s queue.',
@@ -238,6 +257,7 @@
           'warn.xdp_engine': 'The XDP forwarding engine hands packets straight to the NIC driver, past the qdiscs: traffic it forwards is not shaped.',
           'warn.lan_shares': 'The LANs\' download shares add up to more than the usable lines\' download: a LAN without a share gets the smallest rate.',
           'warn.remove_failed': 'A shaper could not be removed: {{message}}',
+          'warn.upload_per_flow': 'The kernel cannot put a classifier on cake (module cls_bpf): the upload is shared between connections, not between devices.',
           'warn.unsupported': 'The kernel has no cake (module sch_cake is not available): {{interfaces}} not shaped.',
           'warn.conflict': '{{interfaces}} has a queue this plugin did not set, so it is not shaped.',
           'action.save': 'Save Settings',
@@ -471,6 +491,7 @@
               if (headers[index]) cell.setAttribute('data-label', headers[index]);
               if (roles[index] === 'status') cell.className = F.classes.cellStatus;
               if (roles[index] === 'actions') cell.className = F.classes.cellActions;
+              if (roles[index] === 'wrap') cell.className = F.classes.cellWrap || 'veer-cell-wrap';
               return cell;
             }));
           }))
@@ -485,13 +506,16 @@
       // ---- elements -----------------------------------------------------
 
       const status = F.status(T('status.idle'));
+      status.hidden = true;
       const kpiStrip = F.h('div', { className: F.classes.grid });
-      const warningsBody = F.h('div', { className: F.classes.stack });
+      const warningsBody = F.h('div', { className: F.classes.stack, attrs: { hidden: true } });
       const shapedBody = F.h('div', { className: F.classes.stack });
       const linesBody = F.h('div', { className: F.classes.stack });
       const sharesBody = F.h('div', { className: F.classes.stack });
       const liveBody = F.h('div', { className: F.classes.stack });
+      const pacedBody = F.h('div', { className: F.classes.stack });
       const enabledInput = F.h('input', { className: F.classes.input, attrs: { type: 'checkbox' } });
+      const paceInput = F.h('input', { className: F.classes.input, attrs: { type: 'checkbox' } });
       const saveButton = i18nButton('action.save', function () { save(); });
       const reloadButton = i18nButton('action.reload', async function () {
         if (pendingButton) return;
@@ -513,6 +537,7 @@
         if (input) input.focus({ preventScroll: true });
       }, true);
       enabledInput.addEventListener('change', markDirty);
+      paceInput.addEventListener('change', markDirty);
       const refreshButton = i18nButton('action.refresh', function () {
         runTask(refreshButton, T('status.loading'), function () { return loadStats(); }).catch(function () {});
       }, true);
@@ -548,6 +573,7 @@
         buttonState(reloadButton, 'action.reload', false);
         buttonState(refreshButton, 'action.refresh', false);
         enabledInput.disabled = readOnly();
+        paceInput.disabled = readOnly();
         Object.keys(shareInputs).forEach(function (k) { shareInputs[k].disabled = readOnly(); });
       }
       function rowButton(labelKey, handler) {
@@ -566,6 +592,7 @@
       function setStatus(key) {
         statusKey = key;
         status.textContent = T(key);
+        status.hidden = key === 'status.idle';
       }
 
       // ---- records ------------------------------------------------------
@@ -575,7 +602,7 @@
       }
       function settingsData() {
         const data = settingsRecord && settingsRecord.data && typeof settingsRecord.data === 'object' ? settingsRecord.data : {};
-        return { enabled: data.enabled === true, lines: Array.isArray(data.lines) ? data.lines : [], lan_shares: data.lan_shares && typeof data.lan_shares === 'object' ? data.lan_shares : {} };
+        return { enabled: data.enabled === true, pace_limits: data.pace_limits === true, lines: Array.isArray(data.lines) ? data.lines : [], lan_shares: data.lan_shares && typeof data.lan_shares === 'object' ? data.lan_shares : {} };
       }
       // LAN Core's LANs that have a bridge.
       function lans() {
@@ -614,11 +641,14 @@
       function fillForm() {
         const data = settingsData();
         enabledInput.checked = data.enabled;
+        paceInput.checked = data.pace_limits;
         rows = data.lines.map(newRow);
         wanRecords.forEach(function (record) {
           if (!rows.some(function (row) { return row.wan === record.key; })) rows.push(newRow({ wan: record.key }));
         });
         renderLines();
+        // The stored shares, not what the fields held before.
+        shareInputs = {};
         renderShares();
       }
 
@@ -730,7 +760,7 @@
         if (readOnly() || pendingButton) return;
         let data;
         try {
-          data = { enabled: enabledInput.checked, lines: linesFromRows(rows, T), lan_shares: sharesFromForm() };
+          data = { enabled: enabledInput.checked, lines: linesFromRows(rows, T), lan_shares: sharesFromForm(), pace_limits: paceInput.checked };
         } catch (e) {
           notifyError(e);
           return;
@@ -772,9 +802,18 @@
           renderStatus();
         }
       }
-      function entries() {
+      function statusRows(paced) {
         const record = statusRecord();
-        return record && Array.isArray(record.interfaces) ? record.interfaces : [];
+        return (record && Array.isArray(record.interfaces) ? record.interfaces : []).filter(function (entry) { return (entry.role === 'pace') === paced; });
+      }
+      // The shapers.
+      function entries() { return statusRows(false); }
+      // For what the poll draws: changes the nodes on the page in place, so a
+      // click under way, the focus and selected text outlive the tick. An
+      // older host has no F.patch: there the part is rebuilt.
+      function redraw(parent, nodes) {
+        if (F.patch) F.patch(parent, nodes);
+        else parent.replaceChildren.apply(parent, nodes);
       }
       function renderKpis() {
         const record = statusRecord();
@@ -783,7 +822,7 @@
         const active = function (role) { return list.filter(function (entry) { return entry.role === role && entry.state === 'active'; }).length; };
         let total = null;
         Object.keys(rates).forEach(function (key) { total = (total || 0) + rates[key].bps; });
-        kpiStrip.replaceChildren(
+        redraw(kpiStrip, [
           F.h('div', { className: F.classes.stat }, [
             F.h('span', { className: F.classes.statLabel, text: T('kpi.state') }),
             F.h('span', { className: F.classes.statValue }, [record ? pill(T(on ? 'state.on' : 'state.off'), on ? 'live' : 'off') : '—'])
@@ -791,34 +830,65 @@
           F.stat(T('kpi.upload'), record ? String(active('upload')) : '—'),
           F.stat(T('kpi.download'), record ? String(active('download')) : '—'),
           F.stat(T('kpi.throughput'), total == null ? '—' : mbit(total))
-        );
+        ]);
       }
       function renderWarnings() {
-        warningsBody.replaceChildren();
-        if (viewError) warningsBody.appendChild(note(viewError, true));
-        const record = statusRecord();
-        if (!record) return;
+        const notes = viewError ? [note(viewError, true)] : [];
+        const record = statusRecord() || {};
         (Array.isArray(record.warnings) ? record.warnings : []).forEach(function (warning) {
           const code = warning && warning.code;
           const key = 'warn.' + code;
           const known = Object.prototype.hasOwnProperty.call(messages['en-US'], key);
-          warningsBody.appendChild(note(known ? T(key, { message: String(warning.message || '') }) : String(warning && warning.message || warning)));
+          notes.push(note(known ? T(key, { message: String(warning.message || '') }) : String(warning && warning.message || warning)));
         });
         ['unsupported', 'conflict'].forEach(function (state) {
           const names = entries().filter(function (entry) { return entry.state === state; }).map(function (entry) { return entry.interface; });
-          if (names.length) warningsBody.appendChild(note(T('warn.' + state, { interfaces: names.join(', ') }), true));
+          if (names.length) notes.push(note(T('warn.' + state, { interfaces: names.join(', ') }), true));
         });
+        redraw(warningsBody, notes);
+        warningsBody.hidden = !notes.length;
+      }
+      // Who gets an equal part on an interface, from the options in force.
+      function fairText(name) {
+        const items = view && Array.isArray(view.interfaces) ? view.interfaces : [];
+        const item = items.find(function (item) { return item.interface === name; });
+        if (!item || !item.options) return '—';
+        return T(['dual-srchost', 'dual-dsthost'].includes(item.options.flow_mode) ? 'fair.device' : 'fair.flow');
+      }
+      function statePill(state) {
+        const tones = { active: 'live', waiting: 'warn', shaped: 'off', conflict: 'error', unsupported: 'error', error: 'error' };
+        return pill(T('entry.' + (tones[state] ? state : 'error')), tones[state] || 'error');
+      }
+      // Where packets over a device limit wait; nothing with the setting off.
+      function renderPaced() {
+        const list = statusRows(true);
+        pacedBody.hidden = !list.length;
+        redraw(pacedBody, list.length ? [
+          F.h('div', { className: 'qos-title-row' }, [F.h('h3', { className: 'qos-section-title', text: T('pace.title') }), tipNode(T('hint.pace'))]),
+          nodeTable(
+            [T('col.interface'), T('col.source'), T('col.ports'), T('col.state'), T('col.message')],
+            list.map(function (entry) {
+              const message = entry.state === 'shaped' ? T('pace.shaped') : String(entry.message || '');
+              return [
+                mono(F.h('span', { text: String(entry.interface || '—') })),
+                String(entry.line || entry.lan || '—'),
+                mono(F.h('span', { text: Array.isArray(entry.ports) && entry.ports.length ? entry.ports.join(', ') : '—' })),
+                statePill(entry.state),
+                message ? F.h('span', { className: 'qos-message', text: message }) : '—'
+              ];
+            }),
+            [null, null, null, 'status', 'wrap']
+          )
+        ] : []);
       }
       function renderShaped() {
-        shapedBody.replaceChildren();
         const list = entries();
         if (!list.length) {
-          shapedBody.appendChild(empty(T('empty.notShaping')));
+          redraw(shapedBody, [empty(T('empty.notShaping'))]);
           return;
         }
-        const tones = { active: 'live', waiting: 'warn', conflict: 'error', unsupported: 'error', error: 'error' };
-        shapedBody.appendChild(nodeTable(
-          [T('col.role'), T('col.interface'), T('col.source'), T('col.rate'), T('col.link'), T('col.state'), T('col.message')],
+        redraw(shapedBody, [nodeTable(
+          [T('col.role'), T('col.interface'), T('col.source'), T('col.rate'), T('col.fair'), T('col.link'), T('col.state'), T('col.message')],
           list.map(function (entry) {
             const source = entry.role === 'upload' ? (Array.isArray(entry.lines) && entry.lines.length ? entry.lines.join(', ') : entry.line) : entry.lan;
             return [
@@ -826,26 +896,26 @@
               mono(F.h('span', { text: String(entry.interface || '—') })),
               String(source || '—'),
               rateText(entry.bandwidth_kbps),
+              entry.state === 'active' ? fairText(entry.interface) : '—',
               LINKS.includes(entry.link) ? T('link.' + entry.link) : String(entry.link || '—'),
-              pill(T('entry.' + (tones[entry.state] ? entry.state : 'error')), tones[entry.state] || 'error'),
+              statePill(entry.state),
               entry.message ? F.h('span', { className: 'qos-message', text: String(entry.message) }) : '—'
             ];
           }),
-          [null, null, null, null, null, 'status', null]
-        ));
+          [null, null, 'wrap', null, null, null, 'status', 'wrap']
+        )]);
       }
       function renderLive() {
-        liveBody.replaceChildren();
         const items = view && Array.isArray(view.interfaces) ? view.interfaces : [];
         if (!items.length) {
-          liveBody.appendChild(empty(T('empty.live')));
+          redraw(liveBody, [empty(T('empty.live'))]);
           return;
         }
         const roles = {};
         entries().forEach(function (entry) {
           if (entry.state === 'active' || !roles[entry.interface]) roles[entry.interface] = entry.role;
         });
-        liveBody.appendChild(nodeTable(
+        redraw(liveBody, [nodeTable(
           [T('col.interface'), T('col.role'), T('col.throughput'), T('col.drops'), T('col.ecn'), T('col.backlog'), T('col.delay')],
           items.map(function (item) {
             const stats = item.stats || {};
@@ -863,12 +933,13 @@
               })) : '—'
             ];
           })
-        ));
+        )]);
       }
       function renderStatus() {
         renderKpis();
         renderWarnings();
         renderShaped();
+        renderPaced();
         renderLive();
         F.requestResize();
       }
@@ -901,12 +972,14 @@
           warningsBody,
           F.card([
             cardHead('shaped.title', 'shaped.desc', refreshButton),
-            shapedBody
+            shapedBody,
+            pacedBody
           ]),
           F.card([
             // Save sits in the page header (here on hosts without header actions), Reload beside Add.
             cardHead('settings.title', 'settings.desc', F.h('div', { className: 'qos-actions' }, [reloadButton, addLineButton, saveButton])),
             F.h('div', { className: 'qos-check' }, [F.h('label', null, [enabledInput, textNode('span', null, 'field.enabled')])]),
+            F.h('div', { className: 'qos-check' }, [F.h('label', null, [paceInput, textNode('span', null, 'field.pace')]), boundTip('hint.pace')]),
             titleRow('h3', 'qos-section-title', 'lines.title', 'hint.rate'),
             linesBody,
             sharesBody

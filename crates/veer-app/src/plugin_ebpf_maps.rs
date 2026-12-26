@@ -136,6 +136,8 @@ pub struct PluginEBPFMapHandle {
     pub value_size: u32,
     pub max_entries: u32,
     pub per_cpu: bool,
+    /// The kernel's ID of the map; 0 when it does not report one.
+    pub id: u32,
 }
 
 /// Not in Go: opens one of a plugin's maps for `ebpf.mapOpen`.

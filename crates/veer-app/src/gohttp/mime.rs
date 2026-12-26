@@ -441,4 +441,20 @@ mod tests {
         assert_eq!(type_by_extension(".JS"), "text/javascript; charset=utf-8");
         assert_eq!(type_by_extension(".json"), "application/json");
     }
+
+    /// What is read from a Content-Type comes out the same when written.
+    #[test]
+    fn random_media_types() {
+        let valid = ["application/json; charset=utf-8", "multipart/form-data; boundary=\"a b\\\"c\"", "text/plain; a*0=x; a*1*=%41y; b*=utf-8'en'%e4%bd%a0"];
+        let tokens = [";", "=", "\"", "\\", "*", "*0", "*0*", "'", "%", "%4", "/", " ", "\u{e9}", "utf-8''"];
+        veer_plugin::testing::fuzz::run("media_types", 40_000, |fuzz| {
+            let text = fuzz.pick(&valid);
+            let text = fuzz.damaged_text(text, &tokens);
+            let Ok((name, params)) = parse_media_type(&text) else { return };
+            let written = format_media_type(&name, &params);
+            if !written.is_empty() {
+                assert_eq!(parse_media_type(&written).unwrap_or_else(|err| panic!("{text:?} -> {written:?}: {}", err.message)), (name, params), "{text:?}");
+            }
+        });
+    }
 }

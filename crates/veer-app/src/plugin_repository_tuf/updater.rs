@@ -10,7 +10,6 @@
 use std::io::Write;
 
 use anyhow::{anyhow, Result};
-use veer_gocompat::json::GoMap;
 
 use super::metadata::{hex_string, Metadata, TargetFiles, TargetsType, ROOT, SNAPSHOT, TARGETS, TIMESTAMP};
 use super::trusted::TrustedMetadata;
@@ -31,6 +30,8 @@ pub struct UpdaterConfig {
     pub targets_max_length: i64,
     pub fetcher: Box<dyn Fetcher + Send>,
     pub local_trusted_root: Vec<u8>,
+    /// The root version an earlier refresh ended with; none older counts.
+    pub known_root_version: i64,
     pub local_metadata_dir: String,
     pub local_targets_dir: String,
     pub remote_metadata_url: String,
@@ -51,6 +52,7 @@ impl UpdaterConfig {
             targets_max_length: 5000000,
             fetcher,
             local_trusted_root: root_bytes,
+            known_root_version: 0,
             local_metadata_dir: String::new(),
             local_targets_dir: String::new(),
             remote_metadata_url: remote_url.to_string(),
@@ -92,15 +94,32 @@ pub struct Updater {
 impl Updater {
     /// Go `updater.New`: the trusted set over the configured root, the
     /// cache directories, and the initial root persisted to the cache.
+    /// Unlike there a newer root in the cache stays and is the one to go on
+    /// from: an earlier refresh verified it. From the configured one a
+    /// server that hides the later roots could have the keys believed again
+    /// that those replaced.
     pub fn new(cfg: UpdaterConfig) -> Result<Updater> {
         if cfg.local_trusted_root.is_empty() || cfg.remote_metadata_url.is_empty() {
             return Err(anyhow!("no initial trusted root metadata or remote URL provided"));
         }
         let trusted = TrustedMetadata::new(&cfg.local_trusted_root)?;
-        let updater = Updater { trusted, cfg };
+        let mut updater = Updater { trusted, cfg };
         updater.cfg.ensure_paths_exist()?;
-        updater.persist_metadata(ROOT, &updater.cfg.local_trusted_root)?;
+        match updater.newer_cached_root() {
+            Some(trusted) => updater.trusted = trusted,
+            None => updater.persist_metadata(ROOT, &updater.cfg.local_trusted_root)?,
+        }
         Ok(updater)
+    }
+
+    /// The cached root, when it is whole and newer than the configured one.
+    fn newer_cached_root(&self) -> Option<TrustedMetadata> {
+        if self.cfg.disable_local_cache {
+            return None;
+        }
+        let data = self.load_local_metadata(ROOT).ok()?;
+        let cached = TrustedMetadata::new_at(&data, self.trusted.ref_time.clone()).ok()?;
+        (cached.root.signed.version > self.trusted.root.signed.version).then_some(cached)
     }
 
     /// Go `Refresh` (online): root -> timestamp -> snapshot -> targets.
@@ -232,7 +251,8 @@ impl Updater {
     }
 
     /// Go `loadRoot`: every newer root version until a 404, each verified
-    /// and persisted.
+    /// and persisted. The last one is not older than what an earlier
+    /// refresh had, also when the cache was lost since.
     fn load_root(&mut self) -> Result<()> {
         let lower_bound = self.trusted.root.signed.version + 1;
         let upper_bound = lower_bound + self.cfg.max_root_rotations;
@@ -254,6 +274,10 @@ impl Updater {
                 }
             }
             next_version += 1;
+        }
+        let (version, known) = (self.trusted.root.signed.version, self.cfg.known_root_version);
+        if version < known {
+            return Err(TufError::BadVersionNumber(format!("root version {version} is older than version {known} of an earlier refresh")).into());
         }
         Ok(())
     }
@@ -321,10 +345,6 @@ impl Updater {
         std::fs::read(join(&self.cfg.local_metadata_dir, &format!("{role_name}.json")))
     }
 
-    /// Go `GetTopLevelTargets`.
-    pub fn top_level_targets(&self) -> Option<&GoMap<String, Option<TargetFiles>>> {
-        self.trusted.targets.get(TARGETS).map(|targets| &targets.signed.targets)
-    }
 }
 
 fn join(dir: &str, name: &str) -> String {

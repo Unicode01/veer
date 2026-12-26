@@ -3,7 +3,7 @@
 //! server per bridge).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
@@ -58,6 +58,9 @@ pub trait NetOps: Send + Sync {
     fn ensure_managed_network_interface(&self, spec: &InterfaceSpec) -> Result<()>;
     fn ensure_managed_network_ipv4_address(&self, spec: &IPv4AddressSpec) -> Result<()>;
     fn delete_managed_network_ipv4_address(&self, spec: &IPv4AddressSpec) -> Result<()>;
+    /// The host's address on every bridge of a managed network, for the
+    /// guests' ARP requests. Not in Go.
+    fn set_managed_network_gateways(&self, gateways: &BTreeMap<String, Ipv4Addr>) -> Result<()>;
     fn ensure_managed_network_dhcpv4(&self, config: &DHCPv4Config) -> Result<()>;
     fn delete_managed_network_dhcpv4(&self, bridge: &str) -> Result<()>;
     fn snapshot_managed_network_dhcpv4_states(&self) -> HashMap<String, DHCPv4RuntimeState>;
@@ -331,6 +334,11 @@ impl Runtime for IPv4Runtime {
                 mark_bridge_error(&mut desired_status, &plans_by_bridge, &spec.interface_name, &msg);
                 address_apply_failed.insert(spec.interface_name.clone());
             }
+        }
+        let gateway_of = |plan: &IPv4Plan| plan.address_spec.cidr.split('/').next()?.parse::<Ipv4Addr>().ok();
+        let gateways = plans_by_bridge.iter().filter_map(|(bridge, plan)| Some((bridge.clone(), gateway_of(plan)?))).collect();
+        if let Err(err) = self.ops.set_managed_network_gateways(&gateways) {
+            errs.push(format!("guests' firewall bridges: {err:#}"));
         }
         for (bridge, config) in &desired_dhcpv4 {
             if let Err(err) = self.ops.ensure_managed_network_dhcpv4(config) {

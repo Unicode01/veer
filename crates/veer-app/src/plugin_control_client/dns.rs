@@ -316,8 +316,14 @@ struct Message {
     raw: Vec<u8>,
 }
 
+/// The longest name on the wire, with the length bytes and the root (RFC
+/// 1035): compression pointers could otherwise make one of millions of
+/// bytes out of a small message.
+const MAX_NAME_OCTETS: usize = 255;
+
 fn read_name(msg: &[u8], mut off: usize) -> Option<(String, usize)> {
     let mut name = String::new();
+    let mut octets = 1;
     let mut end = None;
     let mut jumps = 0;
     loop {
@@ -338,7 +344,8 @@ fn read_name(msg: &[u8], mut off: usize) -> Option<(String, usize)> {
             off += 1;
             break;
         }
-        if len > 63 {
+        octets += 1 + len;
+        if len > 63 || octets > MAX_NAME_OCTETS {
             return None;
         }
         let label = msg.get(off + 1..off + 1 + len)?;
@@ -566,9 +573,9 @@ impl<'a> GoResolver<'a> {
                     framed.extend_from_slice(&query);
                     (&*stream).write_all(&framed).map_err(|err| op_error(&conn, "write", &err))?;
                     let mut length = [0u8; 2];
-                    read_full(stream, &mut length).map_err(|err| op_error(&conn, "read", &err))?;
+                    read_full(stream, &mut length, attempt_deadline).map_err(|err| op_error(&conn, "read", &err))?;
                     let mut body = vec![0u8; u16::from_be_bytes(length) as usize];
-                    read_full(stream, &mut body).map_err(|err| op_error(&conn, "read", &err))?;
+                    read_full(stream, &mut body, attempt_deadline).map_err(|err| op_error(&conn, "read", &err))?;
                     let Some(msg) = parse_message(&body) else {
                         return Err(ExchangeError::Other { text: "cannot unmarshal DNS message".into(), temporary: false });
                     };
@@ -881,9 +888,16 @@ impl<'a> GoResolver<'a> {
     }
 }
 
-fn read_full(stream: &std::net::TcpStream, buf: &mut [u8]) -> std::io::Result<()> {
+/// The deadline is for all of it: a server that sends a byte now and then
+/// does not hold the lookup.
+fn read_full(stream: &std::net::TcpStream, buf: &mut [u8], deadline: Instant) -> std::io::Result<()> {
     let mut filled = 0;
     while filled < buf.len() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+        }
+        stream.set_read_timeout(Some(remaining))?;
         let n = (&*stream).read(&mut buf[filled..])?;
         if n == 0 {
             return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "EOF"));
@@ -1095,5 +1109,85 @@ mod tests {
         assert_eq!(msg.additionals.len(), 1);
         assert_eq!(reverse_addr("192.0.2.1".parse().unwrap()), "1.2.0.192.in-addr.arpa.");
         assert!(reverse_addr("2001:db8::1".parse().unwrap()).starts_with("1.0.0.0."));
+    }
+
+    fn header(answers: u16) -> Vec<u8> {
+        let mut msg = vec![0x12, 0x34, 0x81, 0x80, 0, 0];
+        msg.extend_from_slice(&answers.to_be_bytes());
+        msg.extend_from_slice(&[0; 4]);
+        msg
+    }
+
+    /// A name has 255 bytes at most, also one that pointers put together: a
+    /// message of 64 KiB held names of several GB before.
+    #[test]
+    fn a_name_is_never_longer_than_dns_allows() {
+        let name = |last: usize| {
+            let mut wire: Vec<u8> = [63, 63, 63, last].iter().flat_map(|&len| std::iter::once(len as u8).chain(std::iter::repeat_n(b'a', len))).collect();
+            wire.push(0);
+            wire
+        };
+        assert_eq!(read_name(&name(61), 0).map(|(text, end)| (text.len(), end)), Some((254, 255)));
+        assert_eq!(read_name(&name(62), 0), None);
+
+        // Labels of 32 bytes made of the length byte itself: each start in
+        // it is a name of its own, and pointers at its end lead from one to
+        // the next.
+        let mut msg = header(2740);
+        msg.extend_from_slice(&[0, 0xff, 0, 0, 1, 0, 0, 0, 0]);
+        let filler = 32_600;
+        let start = msg.len() + 2;
+        let tail = start + filler;
+        msg.extend_from_slice(&((filler + 66) as u16).to_be_bytes());
+        msg.resize(tail, 32);
+        for i in 0..33 {
+            msg.extend_from_slice(&(0xc000 | (start + i) as u16).to_be_bytes());
+        }
+        for _ in 0..2739 {
+            msg.extend_from_slice(&(0xc000 | start as u16).to_be_bytes());
+            msg.extend_from_slice(&[0, 0xff, 0, 1, 0, 0, 0, 0, 0, 0]);
+        }
+        let parsed = parse_message(&msg).unwrap();
+        assert!(parsed.answer_error && parsed.answers.len() == 1, "{} answers", parsed.answers.len());
+    }
+
+    /// Answers of any kind end the reading; what is read stays small.
+    #[test]
+    fn random_answers() {
+        let mut valid = header(2);
+        valid[5] = 1;
+        valid.extend_from_slice(b"\x04mail\x07example\x04test\0\0\x0f\0\x01");
+        valid.extend_from_slice(b"\xc0\x0c\0\x0f\0\x01\0\0\0\x3c\0\x07\0\x0a\x02mx\xc0\x11");
+        valid.extend_from_slice(b"\xc0\x0c\0\x01\0\x01\0\0\0\x3c\0\x04\xc0\0\x02\x01");
+        assert_eq!(parse_message(&valid).unwrap().answers.len(), 2);
+        veer_plugin::testing::fuzz::run("plugin_dns_answers", 20_000, |fuzz| {
+            let input = if fuzz.one_in(10) { fuzz.bytes(300) } else { fuzz.damaged(&valid) };
+            let Some(msg) = parse_message(&input) else { return };
+            for record in msg.answers.iter().chain(&msg.additionals) {
+                assert!(record.data_start <= input.len());
+                for at in [record.data_start, record.data_start + 2, record.data_start + 6] {
+                    assert!(read_name(&msg.raw, at).is_none_or(|(name, end)| name.len() <= 4 * MAX_NAME_OCTETS && end <= input.len()));
+                }
+            }
+        });
+    }
+
+    /// The time for an answer over TCP is for all of it, not for each byte.
+    #[test]
+    fn a_tcp_answer_in_drips_ends_at_the_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let server = listener.accept().unwrap().0;
+        let drips = std::thread::spawn(move || {
+            while (&server).write_all(b"x").is_ok() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let begin = Instant::now();
+        let err = read_full(&client, &mut [0u8; 65_535], begin + Duration::from_millis(300)).unwrap_err();
+        assert!(matches!(err.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock), "{err:?}");
+        assert!(begin.elapsed() < Duration::from_secs(3), "{:?}", begin.elapsed());
+        drop(client);
+        drips.join().unwrap();
     }
 }

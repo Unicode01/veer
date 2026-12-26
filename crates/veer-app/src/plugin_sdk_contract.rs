@@ -54,8 +54,31 @@ use crate::plugin_schema::{PLUGIN_SCHEMA_MAX_BYTES, PLUGIN_SCHEMA_MAX_VERSION};
 /// (`control.dns_resolvers.v1`). 37: `process.exec` with `work_dir` runs
 /// in a new private directory, removed when the command ends, holding the
 /// request's `files` of the plugin's file areas; `{work_dir}` in args
-/// names it (`control.exec.work_dir.v1`).
-pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 37;
+/// names it (`control.exec.work_dir.v1`). 38: the cake option `veer_nat`
+/// of `net.qdisc.replace` and `net.qdisc.list`
+/// (`control.net_qdisc.veer_nat.v1`). 39: `ebpf.mapShare` and the
+/// `plugin` option of `ebpf.mapOpen`: a plugin's worker reads and writes a
+/// map another plugin shares with it (`ebpf.map_share.v1`); replies of
+/// `ebpf.mapOpen` name the map's kernel `id`. 40: the `idle_maps` field of
+/// `hook_bindings` records: the maps of the hook's object nothing uses yet,
+/// which then take no memory (`dataplane.idle_maps.v1`). 41: `proxy`,
+/// `proxy_username` and `proxy_password` of `net.http.request`: an HTTP or
+/// SOCKS5 proxy (`control.http_proxy.v1`). 42: `reuse_connection` of
+/// `net.http.request`: the connection is kept for a moment for the plugin's
+/// next request to the same place (`control.http_keep_alive.v1`); the same
+/// proxy fields in `process.binaryInstall`
+/// (`control.process_binaries.proxy.v1`). 43: `output_interface` of
+/// `hook_bindings` records: where the hook sends the frames it takes
+/// (`dataplane.hook_output.v1`). 44: the kind `fq` of `net.qdisc`, which
+/// holds the packets of a paced device limit, and `leaf` in
+/// `net.qdisc.list` (`control.net_qdisc.fq.v1`). 45: `tcp_listener_port` of
+/// `egress_target_plans` records, a listener on this host that takes the
+/// target's TCP (`dataplane.egress_targets.tcp_listener.v1`). 46:
+/// `dataplane.latency.read`, how long TCP handshakes take on each exit
+/// (`dataplane.tcp_latency.v1`). 47: a list for `in_ifindex` of
+/// `dataplane.flows.evict`, so that one walk over the flows covers many
+/// interfaces (`dataplane.flow_evict.interfaces.v1`).
+pub const PLUGIN_SDK_CONTRACT_VERSION: i64 = 47;
 
 fn strings(values: &[&str]) -> GoSlice<String> {
     values.iter().map(|value| value.to_string()).collect()
@@ -221,7 +244,7 @@ mod tests {
         assert_eq!(digest, again);
         assert_eq!(*compact.last().unwrap(), b'\n');
         assert_eq!(decoded.version, PLUGIN_SDK_CONTRACT_VERSION);
-        assert_eq!(decoded.control.capabilities.len(), 195);
+        assert_eq!(decoded.control.capabilities.len(), 197);
         let methods: Vec<&str> = decoded.control.capabilities.iter().map(|c| c.method.as_str()).collect();
         assert_eq!(methods, decoded.control_methods.iter().map(String::as_str).collect::<Vec<_>>());
     }

@@ -16,5 +16,7 @@ veer-sys = { path = "../veer-sys" }
 libc.workspace = true
 
 [dev-dependencies]
+# Random and damaged input, the same on every run (testing::fuzz).
+veer-plugin = { path = "../../sdk/native/rust/veer-plugin", features = ["testing"] }
 # Reads the Go fixtures (tests/fixtures/*.json).
 serde_json.workspace = true

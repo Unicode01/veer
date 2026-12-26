@@ -2,12 +2,12 @@
   const app = window.VeerApp;
   if (!app) return;
 
-  app.refreshSiteInterfaceSelectors = function refreshSiteInterfaceSelectors() {
+  app.refreshSiteInterfaceSelectors = function refreshSiteInterfaceSelectors(listenIP) {
     const el = app.el;
     app.populateInterfacePicker(el.siteListenIface, el.siteListenIfacePicker, el.siteListenIfaceOptions, {
       preserveSelected: true
     });
-    app.populateSiteListenIP(el.siteListenIface, el.siteListenIP, el.siteListenIP.value);
+    app.populateSiteListenIP(el.siteListenIface, el.siteListenIP, listenIP || el.siteListenIP.value);
   };
 
   app.refreshSiteBackendSourceIPOptions = function refreshSiteBackendSourceIPOptions(selected) {
@@ -57,8 +57,7 @@
     app.$('siteDomain').value = site.domain;
     app.populateTagSelect(app.$('siteTag'), site.tag);
     el.siteListenIface.value = site.listen_interface || '';
-    el.siteListenIP.value = site.listen_ip || '';
-    app.refreshSiteInterfaceSelectors();
+    app.refreshSiteInterfaceSelectors(site.listen_ip || '0.0.0.0');
     app.$('siteBackendIP').value = site.backend_ip;
     app.refreshSiteBackendSourceIPOptions(site.backend_source_ip);
     app.$('siteBackendHTTP').value = site.backend_http_port ?? '';
@@ -78,8 +77,7 @@
     app.$('siteDomain').value = site.domain;
     app.populateTagSelect(app.$('siteTag'), site.tag);
     el.siteListenIface.value = site.listen_interface || '';
-    el.siteListenIP.value = site.listen_ip || '';
-    app.refreshSiteInterfaceSelectors();
+    app.refreshSiteInterfaceSelectors(site.listen_ip || '0.0.0.0');
     app.$('siteBackendIP').value = site.backend_ip;
     app.refreshSiteBackendSourceIPOptions(site.backend_source_ip);
     app.$('siteBackendHTTP').value = site.backend_http_port ?? '';
@@ -93,7 +91,9 @@
   app.exitSiteEditMode = function exitSiteEditMode() {
     app.setSiteFormAdd();
     app.el.siteForm.reset();
-    app.refreshSiteInterfaceSelectors();
+    // A form reset leaves hidden inputs alone.
+    app.el.siteListenIface.value = '';
+    app.refreshSiteInterfaceSelectors('0.0.0.0');
     app.refreshSiteBackendSourceIPOptions('');
     app.updateSiteTransparentWarning();
   };
@@ -189,7 +189,6 @@
     filteredList = app.sortByState(filteredList, st, app.getSiteSortValue);
     const list = app.paginateList(st, filteredList).items;
 
-    app.clearNode(el.sitesBody);
     app.updateSortIndicators('sitesTable', st);
     app.renderFilterMeta('sites', filteredList.length, st.data.length);
     app.renderPagination('sites', filteredList.length);
@@ -201,6 +200,7 @@
         showAction: st.data.length === 0 && !app.hasActiveFilters(st),
         filtered: app.hasActiveFilters(st)
       });
+      app.renderRows('sites', el.sitesBody, []);
       app.toggleTableVisibility('sitesTable', false);
       return;
     }
@@ -208,9 +208,9 @@
     app.hideEmptyState(el.noSites);
     app.toggleTableVisibility('sitesTable', true);
 
-    const fragment = document.createDocumentFragment();
-    list.forEach((site) => {
+    const rows = list.map((site) => {
       const tr = document.createElement('tr');
+      tr.patchKey = site.id;
       const pending = app.isRowPending('site', site.id);
       const info = app.statusInfo(site.status, site.enabled);
       const statusTitle = [
@@ -258,27 +258,31 @@
         {
           className: 'btn-delete',
           text: app.t('common.delete'),
+          danger: true,
           dataset: { id: site.id, type: 'site' },
           disabled: pending
         }
       ], pending), 'cell-actions'));
 
-      fragment.appendChild(tr);
+      return tr;
     });
 
-    el.sitesBody.appendChild(fragment);
+    app.renderRows('sites', el.sitesBody, rows);
 
     app.renderOverview();
   };
 
   app.loadSites = async function loadSites() {
+    if (!app.hasPart('sites')) return;
     try {
       app.state.sites.data = await app.apiCall('GET', '/api/sites');
+      app.noteListLoad(app.el.noSites);
       app.markDataFresh();
       app.renderSitesTable();
       if (typeof app.renderSiteStatsTable === 'function') app.renderSiteStatsTable();
     } catch (e) {
       if (e.message !== 'unauthorized') console.error('load sites:', e);
+      if (app.noteListLoad(app.el.noSites, e)) app.renderSitesTable();
     }
   };
 
@@ -312,7 +316,7 @@
   app.buildSiteFromForm = function buildSiteFromForm() {
     return {
       domain: app.$('siteDomain').value.trim(),
-      listen_ip: app.el.siteListenIP.value || '0.0.0.0',
+      listen_ip: app.el.siteListenIP.value,
       listen_interface: app.getInterfaceSubmissionValue(app.el.siteListenIface, app.el.siteListenIfacePicker),
       backend_ip: app.$('siteBackendIP').value.trim(),
       backend_source_ip: app.$('siteTransparent').checked ? '' : app.el.siteBackendSourceIP.value,

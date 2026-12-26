@@ -173,6 +173,7 @@ impl KernelAttachmentHealRuntime for LinuxKernelRuleRuntime {
         let detached = kernel_attachment_delete_count(&old_attachments, &new_attachments) as i64;
         st.delete_stale_attachments_locked(&old_attachments, &new_attachments);
         st.attachments = new_attachments;
+        st.unplanned_replies.clear();
         st.maintenance_state.request_full();
         if !st.attachments.is_empty() {
             if let Err(err) = write_kernel_runtime_metadata(KERNEL_ENGINE_TC, &st.runtime_metadata()) {

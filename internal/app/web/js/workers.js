@@ -82,7 +82,7 @@
       });
     }
     if (worker.kind === 'shared') {
-      values.push(worker.site_count, app.t('workers.sharedSites', { count: app.workerCount(worker) }));
+      values.push(worker.site_count);
     }
 
     return values;
@@ -113,6 +113,11 @@
     return app.t('stats.egressNATs.id.auto.title', { id: numericID });
   }
 
+  // The reason of a failure stands in the row: a phone shows no hover text.
+  function workerErrorNode(text) {
+    return app.createNode('span', { className: 'worker-meta is-error', text: text });
+  }
+
   app.renderRuleDetails = function renderRuleDetails(rules) {
     if (!rules || rules.length === 0) {
       return app.createNode('span', {
@@ -139,7 +144,7 @@
       row.appendChild(app.createBadgeNode('badge-' + info.badge, info.text, statusTitle));
       row.appendChild(app.createNode('span', {
         className: 'worker-route',
-        text: '#' + rule.id + ' ' + rule.in_ip + ':' + rule.in_port + ' -> ' + rule.out_ip + ':' + rule.out_port
+        text: '#' + rule.id + ' ' + rule.in_ip + ':' + rule.in_port + ' → ' + rule.out_ip + ':' + rule.out_port
       }));
       row.appendChild(app.createNode('span', {
         className: 'worker-proto',
@@ -148,9 +153,10 @@
       if (rule.remark) {
         row.appendChild(app.createNode('span', {
           className: 'worker-meta',
-          text: '(' + rule.remark + ')'
+          text: rule.remark
         }));
       }
+      if (rule.runtime_error) row.appendChild(workerErrorNode(rule.runtime_error));
       list.appendChild(row);
     });
     return list;
@@ -183,7 +189,7 @@
       row.appendChild(app.createBadgeNode('badge-' + info.badge, info.text, statusTitle));
       row.appendChild(app.createNode('span', {
         className: 'worker-route',
-        text: '#' + range.id + ' ' + range.in_ip + ':' + range.start_port + '-' + range.end_port + ' -> ' + range.out_ip + ':' + range.out_start_port + '-' + outEnd
+        text: '#' + range.id + ' ' + range.in_ip + ':' + range.start_port + '-' + range.end_port + ' → ' + range.out_ip + ':' + range.out_start_port + '-' + outEnd
       }));
       row.appendChild(app.createNode('span', {
         className: 'worker-proto',
@@ -192,9 +198,10 @@
       if (range.remark) {
         row.appendChild(app.createNode('span', {
           className: 'worker-meta',
-          text: '(' + range.remark + ')'
+          text: range.remark
         }));
       }
+      if (range.runtime_error) row.appendChild(workerErrorNode(range.runtime_error));
       list.appendChild(row);
     });
     return list;
@@ -240,7 +247,7 @@
       row.appendChild(app.createBadgeNode('badge-' + info.badge, info.text, statusTitle));
       row.appendChild(app.createNode('span', {
         className: 'worker-route',
-        text: egressNATWorkerIDText(item.id) + ' ' + (singleTarget ? item.parent_interface : (item.parent_interface + '/' + childScope)) + ' -> ' + item.out_interface,
+        text: egressNATWorkerIDText(item.id) + ' ' + (singleTarget ? item.parent_interface : (item.parent_interface + '/' + childScope)) + ' → ' + item.out_interface,
         title: routeTitle
       }));
       row.appendChild(app.createNode('span', {
@@ -249,12 +256,12 @@
       }));
       row.appendChild(app.createNode('span', {
         className: 'worker-meta',
-        text: '[' + natType + ']'
+        text: natType
       }));
       if (item.out_source_ip) {
         row.appendChild(app.createNode('span', {
           className: 'worker-meta',
-          text: '(' + item.out_source_ip + ')'
+          text: item.out_source_ip
         }));
       }
       list.appendChild(row);
@@ -271,7 +278,6 @@
     }
     filteredList = app.sortByState(filteredList, st, app.workerSortValue);
     const list = app.paginateList(st, filteredList).items;
-    app.clearNode(el.workersBody);
     app.updateSortIndicators('workersTable', st);
     app.renderFilterMeta('workers', filteredList.length, st.data.length);
     app.renderPagination('workers', filteredList.length);
@@ -279,10 +285,9 @@
     if (!filteredList.length) {
       app.updateEmptyState(el.noWorkers, {
         message: st.data.length > 0 && app.hasActiveFilters(st) ? app.t('common.noMatches') : app.t('workers.empty'),
-        actionButton: app.el.emptyRefreshWorkersBtn,
-        showAction: st.data.length === 0 && !app.hasActiveFilters(st),
         filtered: app.hasActiveFilters(st)
       });
+      app.renderRows('workers', el.workersBody, []);
       app.toggleTableVisibility('workersTable', false);
       return;
     }
@@ -291,34 +296,26 @@
     app.toggleTableVisibility('workersTable', true);
 
     const masterHash = st.masterHash || '';
-    const fragment = document.createDocumentFragment();
-    list.forEach((worker) => {
+    const rows = list.map((worker) => {
       const tr = document.createElement('tr');
+      tr.patchKey = worker.kind + ':' + worker.index;
       const info = app.statusInfo(worker.status);
       const statusTitle = [
         app.t('common.status') + ': ' + info.text,
         worker.last_error ? app.t('workers.lastError') + ': ' + worker.last_error : ''
       ].filter(Boolean).join('\n');
-      const count = app.workerCount(worker);
-      const countText = worker.kind === 'shared'
-        ? app.t('workers.count.sites', { count: count })
-        : app.t('workers.count.entries', { count: count });
-      const detail = worker.kind === 'shared'
-        ? app.createNode('div', {
-            className: 'worker-detail-list',
-            children: app.createNode('div', {
-              className: 'worker-detail-row',
-              children: app.createNode('span', {
-                className: 'worker-meta',
-                text: app.t('workers.sharedSites', { count: count })
-              })
-            })
-          })
+      let detail = worker.kind === 'shared'
+        ? app.emptyCellNode()
         : (worker.kind === 'egress_nat'
           ? app.renderEgressNATDetails(worker.egress_nats || [])
         : ((worker.rules || []).length > 0
           ? app.renderRuleDetails(worker.rules)
           : app.renderRangeDetails(worker.ranges)));
+      // The worker's own error, unless an entry names it already.
+      if (worker.last_error && !(worker.rules || []).concat(worker.ranges || []).some((item) => item.runtime_error === worker.last_error)) {
+        const listed = worker.kind !== 'shared' && app.workerCount(worker) > 0;
+        detail = app.createNode('div', { className: 'worker-detail-list', children: listed ? [detail, workerErrorNode(worker.last_error)] : [workerErrorNode(worker.last_error)] });
+      }
       const typeClass = worker.kind === 'kernel'
         ? 'worker-type-kernel'
         : (worker.kind === 'rule' ? 'worker-type-rule' : (worker.kind === 'range' ? 'worker-type-range' : (worker.kind === 'egress_nat' ? 'worker-type-egress-nat' : 'worker-type-shared')));
@@ -337,40 +334,36 @@
         text: hashShort,
         title: workerHash
       })));
-      tr.appendChild(app.createCell(countText));
+      tr.appendChild(app.createCell(String(app.workerCount(worker))));
       tr.appendChild(app.createCell(detail));
 
-      fragment.appendChild(tr);
+      return tr;
     });
 
-    el.workersBody.appendChild(fragment);
+    app.renderRows('workers', el.workersBody, rows);
 
     app.renderOverview();
   };
 
-  app.loadWorkers = async function loadWorkers(options) {
-    const opts = options || {};
+  app.loadWorkers = async function loadWorkers() {
     try {
       const resp = await app.apiCall('GET', '/api/workers');
       app.state.workers.masterHash = resp.binary_hash || '';
       app.state.workers.data = resp.workers || [];
+      app.noteListLoad(app.el.noWorkers);
       app.markDataFresh();
 
       if (app.el.masterVersion) {
-        app.el.masterVersion.textContent = app.state.workers.masterHash ? app.state.workers.masterHash.substring(0, 8) : '';
+        app.setText(app.el.masterVersion, app.state.workers.masterHash.substring(0, 8));
         app.el.masterVersion.title = app.state.workers.masterHash || '';
       }
 
       app.renderWorkersTable();
-      if (opts.notify) app.notify('success', app.t('toast.refreshed', { item: app.t('workers.title') }));
       return true;
     } catch (e) {
       if (e.message !== 'unauthorized') {
         console.error('load workers:', e);
-        if (opts.notify) app.notify('error', app.t('errors.actionFailed', {
-          action: app.t('workers.refresh'),
-          message: app.translateValidationMessage(e.message)
-        }));
+        if (app.noteListLoad(app.el.noWorkers, e)) app.renderWorkersTable();
       }
       return false;
     }

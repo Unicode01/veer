@@ -93,6 +93,8 @@ impl PluginNativeConn for PluginNativeSocket {
 pub struct PluginNativeProcess {
     pub pid: i64,
     pidfd: Option<OwnedFd>,
+    /// Set from the start for a worker inside this process, so that nothing
+    /// ever signals it.
     reaped: Mutex<bool>,
 }
 
@@ -121,10 +123,14 @@ impl PluginNativeProcess {
     }
 }
 
+/// Runs until the worker ends and says what was wrong with the end, if
+/// anything was.
+pub type PluginNativeWorkerRun = Box<dyn FnOnce() -> Option<String> + Send>;
+
 /// What [`spawn_plugin_native_worker`] started.
 pub struct SpawnedPluginNativeWorker {
     pub process: Arc<PluginNativeProcess>,
-    pub child: Child,
+    pub run: PluginNativeWorkerRun,
     pub conn: Arc<PluginNativeSocket>,
     pub stderr: Option<ChildStderr>,
 }
@@ -157,9 +163,29 @@ pub fn spawn_plugin_native_worker(executable: &str, group: &str, _cfg: Option<&C
     let stderr = child.stderr.take();
     Ok(SpawnedPluginNativeWorker {
         process: Arc::new(PluginNativeProcess { pid, pidfd, reaped: Mutex::new(false) }),
-        child,
+        run: Box::new(move || match child.wait() {
+            Ok(status) if status.success() => None,
+            Ok(status) => Some(veer_sys::cmdexec::exit_status_text(&status)),
+            Err(err) => Some(veer_gocompat::os::io_text(&err)),
+        }),
         conn: Arc::new(PluginNativeSocket::new(parent)),
         stderr,
+    })
+}
+
+/// A worker of the plugins linked into this binary: `run` serves them, on
+/// the thread that calls it, and returns once the control socket closes.
+/// There is no process to kill; closing the socket is all there is.
+pub fn serve_linked_plugins() -> Result<SpawnedPluginNativeWorker> {
+    let (parent, end) = UnixStream::pair().map_err(|err| anyhow!("create plugin worker socket: {}", veer_gocompat::os::io_text(&err)))?;
+    Ok(SpawnedPluginNativeWorker {
+        process: Arc::new(PluginNativeProcess { pid: std::process::id() as i64, pidfd: None, reaped: Mutex::new(true) }),
+        run: Box::new(move || match veer_builtin_plugins::serve(end) {
+            0 => None,
+            status => Some(format!("status {status}")),
+        }),
+        conn: Arc::new(PluginNativeSocket::new(parent)),
+        stderr: None,
     })
 }
 

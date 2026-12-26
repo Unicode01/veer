@@ -306,6 +306,9 @@ impl ManagedNetworkNetOps for FakeNetOps {
         st.delete_addresses.push(spec.clone());
         fail(&st.delete_err)
     }
+    fn set_managed_network_gateways(&self, _gateways: &BTreeMap<String, std::net::Ipv4Addr>) -> Result<()> {
+        Ok(())
+    }
     fn ensure_managed_network_dhcpv4(&self, config: &ManagedNetworkDHCPv4Config) -> Result<()> {
         self.st().ensure_dhcpv4.push(config.clone());
         Ok(())

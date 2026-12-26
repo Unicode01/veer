@@ -26,10 +26,12 @@
 //! host attaches it the same way at TC egress of every interface the hook
 //! is bound to, whatever runs the hook at ingress, so a plugin can see what
 //! leaves the interfaces it filters (the firewall learns the connections it
-//! lets replies in for). It sits at the head of the egress list too and
-//! must return TC_ACT_UNSPEC: egress positions observe, they never drop.
-//! Both directions share one list of positions, told apart by the key's
-//! parent.
+//! lets replies in for). It sits at the head of the egress list too, after
+//! the core's NPTv6 program only: at ingress the hook runs before the prefix
+//! of the line becomes that of the LAN again, so at egress it has to see the
+//! packet with the line's prefix as well. It must return TC_ACT_UNSPEC:
+//! egress positions observe, they never drop. Both directions share one list
+//! of positions, told apart by the key's parent.
 //!
 //! A tcx position's link is shared (`Arc`) by the position lists of
 //! consecutive reconciles, as Go's `*kernelTCXSlot` is.
@@ -60,6 +62,10 @@ use crate::model::{Config, KernelHotRestartTCAttachment};
 pub const KERNEL_XDP_PLUGIN_TC_FALLBACK_PRIORITY_BASE: u16 = 1;
 /// Priorities 1..8 stay below kernelReplyFilterPrio (10).
 pub const KERNEL_XDP_PLUGIN_TC_FALLBACK_MAX_PER_INTERFACE: usize = 8;
+/// The first position at egress, whose priority is the one after the NPTv6
+/// program's. Earlier releases started at 0: their positions are still
+/// ours to take down, and they know this one the same way.
+pub const KERNEL_XDP_PLUGIN_TC_EGRESS_FIRST: usize = (crate::kernel_nptv6_linux::KERNEL_NPTV6_FILTER_PRIO + 1 - KERNEL_XDP_PLUGIN_TC_FALLBACK_PRIORITY_BASE) as usize;
 pub const KERNEL_XDP_PLUGIN_TC_FALLBACK_HANDLE_BASE: u16 = 0xfa00;
 pub const KERNEL_XDP_PLUGIN_TC_FALLBACK_PIN_DIR: &str = "tc-fallback-links";
 pub const KERNEL_XDP_PLUGIN_TC_FALLBACK_MODE: &str = "tc";
@@ -317,10 +323,11 @@ impl XdpPluginState {
         let mut result: Vec<KernelXDPPluginTCFallback> = Vec::new();
         let mut added: Vec<KernelXDPPluginTCFallback> = Vec::new();
         for plan in plans {
-            let what = if plan.egress { "tc egress program" } else { "tc fallback" };
-            if plan.programs.len() > KERNEL_XDP_PLUGIN_TC_FALLBACK_MAX_PER_INTERFACE {
+            let (what, first) = if plan.egress { ("tc egress program", KERNEL_XDP_PLUGIN_TC_EGRESS_FIRST) } else { ("tc fallback", 0) };
+            let limit = KERNEL_XDP_PLUGIN_TC_FALLBACK_MAX_PER_INTERFACE - first;
+            if plan.programs.len() > limit {
                 let err = anyhow!(
-                    "{} has {} xdp hooks with a {what}, limit {KERNEL_XDP_PLUGIN_TC_FALLBACK_MAX_PER_INTERFACE}",
+                    "{} has {} xdp hooks with a {what}, limit {limit}",
                     xdp_interface_label(plan.ifindex),
                     plan.programs.len()
                 );
@@ -328,7 +335,7 @@ impl XdpPluginState {
             }
             let mut previous: Option<KernelXDPPluginTCFallback> = None;
             for (i, item) in plan.programs.iter().enumerate() {
-                let key = kernel_xdp_plugin_tc_position_key(plan.ifindex, i, tcx, plan.egress);
+                let key = kernel_xdp_plugin_tc_position_key(plan.ifindex, first + i, tcx, plan.egress);
                 let name = kernel_xdp_plugin_tc_fallback_name(&item.plan, plan.egress);
                 let prog = plan.program(item).and_then(PluginProgramHandle::program);
                 let existing = current.get(&key).cloned().or_else(|| handoff.as_deref_mut().and_then(|h| h.adopt_tc_fallback(&key)));
@@ -392,9 +399,20 @@ pub fn kernel_xdp_plugin_tc_fallback_next(
     None
 }
 
+/// The link of the NPTv6 program on the tcx egress list of an interface,
+/// by the program's name: it may still be a hot-restart predecessor's.
+fn nptv6_egress_link(ifindex: i64) -> Option<u32> {
+    use crate::kernel_nptv6_linux::{KERNEL_NPTV6_EGRESS_L3_PROGRAM_NAME, KERNEL_NPTV6_EGRESS_PROGRAM_NAME};
+    let attached = bpflink::query_programs(ifindex as i32, AttachType::TCX_EGRESS).ok()?;
+    let translates = |id: u32| {
+        Program::from_id(id).is_ok_and(|prog| [KERNEL_NPTV6_EGRESS_PROGRAM_NAME, KERNEL_NPTV6_EGRESS_L3_PROGRAM_NAME].contains(&prog.name()))
+    };
+    attached.programs.iter().find(|item| translates(item.id)).and_then(|item| item.link_id())
+}
+
 /// Go `attachKernelXDPPluginTCFallback`: a tcx link anchored after the
-/// previous position (or before the next one, or at the head), or a
-/// cls_bpf filter at the position's priority.
+/// previous position (or before the next one, or at the head, at egress
+/// after the NPTv6 program), or a cls_bpf filter at the position's priority.
 pub fn attach_kernel_xdp_plugin_tc_fallback(
     key: &KernelAttachmentKey,
     name: &str,
@@ -406,18 +424,24 @@ pub fn attach_kernel_xdp_plugin_tc_fallback(
     if key.tcx {
         // The head of the list runs before the core, wherever the core put
         // its own links; later positions keep hook order.
-        let anchor = match (previous.and_then(KernelXDPPluginTCFallback::live_link_id), next) {
-            (Some(id), _) => Anchor::AfterLinkById(id),
-            (None, Some(next)) => Anchor::BeforeLinkById(next.link_id()),
-            (None, None) => Anchor::Head,
+        let attach = |anchor| {
+            bpflink::attach_tcx(&bpflink::TcxOptions {
+                interface: key.link_index as i32,
+                program: prog,
+                attach: kernel_xdp_plugin_tc_attach_type(key),
+                anchor: Some(anchor),
+                expected_revision: 0,
+            })
         };
-        let link = bpflink::attach_tcx(&bpflink::TcxOptions {
-            interface: key.link_index as i32,
-            program: prog,
-            attach: kernel_xdp_plugin_tc_attach_type(key),
-            anchor: Some(anchor),
-            expected_revision: 0,
-        })?;
+        let link = match (previous.and_then(KernelXDPPluginTCFallback::live_link_id), next) {
+            (Some(id), _) => attach(Anchor::AfterLinkById(id)),
+            (None, Some(next)) => attach(Anchor::BeforeLinkById(next.link_id())),
+            (None, None) => match if key.parent == HANDLE_MIN_EGRESS { nptv6_egress_link(key.link_index) } else { None } {
+                // It may have gone since.
+                Some(id) => attach(Anchor::AfterLinkById(id)).or_else(|_| attach(Anchor::Head)),
+                None => attach(Anchor::Head),
+            },
+        }?;
         let slot = new_kernel_tcx_slot(link)?;
         return Ok(KernelXDPPluginTCFallback { key: *key, name: name.to_string(), slot: Some(Arc::new(Mutex::new(slot))), ..Default::default() });
     }

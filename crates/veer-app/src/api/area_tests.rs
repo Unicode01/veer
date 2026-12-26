@@ -387,7 +387,7 @@ fn handle_add_ipv6_assignment_ignores_disabled_overlap() {
 #[test]
 fn db_get_ipv6_assignment_synthesizes_assigned_prefix_from_legacy_columns() {
     let db = open_test_db();
-    let args: [&dyn rusqlite::ToSql; 7] = [&"vmbr0", &"tap100i0", &"2001:db8::/64", &"2001:db8::1234", &128i64, &"legacy", &1i64];
+    let args: [&dyn veer_store::ToSql; 7] = [&"vmbr0", &"tap100i0", &"2001:db8::/64", &"2001:db8::1234", &128i64, &"legacy", &1i64];
     veer_store::RuleStore::exec(
         &db.db,
         "INSERT INTO ipv6_assignments (parent_interface, target_interface, parent_prefix, address, prefix_len, remark, enabled) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -744,6 +744,22 @@ fn handle_add_managed_network_rejects_invalid_bridge_mtu() {
 }
 
 #[test]
+fn a_managed_network_creates_no_bridge_the_kernel_refuses() {
+    let db = open_test_db();
+    let _hooks = ManagedHooks::set(Some(Vec::new()), None);
+    let add = |bridge: &str| {
+        let body = ManagedNetwork { bridge_mode: MANAGED_NETWORK_BRIDGE_MODE_CREATE.into(), ..network("lab", bridge, false) };
+        call(handle_add_managed_network, json_request("POST", "/api/managed-networks", Some(&body)), &db, None)
+    };
+    let message = "must be an interface name of at most 15 characters without spaces, slashes or colons";
+    for bridge in ["vmbr1 [bridge] (10.0.0.1)", "vmbr 1", "sixteen-bytes-br", "br/lan", "br:lan", ".."] {
+        assert_validation_issue(&add(bridge), 400, "create", "bridge", message);
+    }
+    let w = add("fifteen-byte-br");
+    assert_eq!(w.code(), 200, "{}", w.body_string());
+}
+
+#[test]
 fn handle_add_managed_network_queues_targeted_runtime_reload() {
     let db = open_test_db();
     let _hooks = ManagedHooks::set(Some(Vec::new()), None);
@@ -888,6 +904,7 @@ fn lab_egress_infos() -> Vec<InterfaceInfo> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn handle_reload_managed_network_runtime_runs_targeted_reload_when_context_available() {
     let _hooks = reload_guards(ManagedNetworkTestHooks::default(), lab_egress_infos());
     let (_db, managed, ipv6, pm) = reload_harness(None);
@@ -903,6 +920,7 @@ fn handle_reload_managed_network_runtime_runs_targeted_reload_when_context_avail
 }
 
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn handle_reload_managed_network_runtime_records_partial_result_on_runtime_error() {
     let _hooks = reload_guards(ManagedNetworkTestHooks::default(), lab_egress_infos());
     let (_db, _managed, _ipv6, pm) = reload_harness(Some("apply failed"));
@@ -915,6 +933,7 @@ fn handle_reload_managed_network_runtime_records_partial_result_on_runtime_error
 }
 
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn handle_reload_managed_network_runtime_records_partial_result_on_ipv6_assignment_load_error() {
     let _hooks = reload_guards(ManagedNetworkTestHooks::default(), lab_egress_infos());
     crate::procmgr_managed_network_reload::set_load_ipv6_assignments_for_managed_network_reload(Some(Arc::new(|_| Err(anyhow!("load failed")))));

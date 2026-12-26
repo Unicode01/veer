@@ -576,6 +576,7 @@ fn run_case(case: &Case) -> String {
 }
 
 #[test]
+#[cfg_attr(not(feature = "xdp"), ignore = "Go's cases include XDP hooks")]
 fn kernel_plugin_plans_match_go() {
     let cases: Vec<Case> = json::from_slice(CASES).expect("decode cases.json");
     let expected: Vec<&str> = RESULTS.lines().filter(|line| !line.trim().is_empty()).collect();

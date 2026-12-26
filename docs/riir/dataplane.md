@@ -313,9 +313,9 @@ flags are 0 unless shown. Key/value struct layouts are in 2.3.
 | `nat_peers_old_v4` | 812 | HASH | -> 1 or adopted | same | same | if old bank |
 | `nat_port_cursor` | 820 | ARRAY | 1 | u32 / u64 | BPF only (where shared NAT reservations start probing; `forward_common.h`; also in the XDP object) | no |
 | `nat_port_retry` | 828 | LRU_HASH | 8192 | u32 (flow hash) / u32 (port, time) | BPF only (the port a shared NAT reservation took, for its SYN sent again after a reset; `forward_common.h`; also in the XDP object) | no |
-| `reply_l2_cache_v4` | 835 | LRU_HASH | 131072 | `flow_key_v4` / `reply_l2_value_v4`(12) | BPF only | no |
-| `tc_l2_cache_v4` | 849 | LRU_HASH | 16384 | `tc_l2_key_v4`(12) / `tc_l2_value_v4`(20) | BPF only | no |
-| `tc_l2_cache_v6` | 867 | LRU_HASH | 16384 | `tc_l2_key_v6`(36) / `tc_l2_value_v4`(20) | BPF only | no |
+| `reply_l2_cache_v4` | 835 | LRU_HASH | 131072, 1 unless `kernel_tc_reply_l2_cache` is on (Rust) | `flow_key_v4` / `reply_l2_value_v4`(12) | BPF only | no |
+| `tc_l2_cache_v4` | 849 | LRU_HASH | 16384 | `tc_l2_key_v4`(12) / `tc_l2_value_v4`(32) | BPF only | no |
+| `tc_l2_cache_v6` | 867 | LRU_HASH | 16384 | `tc_l2_key_v6`(36) / `tc_l2_value_v4`(32) | BPF only | no |
 | `tc_flow_cache_state_v4` | 883 | ARRAY | 1 | u32 / `tc_flow_cache_state_v4`(8) | Go -> BPF | no |
 | `tc_ifindex_hints` | 912 | ARRAY | 65536 | u32 ifindex / u32 hints | Go -> BPF | no |
 | `scratch_flow_v4` | 919 | PERCPU_ARRAY | 1 | u32 / `flow_value_v4` | BPF scratch | no |
@@ -357,7 +357,7 @@ flags are 0 unless shown. Key/value struct layouts are in 2.3.
 | `local_macs` | 1295 | HASH | 4096 | u32 ifindex / `local_mac_value`(8) | Go -> BPF | no |
 | `nat_config_v4` | 1302 | ARRAY | 1 | u32 / `kernel_nat_config_value_v4`(16) | Go -> BPF | no |
 | `stats_v4` | 1309 | PERCPU_HASH | 16384 -> rules cap | u32 rule_id / `rule_stats_value_v4`(48) | BPF -> Go | yes (unless skip-stats) |
-| `diag_v4` | 1316 | PERCPU_ARRAY | 1 | u32 / `kernel_diag_value_v4`(192) | BPF -> Go | no |
+| `diag_v4` | 1316 | PERCPU_ARRAY | 1 | u32 / `kernel_diag_value_v4`(200) | BPF -> Go | no |
 | `occupancy_v4` | 1323 | ARRAY | 1 | u32 / `kernel_occupancy_value_v4`(32) | both (BPF atomic +-1; Go writes exact counts/capacities) | no |
 | `tc_flow_migration_state` | 1330 | ARRAY | 1 | u32 / u32 flags | Go -> BPF | no |
 | `.rodata` | - | ARRAY (frozen) | 1 | `forward_load_traffic_stats` u32 | Go at load | no |
@@ -441,7 +441,7 @@ struct nat_port_value_v6 { u32 rule_id; u32 mode; u64 session_id; };            
 struct nat_peer_key_v6 { struct nat_port_key_v6 port[0]; u8 peer_addr[16][24]; u16 peer_port[40]; u8 pad[2][42]; }; /* 44; tcNATPeerKeyV6 (:292) */
 
 struct rule_stats_value_v4 { u64 total_conns, tcp_active_conns, udp_nat_entries, icmp_nat_entries, bytes_in, bytes_out; }; /* 48; kernelStatsValueV4 (kernel_runtime_stats_linux.go:105) */
-struct kernel_diag_value_v4 { u64 x24; };    /* 192; field order forward-tc-bpf.c:316-345; kernelDiagValueV4 (kernel_runtime_diag_linux.go:12) */
+struct kernel_diag_value_v4 { u64 x25; };    /* 200 (map_alloc_fail added after Go); field order forward-tc-bpf.c:316-345; kernelDiagValueV4 (kernel_runtime_diag_linux.go:12) */
 struct kernel_occupancy_value_v4 { s64 flow_entries[0]; s64 nat_entries[8]; u32 flow_capacity[16]; u32 nat_capacity[20]; u32 pad[24]; }; /* 32 (tail pad 28..31); kernelOccupancyValueV4 (kernel_runtime_occupancy_linux.go:12) */
 struct kernel_nat_config_value_v4 { u32 port_min[0]; u32 port_max[4]; u32 pad0[8] /* = flags! */; u32 pad1[12]; }; /* 16; tcNATConfigValueV4 (:313) */
 struct local_mac_value { u8 mac[6]; u8 pad[2]; };                       /* 8; kernelLocalMACValue (:226) */
@@ -532,7 +532,10 @@ is an internal marker (`forward-tc-bpf.c:712-717`).
 `tc_ifindex_hints` bits (`forward-tc-bpf.c:898-910`; Go
 `internal/app/kernel_tc_ifindex_hints_linux.go:12-24`): v4 rule forms
 `EXACT 0x1, ANY_ADDR 0x2, ANY_PORT 0x4, ANY 0x8` (v6 forms shifted by 4),
-`HAS_PARENT 0x100, FULL_CONE 0x200, HAIRPIN 0x400, KNOWN 0x80000000`. An entry
+`HAS_PARENT 0x100, FULL_CONE 0x200, HAIRPIN 0x400, KNOWN 0x80000000`, and
+where an IPv4 packet's flow can be: `TRANSPARENT 0x800` (a transparent port
+forward receives packets there), `FRONT 0x1000` (a full NAT or egress NAT rule
+does, whose flows have front entries). An entry
 without `KNOWN` (fresh map, ifindex >= 65536) makes BPF try every form
 (`forward-tc-bpf.c:2712-2731`). Go writes all 65536 entries each sync
 (`kernel_tc_ifindex_hints_linux.go:100-116`), widening before map changes and
@@ -578,6 +581,19 @@ Code: `internal/kernelcap/capacity.go`, `capacity_linux.go`; wrappers
   every old bank (`flows_old_*`, `nat_ports_old_*`, `nat_peers_old_*`) = 1
   (`OldBankPlaceholderEntries`, `capacity_linux.go:43`); when NAT is not
   needed (XDP without NAT rules) all NAT maps = 1.
+- Rust, since 2026-12-18: an adaptive NAT limit is half of the flows cap
+  (`effective_nat_map_limit`, `crates/veer-sys/src/kernelcap/capacity.rs`),
+  never more than the formula above gave. A NAT mapping always belongs to a
+  flow with two `flows` entries (a full-cone mapping to one wildcard front
+  and one reply entry, however many remotes it has), so half holds every
+  flow the flow map has room for, and the flow map fills up first. Shared
+  ports whose last mapping went stay in `nat_ports` until the second full
+  maintenance pass; while an active `nat_ports` map is more than half full
+  every pass is a full one (`nat_ports_crowded`). Per address family this
+  saves 13.1 MB (IPv4) and 15.2 MB (IPv6) of kernel memory at 131072 flow
+  entries, twice that at 262144. The adopted banks of a hot restart keep
+  their sizes until they drained. `reply_l2_cache_v4` has 1 entry unless
+  `kernel_tc_reply_l2_cache` is on (13.6 MB less).
 - Adopted maps override `MaxEntries` with the preserved map's value
   (`kernelCollectionSpecWithReplacementMapCapacities`,
   `kernel_runtime_hotrestart_linux.go:1115-1143`).
@@ -783,6 +799,15 @@ ahead of the core's priority 10.
 - Hot restart pins each link at
   `<bpffs>/hot-restart/tc/tcx-links/<ifindex>-<parent %x>-<priority>-<handle %x>`
   (`:230-261`), e.g. `7-fffffff2-20-a`.
+- Rust, since 2026-12-18 (`kernel_idle_reply_linux.rs`): an in-place
+  reconcile keeps the positions it does not plan, because connections of
+  the replaced rules may still need them (as in Go). A core reply program
+  among them is detached at the end of that reconcile if no reply entry of
+  any flow bank is keyed on its interface (or on the parent
+  `if_parent_v4` gives it); one that still had connections is tried again
+  at every full maintenance pass, which then rewrites the runtime metadata
+  for a hot restart. Nothing is detached by the reconcile while a flow
+  purge is still owed or flows wait for their rule to return.
 
 ### 4.4 Observation, health, healing
 
@@ -1045,6 +1070,18 @@ or `kernel_tc_redirect_neigh_fast` is on (`kernelTCFlowCacheDisabledBy`,
 `kernel_tc_flow_cache_linux.go:42-51`). Go writes a random generation at
 each new collection, bumps it under a mutex on every in-place change and
 again after 25 ms (`settleKernelTCFlowCache`, `:102-147`).
+
+Full NAT forward records also cover rules that name their next hop
+(`BRIDGE_L2`, `PREPARED_L2`). Forward packets of IPv4 transparent port
+forwards have no entry of their own to record in, only the one keyed by the
+reply. The dispatchers, and `forward_ingress`, the program for rule sets that
+are all transparent, find it through the rule
+(`try_transparent_forward_fast_v4`, on interfaces with the `TRANSPARENT` hint)
+and send a packet inside the entry's fast-path window with the rule's next
+hop, or with one in `tc_l2_cache_v4` that the FIB confirmed less than a window
+ago (`confirmed_ns`). The reply direction's fast path asks for the same
+confirmation: both directions renew one entry, so the window alone no longer
+says when a direction's next hop was looked up.
 
 ### 5.8 Hairpin
 

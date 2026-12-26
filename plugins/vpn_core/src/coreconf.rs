@@ -189,13 +189,12 @@ pub fn normalize_groups(raw: &Value, driver: &str) -> Result<Value> {
 }
 
 /// The names the generated config gives the nodes next to strategy groups: a
-/// name that is taken (a group, DIRECT, REJECT or an earlier node) gets " #2",
-/// " #3" and so on.
-fn unique_node_names(nodes: &[Map<String, Value>], group_names: &std::collections::BTreeSet<String>) -> Vec<String> {
+/// name that is taken (a group, one of the core's own or an earlier node)
+/// gets " #2", " #3" and so on.
+fn unique_node_names(nodes: &[Map<String, Value>], group_names: &std::collections::BTreeSet<String>, driver: &str) -> Vec<String> {
     let mut used_names = group_names.clone();
-    used_names.insert("DIRECT".to_string());
-    used_names.insert("REJECT".to_string());
-    used_names.insert("direct".to_string());
+    let of_mihomo: &[&str] = if driver == "mihomo" { &["REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL"] } else { &[] };
+    used_names.extend(["DIRECT", "REJECT", "direct"].iter().chain(of_mihomo).map(|name| name.to_string()));
     nodes
         .iter()
         .enumerate()
@@ -231,9 +230,13 @@ fn generate_with_groups(saved: &Value, driver: &str, groups: &[Value]) -> Result
     let dns_hijack = js::is_true(&opts["dns_hijack"]);
 
     let group_names: std::collections::BTreeSet<String> = groups.iter().map(|gr| js::text(g(gr, "name"))).collect();
-    let node_names = unique_node_names(&nodes, &group_names);
+    let node_names = unique_node_names(&nodes, &group_names, driver);
     let built_proxies: Vec<Value> = nodes.iter().zip(&node_names).map(|(node, name)| share::proxy(node, driver, name)).collect();
 
+    // Only the user's own DIRECT leads past the exit, spelled as one of the
+    // cores does: no node has these names (unique_node_names). "Direct" is a
+    // node like the others, and dropped like them once the provider has none.
+    let direct = if driver == "mihomo" { "DIRECT" } else { "direct" };
     let expand_members = |gr: &Value| -> Vec<String> {
         let mut out = Vec::new();
         for m in js::array(g(gr, "nodes")) {
@@ -244,8 +247,17 @@ fn generate_with_groups(saved: &Value, driver: &str, groups: &[Value]) -> Result
                         out.push(nm.clone());
                     }
                 }
-            } else if (group_names.contains(&s) || node_names.contains(&s) || s.eq_ignore_ascii_case("DIRECT")) && !out.contains(&s) {
-                out.push(s);
+                continue;
+            }
+            let member = if group_names.contains(&s) || node_names.contains(&s) {
+                s
+            } else if s == "DIRECT" || s == "direct" {
+                direct.to_string()
+            } else {
+                continue;
+            };
+            if !out.contains(&member) {
+                out.push(member);
             }
         }
         if out.is_empty() {
@@ -323,10 +335,7 @@ fn generate_with_groups(saved: &Value, driver: &str, groups: &[Value]) -> Result
     let mut outbounds = Vec::new();
     for gr in groups {
         let kind = js::text(g(gr, "type"));
-        let members: Vec<String> = expand_members(gr)
-            .into_iter()
-            .map(|m| if m.eq_ignore_ascii_case("DIRECT") { "direct".to_string() } else { m })
-            .collect();
+        let members = expand_members(gr);
         if kind == "select" {
             outbounds.push(json!({"type": "selector", "tag": js::text(g(gr, "name")), "outbounds": members}));
         } else {
@@ -408,7 +417,7 @@ pub fn generate(saved: &Value) -> Result<Value> {
 // ------------------------------------------------------------ Mihomo YAML
 
 /// A top-level mapping key of a block-style YAML document line.
-fn top_key(line: &str) -> Option<String> {
+pub(crate) fn top_key(line: &str) -> Option<String> {
     let first = line.chars().next()?;
     if first.is_whitespace() || matches!(first, '#' | '-' | '{' | '[' | '}' | ']' | '%') {
         return None;
@@ -511,6 +520,20 @@ pub fn mihomo_yaml(text: &str, remove: &[&str], set: &Map<String, Value>) -> Res
         out.push_str(&format!("{k}: {v}\n"));
     }
     Ok((out, hijack))
+}
+
+/// The inbound of an exit with `kernel_tcp`, next to its TUN.
+pub const TCP_INBOUND: &str = "veer-tcp";
+
+/// The Mihomo listener of an exit with `kernel_tcp`.
+pub fn mihomo_tcp_listener(p: &Value) -> Option<Value> {
+    let port = g(p, "tcp_port").as_u64()?;
+    Some(json!({"name": TCP_INBOUND, "type": "tproxy", "listen": "127.0.0.1", "port": port, "udp": false}))
+}
+
+/// Whether a native Mihomo document has this top-level key.
+pub fn has_top_key(text: &str, key: &str) -> bool {
+    text.lines().any(|line| top_key(line).is_some_and(|found| found == key))
 }
 
 /// What Veer writes into a Mihomo configuration for this role.

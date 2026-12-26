@@ -1,158 +1,197 @@
-# 终端表
+# Device Table
 
-状态：2c（数据面终端表、按终端限速和断流的接口）已完成，见第 1 到 5 节；终端清单（4a）见第 6 节；终端页面（4b）见第 7 节；页面上的限速、断流和固定 IP（4c）见第 8 节；删除离线终端的记录（手动、批量、按离线天数自动清理）见第 9 节。
+English | [简体中文](DEVICES.zh-CN.md)
 
-## 1. 目标与范围
+Status: 2c (the device table in the dataplane, with endpoints for speed limits and blocking per device) is done, see sections 1 to 5; the device list (4a) is in section 6; the devices page (4b) in section 7; speed limits, blocking and fixed IPs on the page (4c) in section 8; deleting the records of offline devices (one by one, in bulk, and automatically by days offline) in section 9; names given to devices in section 10.
 
-终端指接在 LAN 上的一台设备，用 MAC 地址区分。终端表让 core 数据面按终端做三件事：
+## 1. Goal and scope
 
-- 计数：每个终端上行、下行各走了多少字节和包，丢了多少包。
-- 限速：每个终端上行、下行各一个速率上限，超出的包丢弃。
-- 断流：终端的流量全部丢弃。
+A device is one machine on the LAN, told apart by its MAC address. The device table lets the core dataplane do three things per device:
 
-第一版只管 TC 引擎上的 IPv4 Egress NAT 流量，也就是终端经路由器上网的流量。下面这些不计数、不限速、不断流：
+- Counting: how many bytes and packets each device sent and received, and how many packets were dropped.
+- Speed limits: one upper limit for upload and one for download per device; packets beyond it are dropped.
+- Blocking: all traffic of the device is dropped.
 
-- IPv6 流量。
-- 端口转发到终端的流量，终端与路由器本机之间的流量（DNS、DHCP、面板）。
-- LAN 一侧没有以太网头的接口（隧道接口）上的流量，那里没有 MAC。
-- XDP 引擎上的流量。终端表开启时，Egress NAT 条目不交给 XDP 引擎（第 3.5 节）。
+It covers the traffic of devices that goes to the Internet through the router and comes back: IPv4 through egress NAT on the TC engine, and IPv6, which the kernel routes (section 2.8). The following is not counted, limited or blocked:
 
-终端表是加载时开关，默认关闭。关闭时数据面里没有这部分代码，三张表各只有一项。
+- IPv4 packets that egress NAT does not translate: those with IP options, and protocols other than TCP, UDP and ICMP. They leave with the device's internal address, so no answer comes back.
+- Traffic of port forwards to a device, and traffic between a device and the router itself (DNS, DHCP, the panel).
+- Traffic between devices, also when the router carries it from one LAN to another.
+- Traffic on interfaces without an Ethernet header on the LAN side (tunnel interfaces), where there is no MAC.
+- Traffic on the XDP engine. While the device table is on, egress NAT items are not given to the XDP engine (section 3.5).
 
-## 2. 数据面
+The device table is a load-time setting and off by default. When it is off the dataplane has no code for it and the three maps have just one entry each.
 
-### 2.1 开关
+## 2. Dataplane
 
-`forward-tc-bpf.c` 里的 `forward_load_terminals`，和 `forward_load_traffic_stats` 一样由加载器在加载前折叠成常数：关闭时，所有 `FORWARD_TERMINALS_ON` 的分支在校验前就成了死代码。
+### 2.1 The switch
 
-### 2.2 连接记录里的终端编号
+`forward_load_terminals` in `forward-tc-bpf.c` is folded into a constant by the loader before loading, like `forward_load_traffic_stats`: when it is off, every branch under `FORWARD_TERMINALS_ON` is dead code before verification.
 
-`flow_value_v4` 在偏移 28 处原来有 4 字节填充，现在叫 `terminal`：这条连接所属终端在 `terminals` 表里的下标，0 表示没有。记录的大小和其他字段的偏移都不变，所有写入方一直把这 4 字节写成 0，所以新旧 daemon 之间热更新照常接管连接表，不用复制。
+### 2.2 The device number in connection entries
 
-一条 Egress NAT 连接的去程记录和回程记录都带这个编号，回程不用再按地址找终端。
+`flow_value_v4` had 4 bytes of padding at offset 28, now called `terminal`: the index of the connection's device in the `terminals` table, with 0 meaning none. The size of the entry and the offsets of the other fields do not change, and every writer has always written these 4 bytes as 0, so a hot update between old and new daemons takes over the connection table as usual, without copying.
 
-### 2.3 三张表
+The forward and the reply entry of an egress NAT connection both carry this number, so the reply does not have to look up the device by address.
 
-| map | 类型 | key | value | 写入方 |
+### 2.3 Three maps
+
+| map | Type | key | value | Written by |
 |---|---|---|---|---|
-| `terminal_ids` | hash | MAC（6 字节 + 2 字节填充） | 终端编号 `u32` | 用户态 |
-| `terminals` | array | 终端编号 | `flags`（位 0 = 断流）和上行、下行各一个限速器 | 用户态写配置，数据面推进限速器的时钟 |
-| `terminal_stats` | per-CPU array | 终端编号 | 上行、下行各自的字节数、包数、丢包数 | 数据面 |
+| `terminal_ids` | hash | MAC (6 bytes + 2 bytes of padding) | device number `u32` | userspace |
+| `terminals` | array | device number | `flags` (bit 0 = blocked) and one limiter each for upload and download | userspace writes the configuration, the dataplane advances the limiter's clock |
+| `terminal_stats` | per-CPU array | device number | bytes, packets and dropped packets for upload and download | dataplane |
 
-编号 0 留给“没有终端”，所以最多 4095 个终端。key 只有 MAC，不含接口：同一台设备换到另一个 LAN 仍是同一个终端。
+Number 0 is kept for "no device", so there are at most 4095 devices. The key is the MAC only, without the interface: a machine that moves to another LAN is still the same device.
 
-### 2.4 连接怎么得到编号
+### 2.4 How a connection gets its number
 
-- **新建连接**：在选 NAT 端口之前，用包的源 MAC 查 `terminal_ids`，结果写进去程记录；回程记录从去程记录复制。
-- **已有连接**：去程每走一次完整路径（每个快路径窗口一次，即每秒一次），重新查一遍 `terminal_ids`，与记录里的不同就改掉去程和回程两条记录（对称 NAT 和全锥 NAT 都是）。所以连接总是在一秒内跟上 `terminal_ids`：用户态登记终端之前就建好的连接会补上编号；编号被用户态收回的连接会放下它。
+- **New connections**: before a NAT port is chosen, the packet's source MAC is looked up in `terminal_ids` and the result written into the forward entry; the reply entry copies it from there.
+- **Existing connections**: whenever the forward direction takes the full path (once per fast path window, that is once per second) `terminal_ids` is looked up again, and when the result differs from the entry, both the forward and the reply entry are changed (for symmetric and full cone NAT alike). A connection therefore always follows `terminal_ids` within a second: connections made before userspace registered the device get their number, and connections whose number userspace took back let go of it.
 
-连接缓存命中的包和回程的包不查 `terminal_ids`，只读记录里的编号。
+Packets that hit the flow cache and reply packets do not look at `terminal_ids`; they only read the number in the entry.
 
-一条连接如果只有下行、长时间没有上行包，就不会走到重新查表那一步。TCP 有 ACK，不会这样；只收不发的 UDP 流会一直用旧编号，直到它发出下一个上行包。用户态因此不立刻重用收回的编号（第 3.2 节）。
+A connection with only download traffic and no upload packets for a long time never gets to that second lookup. TCP has ACKs, so it is not affected; a UDP flow that only receives keeps the old number until it sends its next upload packet. For this reason userspace does not reuse a number right after taking it back (section 3.2).
 
-### 2.5 每个包做什么
+### 2.5 What is done per packet
 
-去程（上行）和回程（下行）的每个包，在改写和转发之前：
+For every packet of the forward direction (upload) and the reply direction (download), before rewriting and forwarding:
 
-1. 编号为 0：放行，什么都不做。
-2. 按编号取 `terminals` 和 `terminal_stats` 两项（两次数组查找）。
-3. 断流标志置位：丢弃，累加丢包数。
-4. 该方向有限速：按第 2.6 节判断，超限则丢弃，累加丢包数。
-5. 放行：字节数、包数累加。
+1. Number 0: let it pass and do nothing.
+2. Get the entries of `terminals` and `terminal_stats` by number (two array lookups).
+3. The block flag is set: drop and count the dropped packet.
+4. This direction has a limit: decide as in section 2.6; over the limit, drop and count the dropped packet.
+5. Pass: add the bytes and packets.
 
-字节数和包数都按线路上的样子算。GSO 大包算作它分出的各段：包数（和丢包数）加段数，字节数是每一段都带一份 IP 头和四层头之后的 IPv4 字节数。段数取内核已经算好的 `gso_segs`；来自虚拟机网卡的大包还没有这个数，就用负载长度除以 `gso_size` 向上取整。
+Bytes and packets are counted as they are on the wire. A large GSO packet counts as the segments it is split into: packets (and drops) go up by the number of segments, and the bytes are the IP bytes after every segment has its own IP and layer 4 header. The number of segments is the kernel's `gso_segs`; a large packet from a virtual machine's card does not have that number yet, so the payload length is divided by `gso_size`, rounded up.
 
-这一步放在每个包最终离开的那条路径上，一个包只做一次：两个新建连接的处理函数（选端口之前，那之后的代码每次端口尝试都要被校验一遍）；已有连接的去程：调度器和去程处理共用的快路径在确定由它发送之后，退回完整路径的包在完整路径上（对称 NAT 和全锥 NAT 两种都是）；回程处理；连接缓存的去程和回程快路径。
+This step is on the path by which each packet finally leaves, and is done once per packet: in the two functions for new connections (before the port is chosen, because the code after it has to be verified again for each port attempt); for the forward direction of existing connections, on the fast path shared by the dispatcher and the forward function once it is certain that it will send, and on the full path for packets that fall back to it (for both symmetric and full cone NAT); in the reply function; and on the forward and reply fast paths of the flow cache.
 
-4b 验收时发现过一个漏洞：每个快路径窗口里，完整路径刷新记录之后的第一个包由调度器直接走快路径发出，没有计数（每条连接每秒漏一个上行包，速率越低误差越大，3 Mbit/s 时约 0.4%）；全锥 NAT 已有连接的完整路径也没有计数，断流时每条连接每秒还能漏过两个包。两处都已修正，root 测试 `root_device_table_counts_every_packet_across_fast_path_windows_*` 按包核对两种 NAT。
+Only the first fragment of an IPv4 datagram has the ports that tell its connection. The later ones count into the device the record of the first one names (`tc_fragments_v4`: by the source MAC for an upload, by the number in the reply entry for a download) and pass the same limiter. When the first one is dropped, because of a block, a limit, an exit that is down or a NAT that has no port for it, the later ones are dropped with it: the kernel would forward them without NAT. They count as dropped packets of a device that is blocked or has a limit in that direction.
 
-### 2.6 限速器
+The acceptance of 4b found a gap. In every fast path window, the first packet after the full path had refreshed the entry was sent by the dispatcher on the fast path without being counted (one upload packet per connection per second, so the lower the rate the larger the error, about 0.4% at 3 Mbit/s). The full path of existing full cone connections did not count either, and two packets per connection per second could slip through a block. Both are fixed, and the root tests `root_device_table_counts_every_packet_across_fast_path_windows_*` check both kinds of NAT packet by packet.
 
-限速器是一个不加锁的虚拟时钟，每个终端每个方向一个：
+### 2.6 The limiter
 
-- `cost_q16`：这个速率下一个字节值多少纳秒，16 位小数；0 表示不限速。
-- `tat_ns`：已放行的字节按限速算，到什么时刻才“付清”。
-- `burst_ns`：允许 `tat_ns` 领先当前时间多少，也就是突发量。
+The limiter is a virtual clock without locks, one per device and direction:
 
-一个包来了：`tat_ns` 不晚于现在，说明限速器空闲，把它设成“现在 + 这个包的时长”；领先量超过 `burst_ns`，丢包；否则原子地加上这个包的时长。两个 CPU 同时放行各自的包时，两份时长都会加上；空闲后重新起步的那次写入与并发的加法竞争时，可能少算一个包，不做处理。
+- `cost_q16`: how many nanoseconds a byte is worth at this rate, with 16 fractional bits; 0 means no limit.
+- `tat_ns`: the time at which the bytes already let through are "paid off" at the limited rate.
+- `burst_ns`: how far `tat_ns` may be ahead of the current time, that is the burst.
 
-时间由限速器自己读，而且只在这个终端这个方向确实有限速时才读（读的是数据面其他地方用的同一个时钟：5.11 及以上内核是粗粒度时钟，一次几纳秒）。没有沿用所在路径已有的时钟读数：那样连接缓存的快路径要把这个值一直留到限速判断处，编译器为此把别的值挤到栈上，终端表关闭时这些栈读写也还在（见第 5 节）。
+When a packet arrives and `tat_ns` is not later than now, the limiter is idle and is set to "now + the time of this packet"; when the lead is more than `burst_ns` the packet is dropped; otherwise the packet's time is added atomically. When two CPUs let a packet through at the same time, both times are added; when the write that starts the limiter again after it was idle races with a concurrent addition, one packet may not be counted, which is accepted.
 
-### 2.7 校验器预算
+The limiter reads the time itself, and only when this device really has a limit in this direction (it reads the same clock as the rest of the dataplane: on kernels 5.11 and later the coarse clock, a few nanoseconds each time). It does not use the clock value the path already has: the fast path of the flow cache would then have to keep that value until the limit check, the compiler would push other values onto the stack for it, and these stack accesses would remain when the device table is off (see section 5).
 
-core 程序在 5.15 上离校验器上限最近，所以先做了预算试探：clang 14、18、21 各编一份，在 6.12、5.10.0-32、5.15.0-25、5.15.0-203 上加载，流量统计开和关、终端表开和关都试。结果见第 5 节。
+### 2.7 Verifier budget
 
-## 3. 宿主
+The core programs are closest to the verifier's limit on 5.15, so the budget was tested first: one build each with clang 14, 18 and 21, loaded on 6.12, 5.10.0-32, 5.15.0-25 and 5.15.0-203, with traffic statistics on and off and the device table on and off. The results are in section 5.
 
-### 3.1 开关
+### 2.8 IPv6
 
-`config.json` 的 `device_table`（布尔，默认 `false`）。daemon 启动时读取，改动后重启生效。开关不进热更新的兼容 token：连接表布局没变，热更新照常接管连接，旧连接在一秒内得到编号（第 2.4 节）。开关进对象哈希，让程序重新加载。
+The core programs forward no IPv6 of the LAN: there is no NAT for it, and the kernel routes it. Two small programs of their own, `device_ingress_v6` and `device_egress_v6`, therefore see it where it passes the LAN interface, one for each direction. For a bridge they are on the bridge, not on its ports, so traffic between two ports never meets them.
 
-关闭时：`terminal_ids`、`terminals`、`terminal_stats` 各建一项；不订阅、不登记；`GET /api/devices` 返回 `enabled: false`；写策略返回 409。
+- The device is found by its MAC (the source for an upload, the destination for a download), and what is done per packet is that of section 2.5 with the same maps: a device has one total and one limit for IPv4 and IPv6 together. Bytes are the IPv6 bytes on the wire.
+- When the address on the other side is a local one, the packet is left alone. `terminal_local_nets_v6` (an LPM trie) holds link-local and multicast addresses, the router's own addresses, every network the main routing table reaches through a LAN interface of section 3.2 (a tunnel too), those behind another router there included, and the networks the router has an address in on other interfaces, except its uplinks: the exits of the egress NAT items and the interfaces of the IPv6 default routes. The daemon writes it before the programs are attached, and again within a second when an address of the router or a route of the main table changes. It has room for 1024 networks, not counting those inside another one; the log says when some do not fit, and those count as the Internet.
+- The filters are at priority 9. The one for downloads takes IPv6 only. The one for uploads takes every protocol and its program leaves what is not IPv6 at once, because a filter for IPv6 does not see frames with a priority tag (VLAN 0), which the kernel then takes for untagged ones. The programs of the core are the same bytes with and without them.
+- They are loaded and attached only while the device table is on (`crates/veer-app/src/kernel_device_v6_linux.rs`), on the interfaces of section 3.2 that have an Ethernet header, and replaced in place by a hot restart. When this fails the log says so, and IPv4 is not affected. The daemon looks every 15 seconds whether they are still there and puts them back, for example after another program has cleared the interface's qdisc.
+- A version of Veer from before these programs does not know the filters: after a hot restart back to one, they would keep the last limits and blocks for IPv6. Before that, set `device_table` to `false` and restart this version, or stop the service as usual; afterwards, `tc filter del dev <LAN interface> ingress pref 9` and the same with `egress` remove them.
+- A bridge with one of them on its egress keeps its direct ports: the packets the core sends straight to a member port are IPv4, or come from an address of the router.
 
-`GET /api/kernel/runtime` 增加 `device_table`：配置里是否开启了终端表（不代表 TC 数据面已经加载成功）；关闭时省略这个字段。
+The number of connections per device (`GET /api/devices?connections=1`) stays that of IPv4, because the kernel's IPv6 routing keeps no connections.
 
-### 3.2 登记
+## 3. Host
 
-LAN 接口是已启用的 Egress NAT 条目的 `parent_interface`。这些接口上的邻居表项（IPv4 和 IPv6，有单播链路层地址，状态不是 INCOMPLETE、FAILED）就是终端：daemon 启动时读一遍，之后跟着邻居事件走。带策略（限速或断流）的 MAC 不管在不在邻居表里，始终登记。
+### 3.1 The switch
 
-登记一个终端：分配编号，把 `terminals[编号]` 写成它的策略，再写 `terminal_ids[MAC]`。顺序不能反：`terminal_ids` 里出现的编号，`terminals` 里必须已经是这个终端的内容。
+`device_table` in `config.json` (a boolean, `false` by default). The daemon reads it at start; a change takes effect after a restart. The switch is not part of the compatibility token of hot updates: the layout of the connection table has not changed, a hot update takes over connections as usual, and old connections get their number within a second (section 2.4). The switch is part of the object hash, so the programs are loaded again.
 
-编号分配：
+When it is off: `terminal_ids`, `terminals` and `terminal_stats` are created with one entry each; nothing is subscribed or registered; `GET /api/devices` returns `enabled: false`; writing a policy returns 409.
 
-- 先用从没用过的编号（从 1 起）。
-- 都用过了，就收回终端：没有策略、最久没见到的那些。先删 `terminal_ids`，再清 `terminals` 和 `terminal_stats`，编号排到空闲队列的末尾。收回时让空闲队列里除了马上要用的那个以外还留着 `DEVICE_RECYCLE_RESERVE`（16）个编号：编号第一次用完时一次收回 17 个，之后每登记一个新终端收回一个。
-- 重用编号时从空闲队列的头部取，所以刚收回的编号要再等 16 次登记才被重用，给只有下行的连接留出放下旧编号的时间。
-- 新登记的终端先清它编号上的 `terminal_stats`。从数据库读回的终端不清：热更新后仍在的连接已经在往这些编号上计数。
-- 4095 个终端全都带策略时，新的策略写入返回 507，邻居事件带来的新终端不登记。
+`GET /api/kernel/runtime` gets `device_table`: whether the device table is enabled in the configuration (not that the TC dataplane has been loaded successfully); the field is left out when it is off.
 
-邻居表项消失不收回终端：内核邻居表本来就频繁回收，终端的计数和编号要留着。
+### 3.2 Registration
 
-“最后见到”的时间在内存里维护：邻居事件带来的时间，以及读计数时发现计数动过的时间。
+LAN interfaces are the `parent_interface` of the enabled egress NAT items. The neighbour entries on these interfaces (IPv4 and IPv6, with a unicast link-layer address and a state other than INCOMPLETE and FAILED) are the devices: the daemon reads them once at start and then follows neighbour events. A MAC with a policy (a limit or a block) is always registered, whether it is in the neighbour table or not.
 
-### 3.3 持久化
+Registering a device assigns a number, writes `terminals[number]` with its policy and then writes `terminal_ids[MAC]`. The order must not be reversed: for a number that appears in `terminal_ids`, `terminals` must already hold this device's content.
 
-core 数据库加一张表 `devices`，以 MAC 为主键：编号、上行限速、下行限速、断流、六个累计计数、首次见到和最后见到的时间。
+Assigning numbers:
 
-写入时机只有两个：
+- Numbers that were never used come first (from 1).
+- When all have been used, devices are reclaimed: those without a policy that have not been seen for the longest time. First `terminal_ids` is deleted, then `terminals` and `terminal_stats` are cleared, and the number goes to the end of the free queue. Reclaiming keeps `DEVICE_RECYCLE_RESERVE` (16) numbers in the free queue besides the one needed right now: the first time numbers run out 17 are reclaimed at once, and after that one for each newly registered device.
+- Numbers are reused from the head of the free queue, so a number just reclaimed is reused only after 16 more registrations, which gives connections with only download traffic time to let go of it.
+- For a newly registered device, `terminal_stats` of its number is cleared first. It is not cleared for devices read back from the database: connections that survived a hot update are already counting on these numbers.
+- When all 4095 devices have a policy, writing a new policy returns 507, and new devices from neighbour events are not registered.
 
-- 策略变更时，立刻写这一行。
-- daemon 正常退出（包括热更新）时，把所有终端的编号、累计计数和时间写一遍，一个事务。
+A neighbour entry that disappears does not reclaim its device: the kernel recycles its neighbour table often anyway, and the device's counters and number should stay.
 
-不做周期写入，空闲时没有磁盘 I/O。daemon 崩溃会丢掉上次保存以来的计数增量和新终端的编号，策略不丢。
+The "last seen" time is kept in memory: the time of neighbour events, and the time when reading the counters showed that they had moved.
 
-启动时读这张表：编号照旧（编号越界或重复的行，带策略的换一个新编号，不带策略的丢弃），累计计数作为基数，接口返回的是基数加上本次运行 `terminal_stats` 里的数。编号保持不变，是为了让热更新后仍在的连接记录里的编号继续指向同一个终端。
+### 3.3 Persistence
 
-热更新期间旧程序还在旧 map 上处理包，这段时间（几百毫秒）的计数不带到新进程；限速和断流在这段时间由旧程序照旧执行。
+The core database gets a table `devices` with the MAC as the primary key: the number, upload limit, download limit, block, six totals, and the first and last time seen.
 
-同一进程里重建 TC 集合时三张 map 原样带过去。集合换成了新 map 时，旧 map 的计数并入基数，所有终端按编号重新写入新 map。
+It is written at two times only:
 
-写入新 map 的时机在新程序挂载之前：TC 引擎每建好一个新集合，先把它交给终端表写完，再挂载程序。所以 daemon 启动、热更新之后，带策略的终端从第一个包起就按策略处理，不会有一段“程序已经在跑、表还是空的”的时间。每次 reconcile 之后和每次接口调用前还会按 map ID 再比较一次，作为兜底。
+- When a policy changes, its row is written at once.
+- When the daemon exits normally (including a hot update), the numbers, totals and times of all devices are written in one transaction.
 
-启动时如果读不出 `devices` 表，退出时的保存改成逐行写入，不清空表里原有的行，避免把读不出来的策略删掉。
+There are no periodic writes, so no disk I/O while idle. A crash of the daemon loses the counts since the last save and the numbers of new devices, but no policies.
 
-### 3.4 限速参数
+The table is read at start: numbers stay (a row whose number is out of range or a duplicate gets a new number when it has a policy, and is dropped when it does not), and the totals become the base; the API returns the base plus the numbers in `terminal_stats` of this run. Numbers stay the same so that the numbers in the entries of connections that survive a hot update still point to the same device.
 
-接口里的速率单位是 kbit/s，1 到 10,000,000，0 表示不限速。写进数据面的是：
+During a hot update the old programs are still handling packets on the old maps, and the counts of that time (a few hundred milliseconds) are not carried to the new process; limits and blocks are still enforced by the old programs during that time.
 
-- `cost_q16 = (8,000,000 << 16) / kbps`。
-- `burst_ns`：该速率下 `DEVICE_LIMIT_BURST_MS`（400）毫秒，且不少于 `DEVICE_LIMIT_BURST_BYTES`（65536）字节对应的时间。两个常数在用户态。
+When the TC set is rebuilt within one process, the three maps are carried over as they are. When the set gets new maps, the counts of the old maps are added to the base and all devices are written into the new maps with their numbers.
 
-突发量为什么是 400 毫秒：限速靠丢包，TCP 发送方一整批包被丢掉之后要等重传超时（Linux 最少 200 毫秒，Windows 最少 300 毫秒）才重新发，这段时间里限速器攒下的额度最多只有突发量那么多。突发量比重传超时短，停发的那段时间就有一部分白白浪费，吞吐明显低于设定值。实测见第 5 节：往返延迟 0.1 毫秒、限 10 Mbit 时，100 毫秒只跑到设定值的 49%–88%，200 毫秒 94%–99%，400 毫秒 99%–101%；往返延迟 20 毫秒时 50 毫秒以上都在 96% 以上。
+The new maps are written before the new programs are attached: each time the TC engine has built a new set, it first hands it to the device table to fill and then attaches the programs. After the daemon starts or a hot update, devices with a policy are therefore handled by it from the first packet, without a time in which the programs run and the maps are still empty. After every reconcile and before every API call the map IDs are compared once more as a safety net.
 
-代价是：终端空闲之后可以先按线路速度发 0.4 秒限速量的数据（10 Mbit 时 500 KB），然后才被压到设定值。
+When the `devices` table cannot be read at start, saving at exit writes row by row and does not clear the existing rows, so that policies that could not be read are not deleted.
 
-限速按线路上的 IPv4 字节算，所以 TCP 的有效吞吐（去掉 IP 头和 TCP 头）比设定值低约 3.5%。
+### 3.4 Parameters of a limit
 
-改策略时把 `tat_ns` 清零，限速器从空闲开始。
+Rates in the API are in kbit/s, from 1 to 10,000,000, with 0 meaning no limit. What is written into the dataplane is:
 
-### 3.5 与 XDP 引擎
+- `cost_q16 = (8,000,000 << 16) / kbps`.
+- `burst_ns`: `DEVICE_LIMIT_BURST_MS` (400) milliseconds at that rate, but no less than the time of `DEVICE_LIMIT_BURST_BYTES` (65536) bytes. Both constants are in userspace.
 
-XDP 引擎有自己的连接表和程序，不带终端表。`device_table` 开启时，Egress NAT 条目不交给 XDP 引擎，回退到 TC，回退原因里写明。XDP 引擎默认本来就不启用。
+Why the burst is 400 milliseconds: the limit works by dropping packets, and after a whole batch has been dropped a TCP sender waits for the retransmission timeout (at least 200 milliseconds on Linux, 300 on Windows) before sending again. In that time the limiter can save up no more credit than the burst. With a burst shorter than the timeout, part of that pause is wasted and the throughput is clearly below the setting. The measurements are in section 5: with a round trip of 0.1 milliseconds and a limit of 10 Mbit, 100 milliseconds reached only 49%–88% of the setting, 200 milliseconds 94%–99%, and 400 milliseconds 99%–101%; with a round trip of 20 milliseconds, everything from 50 milliseconds on was above 96%.
 
-## 4. 接口
+The price is that after being idle a device can send 0.4 seconds' worth of the limit at line speed (500 KB at 10 Mbit) before it is held to the setting.
 
-读接口在只读模式下照常，写接口返回 423。
+The limit counts IP bytes on the wire, so the useful TCP throughput (without IP and TCP headers) is about 3.5% below the setting.
+
+When a policy changes, `tat_ns` is set to zero and the limiter starts from idle.
+
+### 3.5 With the XDP engine
+
+The XDP engine has its own connection table and programs, without the device table. While `device_table` is on, egress NAT items are not given to the XDP engine and fall back to TC, with the reason stated. The XDP engine is not enabled by default anyway.
+
+### 3.6 Pacing
+
+A limit that drops sends what it lets through at line speed, and a TCP sender over it loses whole batches. On Linux 5.18 and later the limit of a direction can pace instead: a packet that is ahead of the clock gets `tat_ns` as its departure time (`bpf_skb_set_tstamp`, a delivery time on the monotonic clock, which a redirect keeps), and fq on the interface it leaves by holds it until then (Earliest Departure Time). Only a packet more than the horizon ahead is dropped, so the device's traffic waits in a short queue at the rate of the limit instead of being dropped.
+
+A direction is paced when fq is the root qdisc of every interface it leaves by, or mq is and every queue of it has fq. A VLAN without a queue of its own (noqueue, the default) counts by the interface below it:
+
+- Download leaves by the LAN interfaces. A bridge's packets leave by its ports, so every port needs fq.
+- Upload leaves by the `out_interface` of the egress NAT items of these LAN interfaces and of the egress targets. An item without `out_interface` leaves by the route, and then upload is not paced. IPv6 is not looked at: when it leaves by another interface than these, that one needs fq as well, or the limit for IPv6 uploads drops with a burst of only the horizon and stays somewhat below its rate (section 5.3).
+
+Other qdiscs ignore the departure time and send the packet at once, so such a direction keeps the dropping limit of section 3.4. With PPPoE through `pppoe_client` the egress NAT sends to the plugin's own interface, whose hook puts the frames on the physical port: upload is paced when the physical port (for a VLAN without a qdisc of its own, its parent) has fq. The plugin says which port that is in its `hook_bindings` (pppoe_client 1.13.8); another plugin that sends frames on in a hook can do the same (`output_interface`, `docs/PLUGIN.md`).
+
+The daemon looks again after each dataplane reconcile, when a root qdisc comes, goes or changes, and on link events (a port joins or leaves a bridge). When the paced directions change, it logs them and writes every device with a limit again, which also starts its limiter from idle.
+
+A paced limit writes the horizon as `burst_ns`: `DEVICE_PACE_HORIZON_MS` (50) milliseconds at the rate, but no less than the time of `DEVICE_PACE_HORIZON_BYTES` (16384) bytes. That is the longest the device's packets wait in fq; fq keeps departure times per flow, so other devices' flows do not wait for them. The device's own flows share its queue: while it is loaded, its other traffic waits about as long as the horizon (section 5.5).
+
+The load-time setting `forward_load_terminal_pacing` is on when the device table is on and the kernel lets TC programs call `bpf_skb_set_tstamp`; it is part of the object hash. Off, the call is never verified and the programs work as in section 2.6.
+
+`GET /api/devices` reports it as `pacing`: `available` (the setting), `upload` and `download` (the direction is paced now).
+
+To pace a direction, give its interfaces fq: the `qos` plugin does it with "Queue packets over a device limit instead of dropping them" ([section 6 of its design](plugins/qos/DESIGN.md)), or by hand, for example `tc qdisc replace dev eth0 root fq`; `sysctl -w net.core.default_qdisc=fq` makes it the default of interfaces created later.
+
+## 4. API
+
+Reads work in read-only mode, writes return 423.
 
 ### `GET /api/devices`
 
@@ -177,176 +216,204 @@ XDP 引擎有自己的连接表和程序，不带终端表。`device_table` 开�
       "first_seen": "2026-12-13T02:10:00Z",
       "last_seen": "2026-12-13T03:41:07Z"
     }
-  ]
+  ],
+  "pacing": { "available": true, "upload": true, "download": false }
 }
 ```
 
-`interface` 和 `addresses` 取自当前邻居表，终端不在线时为空。计数是累计值（第 3.3 节）。`upload_kbps`、`download_kbps` 为 0 表示不限速。终端表关闭时 `enabled` 为 `false`，`devices` 列出数据库里存着的终端和策略，计数是上次保存的值。
+`interface` and `addresses` come from the current neighbour table and are empty when the device is offline. The counters are totals (section 3.3). `upload_kbps` and `download_kbps` being 0 means no limit. With the device table off, `enabled` is `false` and `devices` lists the devices and policies stored in the database, with the counters saved last.
 
 ### `PUT /api/devices/{device}/policy`
 
-`{device}` 是 MAC 地址（`aa:bb:cc:dd:ee:ff`，不分大小写，也接受 `-` 分隔），或者一个 IP 地址：按当前邻居表在 LAN 接口上解析成 MAC，策略记在 MAC 上，之后终端换了地址策略仍然跟着它。
+`{device}` is a MAC address (`aa:bb:cc:dd:ee:ff`, upper or lower case, also with `-` as the separator) or an IP address, which is resolved to a MAC with the current neighbour table of the LAN interfaces; the policy is stored for the MAC and follows the device when its address changes.
 
 ```json
 { "upload_kbps": 0, "download_kbps": 10000, "blocked": false }
 ```
 
-整体替换：省略的字段等于 0 或 `false`。成功返回该终端的对象（同上）。错误：
+It replaces the policy as a whole: fields left out are 0 or `false`. On success it returns the object of the device (as above). Errors:
 
-| 状态 | 情况 |
+| Status | Case |
 |---|---|
-| 400 | MAC 或 IP 格式不对，速率超出范围，MAC 不是单播地址 |
-| 404 | IP 在 LAN 接口的邻居表里找不到 |
-| 409 | 终端表没有开启 |
-| 507 | 终端表已满，且每个终端都带策略 |
+| 400 | The MAC or IP is malformed, a rate is out of range, or the MAC is not a unicast address |
+| 404 | The IP is not in the neighbour table of any LAN interface |
+| 409 | The device table is not enabled |
+| 507 | The device table is full and every device has a policy |
 
-策略立刻生效：断流和限速写进 `terminals`，已有连接的下一个包就按新策略处理。断流时还驱逐这台终端的连接，响应多一个 `evicted`（4c，第 8.2 节）。
+The policy takes effect at once: the block and the limits are written into `terminals`, and the next packet of an existing connection is handled by the new policy. Blocking also evicts the device's connections, and the response then has `evicted` (4c, section 8.2).
 
 ### `DELETE /api/devices/{device}/policy`
 
-清掉该终端的限速和断流，终端和计数保留，成功返回该终端的对象。终端不存在返回 404，终端表没有开启返回 409。
+Clears the device's limits and block and keeps the device and its counters; on success it returns the object of the device. It returns 404 when the device does not exist and 409 when the device table is not enabled.
 
-删除终端记录、清理离线终端和自动清理的设置是另外三个接口，见第 9 节。
+Deleting the record of a device, cleaning up offline devices and the settings of the automatic cleanup are three more endpoints, see section 9.
 
-两个写接口先检查 `{device}` 和请求体的格式（400），再检查终端表是否开启（409）。
+Both writes check the format of `{device}` and of the body first (400) and then whether the device table is enabled (409).
 
-## 5. 测试与验收（2c）
+## 5. Tests and acceptance (2c)
 
-验收标准：校验器矩阵全过；限 10 Mbit 的终端实测 9–10.5 Mbit，其他终端不受影响；开启后每包 BPF 时间增量 ≤ 8%，关闭时无差别。
+Criteria: the whole verifier matrix passes; a device limited to 10 Mbit measures 9–10.5 Mbit and other devices are not affected; the BPF time per packet grows by ≤ 8% when it is on and does not differ when it is off.
 
-结果：前三条通过。“关闭时无差别”没有完全做到：关闭时每包多 1.7%（下行）到 2.5%（上行），约 6 到 8 纳秒，见 5.4。
+Result: the first three are met. "Does not differ when it is off" is not fully met: off, it costs 1.7% (download) to 2.5% (upload) more per packet, about 6 to 8 nanoseconds, see 5.4.
 
-### 5.1 校验器矩阵
+### 5.1 Verifier matrix
 
-clang 14、18、21 × 内核 6.12.117、5.10.0-32、5.15.0-25、5.15.0-203 × 流量统计关和开 × 终端表关和开，共 48 种组合，每种 34 个程序，全部通过。加载器在每个对象里折叠 405 处设置读取（流量统计 356 处，终端表 49 处）。
+clang 14, 18, 21 × kernels 6.12.117, 5.10.0-32, 5.15.0-25, 5.15.0-203 × traffic statistics off and on × device table off and on: 48 combinations with 34 programs each, all pass. The loader folds 405 reads of settings per object (356 for traffic statistics, 49 for the device table).
 
-校验指令数最多的是 clang 14、5.15.0-203、两项都开时的 `forward_ingress_v4_plugin_post_lookup_continue`：546,512 条（上限 1,000,000）；同一组合终端表关闭时 545,727 条。终端表对预算的占用不到 0.2%。
+The largest number of verified instructions is `forward_ingress_v4_plugin_post_lookup_continue` with clang 14 on 5.15.0-203 with both on: 546,512 (the limit is 1,000,000); the same combination with the device table off has 545,727. The device table takes less than 0.2% of the budget.
 
-### 5.2 自动测试
+### 5.2 Automated tests
 
-- Windows：全部 crate 2264 项通过。
-- 测试机（6.12）单元测试：veer_app 1962、veer_sys 69、veer_ebpf 27、veer_store 8，全部通过。
-- 测试机 root 测试：终端表 3 项（连接在一个快路径窗口内拿到终端编号，实测 1.03 秒；限速时下行丢包计数增长；关闭时三张表各只有一项且流量照常）、出向 NAT 11 项、连接缓存 9 项、让路 5 项，全部通过。发布检查 `embedded_kernel_map_abis`（带终端表的对象也查）通过。
+- Windows: all 2264 tests of all crates pass.
+- Unit tests on the test machine (6.12): veer_app 1962, veer_sys 69, veer_ebpf 27, veer_store 8, all pass.
+- Root tests on the test machine: device table 3 (a connection gets its device number within one fast path window, measured at 1.03 seconds; dropped download packets are counted under a limit; with the table off the three maps have one entry each and traffic flows as usual), egress NAT 11, flow cache 9, giving way 5, all pass. The release check `embedded_kernel_map_abis` (which also looks at the object with the device table) passes.
 
-### 5.3 限速验收
+### 5.3 Acceptance of the limits
 
-`scripts/qos-box/run.sh limit`：终端 A、B 在同一个网桥下，经出向 NAT 访问服务器，链路本身不限速。54 项检查全部通过，主要数字：
+`scripts/qos-box/run.sh limit`: devices A and B on the same bridge reach a server through egress NAT, on a link without a limit of its own. All 54 checks pass; the main numbers:
 
-| 项目 | 结果 |
+| Item | Result |
 |---|---|
-| 计数，网卡 offload 关：终端的字节数、包数与接口计数之比 | 上行、下行都是 999‰ |
-| 计数，网卡 offload 开：平均每个包的字节数 | 1492（大包按分出的段计数） |
-| A 限下载 10 Mbit/s | 9893 kbit/s |
-| A 限上传 10 Mbit/s | 9862 kbit/s |
-| 同一时间 B 的速率（不限速时 100,033 kbit/s） | 100,033、100,032 kbit/s |
-| A 限下载 1 Mbit/s、100 Mbit/s | 990、99,091 kbit/s |
-| 断流 | 置位后第 1 到 3 秒 A 收不到任何应答，B 正常，A 的 TCP 传输停住；解除后恢复 |
-| 删除策略 | 回到线路速度；删除不存在的终端返回 404 |
-| 重启 daemon | 策略、编号、计数都保留；被断流的 A 在整个重启过程中（7.3 秒）没有收到一个应答；重启后限速 10,014 kbit/s |
-| 关闭终端表后重启 | 接口返回 `enabled: false`，已保存的终端仍然列出，写接口返回 409，流量照常 |
+| Counting with the card's offloads off: the device's bytes and packets against the interface's counters | 999‰ for both upload and download |
+| Counting with the card's offloads on: average bytes per packet | 1492 (large packets count by their segments) |
+| A limited to 10 Mbit/s download | 9893 kbit/s |
+| A limited to 10 Mbit/s upload | 9862 kbit/s |
+| B's rate at the same time (100,033 kbit/s without limits) | 100,033 and 100,032 kbit/s |
+| A limited to 1 Mbit/s and 100 Mbit/s download | 990 and 99,091 kbit/s |
+| Block | From second 1 to 3 after the flag is set A receives no reply at all, B works, and A's TCP transfer stands still; it goes on after the block is lifted |
+| Deleting the policy | Back to line speed; deleting a device that does not exist returns 404 |
+| Restarting the daemon | Policies, numbers and counters are kept; the blocked A received no reply during the whole restart (7.3 seconds); 10,014 kbit/s under the limit afterwards |
+| Restarting with the device table off | The API returns `enabled: false`, saved devices are still listed, writes return 409, and traffic flows as usual |
 
-速率是 iperf3 报告的 TCP 负载；限速按线路上的 IPv4 字节算，比负载多约 3.6%，所以读数比设定值低一点。
+The rates are the TCP payload iperf3 reports; the limit counts IPv4 bytes on the wire, about 3.6% more than the payload, so the readings are slightly below the setting.
 
-突发量取 400 毫秒之前先扫了一遍（10 Mbit/s，8 秒，单流和 4 流，上行和下行，实得速率与设定值之比）：
+Before 400 milliseconds was chosen, different bursts were tried (10 Mbit/s, 8 seconds, one and 4 flows, upload and download; the rate reached against the setting):
 
-| 突发量 | 往返 0.1 毫秒 | 往返 20 毫秒 |
+| Burst | Round trip 0.1 ms | Round trip 20 ms |
 |---|---|---|
-| 50 毫秒 | 79% 到 92% | 96% 到 97% |
-| 100 毫秒 | 49% 到 88% | 97% 到 98% |
-| 200 毫秒 | 94% 到 99% | 98% 到 99% |
-| 400 毫秒 | 99% 到 101% | 100% 到 102% |
-| 800 毫秒 | 103% 到 106% | 106% |
+| 50 ms | 79% to 92% | 96% to 97% |
+| 100 ms | 49% to 88% | 97% to 98% |
+| 200 ms | 94% to 99% | 98% to 99% |
+| 400 ms | 99% to 101% | 100% to 102% |
+| 800 ms | 103% to 106% | 106% |
 
-### 5.4 每包 BPF 时间
+### 5.4 BPF time per packet
 
-`scripts/qos-box/run.sh bpftime`：A 用 4 条各 50 Mbit/s 的 TCP 流先下载再上传，两端关掉分段 offload，路由器每个包运行一次程序；时间取内核的程序统计（`kernel.bpf_stats_enabled`），所有 TC 程序的运行时间之和除以运行次数。三种 daemon 轮流测 8 轮，每轮换一个起始顺序，取中位数。基线是加终端表之前的同一份 C 代码用同一个编译器（clang 18）编出来的对象。
+`scripts/qos-box/run.sh bpftime`: A first downloads and then uploads over 4 TCP flows of 50 Mbit/s each, with segmentation offloads off at both ends so that the router runs a program once per packet. The time comes from the kernel's program statistics (`kernel.bpf_stats_enabled`): the running time of all TC programs divided by the number of runs. Three daemons were measured in turn over 8 rounds, starting with another one each round, and the median is given. The baseline is an object from the same C code before the device table was added, built with the same compiler (clang 18).
 
-| | 下行（纳秒/包） | 上行（纳秒/包） |
+| | Download (ns per packet) | Upload (ns per packet) |
 |---|---|---|
-| 基线 | 339.8 | 337.3 |
-| 终端表关闭 | 345.5 | 345.7 |
-| 终端表开启（A、B 已登记，没有限速） | 362.4 | 355.4 |
-| 开启比关闭 | +4.9% | +2.8% |
-| 关闭比基线 | +1.7% | +2.5% |
-| 开启比基线 | +6.6% | +5.4% |
+| Baseline | 339.8 | 337.3 |
+| Device table off | 345.5 | 345.7 |
+| Device table on (A and B registered, no limits) | 362.4 | 355.4 |
+| On against off | +4.9% | +2.8% |
+| Off against the baseline | +1.7% | +2.5% |
+| On against the baseline | +6.6% | +5.4% |
 
-开启的代价在 8% 以内。关闭时不是零：这套方法的噪声大约 ±1%（两份完全相同的程序互相比，差 0.0% 到 0.9%），而关闭比基线在三次各自独立的对比里是下行 −0.3%、+1.0%、+1.7%，上行 +4.2%、+3.3%、+2.5%。
+The cost of having it on is within 8%. Off is not zero: the noise of this method is about ±1% (two identical programs compared with each other differ by 0.0% to 0.9%), while off against the baseline was −0.3%, +1.0% and +1.7% for download and +4.2%, +3.3% and +2.5% for upload in three separate comparisons.
 
-原因不在执行了终端表的代码。关闭时每一处判断折叠之后只剩一条装入常数的指令和一条跳转，校验器把后面的死代码删掉。多出来的是编译器的寄存器分配变了：终端表的代码和原有代码在同一个函数里，开启时才用得到的值也要占寄存器，于是原有路径上有几个值被放到了栈上。连接缓存快路径上，从进入程序到转发约 340 条指令，回程多 6 条，去程多 10 条。按程序分开量：下行数据包走的回程快路径 +0.3%（等于没有差别），上行数据包走的去程快路径 +2.8%（约 8 纳秒），占包数 5% 的纯 ACK 包走完整路径，+3% 到 +8%（这一项每次测量波动很大）。
+The cause is not that code of the device table runs. When it is off, each check folds into one instruction that loads a constant and one jump, and the verifier removes the dead code behind it. What is added comes from a different register allocation by the compiler: the code of the device table is in the same functions as the original code, values needed only when it is on take registers too, and so a few values on the original path end up on the stack. On the fast path of the flow cache, about 340 instructions run from entering the program to forwarding; the reply direction has 6 more and the forward direction 10. Measured per program, the reply fast path taken by download data packets is +0.3% (no difference, in effect), the forward fast path taken by upload data packets +2.8% (about 8 nanoseconds), and pure ACKs, 5% of the packets, which take the full path, +3% to +8% (this number varies a lot between measurements).
 
-试过的做法：
+What was tried:
 
-- 让限速器自己读时钟，不让快路径把时钟读数留到限速判断处（第 2.6 节）。采用了：下行的差别由此从 +1.5% 到 +3.9% 降到噪声以内，上行降了约 1 个百分点。
-- 给开关加“多半为假”的提示：没有变化。
-- 快路径函数编两份（带终端表和不带），按开关选一份：没有变化，两份仍在同一个程序里，寄存器分配照样互相影响。
+- Letting the limiter read the clock itself, so that the fast path does not have to keep the clock value until the limit check (section 2.6). Adopted: the difference for download went from +1.5% to +3.9% down to within the noise, and upload came down by about 1 percentage point.
+- Marking the switch as "probably false": no change.
+- Compiling the fast path function twice (with and without the device table) and choosing by the switch: no change, because both are still in the same program and the register allocation affects both.
 
-要让关闭时和基线逐条指令相同，带终端表的代码就不能和原有代码编进同一个程序。连接缓存的入口程序里除了快路径还内联着已有连接的处理函数，这些函数也有终端表的判断，所以只能整个对象再编一份不带终端表的，按开关选一份加载：二进制多约 8 MB，和“每个引擎一个对象、设置在加载时折叠”的做法相反。这一步没有做。
+To have exactly the baseline's instructions when it is off, the code with the device table could not be compiled into the same programs as the original code. The entry program of the flow cache contains not only the fast path but, inlined, the functions for existing connections, which also check the device table, so a whole second object without the device table would be needed, chosen by the switch when loading: about 8 MB more in the binary, and the opposite of "one object per engine, with settings folded at load time". This step was not taken.
 
-## 6. 终端清单（4a）
+### 5.5 Acceptance of pacing
 
-### 6.1 目标
+The `pace` part of `scripts/qos-box/run.sh limit` (Linux 6.12): A is limited to 10 Mbit/s in both directions and runs 4 TCP flows next to B's 100 Mbit/s, first without fq (the limit drops), then with fq at the root of the bridge's two ports and of the WAN interface. A pings the server meanwhile. Then fq is taken away again, one interface at a time, and the limit drops again. All 70 checks of `run.sh limit` pass. The main numbers (download and upload):
 
-`GET /api/devices` 列出路由器知道的每一台 LAN 终端，不管终端表（`device_table`）开没开；插件用 `devices.list` 拿到同一份清单。终端表仍然只负责计数、限速和断流：它关着的时候清单照样有名字、地址、端口和在线状态，只是计数为 0、策略不能写。
+| | Dropped over the limit | Paced |
+|---|---|---|
+| A's rate (TCP payload) | 9863 and 9889 kbit/s | 9654 and 9656 kbit/s |
+| Retransmissions of A's senders in 15 seconds | 3880 and 3524 | 122 and 131 |
+| Packets of A dropped by the limit | 3920 and 3706 | 149 and 177 |
+| A's ping while loaded (median) | 0.1 and 0.1 ms | 40.8 and 43.2 ms |
+| B's rate | 100,033 kbit/s | 100,033 kbit/s |
 
-### 6.2 来源
+Paced, the rate is exactly the setting: 9654 kbit/s of TCP payload are 10 Mbit/s of IPv4 bytes on the wire. The limit that drops goes about 2.5% above it, because its burst lets bytes through at line speed after each pause of the sender. At 1 Mbit/s the paced download got 968 kbit/s.
 
-五处，都按 MAC 合并：
+`QOS_WAN=pppoe` runs the same part over a PPPoE session dialled by `pppoe_client`, with fq on the physical port under it. The upload got 9652 kbit/s with 335 retransmissions (3753 when dropped) and a ping of 43.6 ms while loaded: the departure time survives the way through the session's boundary and the encapsulation. All 21 checks pass.
 
-| 来源 | 带来什么 |
+The price is the device's own queue: its TCP flows fill fq up to the horizon, so its other traffic waits there too, about 40 ms with a horizon of 50 ms. Other devices do not wait (fq keeps departure times per flow). Before 50 ms was chosen, 20 ms was tried, on the rig's path and with 20 ms more round trip (download, 15 seconds):
+
+| Horizon | Round trip | A's ping while loaded (median) | Retransmissions, paced against dropped |
+|---|---|---|---|
+| 50 ms | 0.1 ms | 39.8 ms | 109 against 3625 |
+| 50 ms | 20 ms | 61.6 ms | 202 against 1580 |
+| 20 ms | 0.1 ms | 15.0 ms | 1067 against 3862 |
+| 20 ms | 20 ms | 33.7 ms | 392 against 1414 |
+
+The rate was the same with both, 9648 to 9654 kbit/s. A horizon of 20 ms takes 25 ms off the queue, but TCP loses 3 to 10 times as many packets as with 50 ms.
+
+## 6. The device list (4a)
+
+### 6.1 Goal
+
+`GET /api/devices` lists every LAN device the router knows, whether the device table (`device_table`) is on or not, and plugins get the same list with `devices.list`. The device table itself is still only for counting, limits and blocking: while it is off, the list still has names, addresses, ports and the online state, just with counters of 0 and no way to write a policy.
+
+### 6.2 Sources
+
+There are five, all merged by MAC:
+
+| Source | What it brings |
 |---|---|
-| 终端表（开启时），否则数据库里存着的终端 | 计数、策略、首次和最后见到的时间 |
-| LAN 接口的邻居表（IPv4 和 IPv6） | 所在接口、地址、是否在线 |
-| DHCPv4 租约（各 LAN 的 DHCP 服务内存里） | 租到的地址、到期时间、主机名 |
-| DHCPv4 保留（LAN 配置） | 保留的地址、备注 |
-| 网桥转发表 | 所在的网桥成员口 |
+| The device table (when on), otherwise the devices stored in the database | counters, policy, first and last time seen |
+| The neighbour tables of the LAN interfaces (IPv4 and IPv6) | the interface, the addresses, whether it is online |
+| DHCPv4 leases (in the memory of each LAN's DHCP service) | the leased address, the expiry time, the host name |
+| DHCPv4 reservations (the LAN configuration) | the reserved address, the remark |
+| The bridge forwarding tables | the member port of the bridge it is on |
 
-清单的 LAN 接口是两组的并集：已启用的 Egress NAT 条目的 `parent_interface`（终端表登记用的那一组，第 3.2 节），以及开着 DHCPv4 服务的网桥。终端表的登记范围不变，只有第一组。
+The LAN interfaces of the list are two groups together: the `parent_interface` of the enabled egress NAT items (the group the device table registers from, section 3.2) and the bridges with a DHCPv4 service. What the device table registers does not change; it is still only the first group.
 
-清单是按需算的：每次调用读一遍邻居表（每个 LAN 接口、每个地址族一次 dump）、一遍网桥转发表、各 DHCP 服务的租约。没有常驻的线程、定时器和缓存，没人调用时没有开销。
+The list is computed on demand: each call reads the neighbour tables once (one dump per LAN interface and address family), the bridge forwarding tables once, and the leases of the DHCP services. There are no permanent threads, timers or caches, and no cost while nobody calls it.
 
-### 6.3 合并规则
+### 6.3 Merging rules
 
-- 终端集合是各来源里出现过的单播 MAC 的并集，按 MAC 排序输出。
-- `interface`、`addresses`、`online` 只取自邻居表（状态不是 INCOMPLETE、FAILED 的表项，与第 3.2 节相同）：`online` 为真就是这台终端在某个 LAN 接口上有这样的表项。一个 MAC 的 IPv4 地址和所有 IPv6 地址（链路本地、全球单播、临时地址）都归到这一台终端，`addresses` 里 IPv4 在前，IPv6 在后，各自按地址排序。终端在两个 LAN 接口上都有表项时，`interface` 取名字排序在前的那个。
-- `port`：`interface` 是网桥时，转发表里这个网桥学到这个 MAC 的成员口（不算 permanent 表项和设备自己的地址过滤表项；有多条时取最近更新的）。不是网桥或没学到时为空。
-- 租约：只算已经 ACK 过、没有到期的租约，OFFER 阶段占住的地址不算。租约的 MAC 是报文里的 `chaddr`。一个 MAC 有多条租约（两个 LAN，或换过 client id）时，选所在网桥等于 `interface` 的那条，没有就选最晚到期的。
-- 保留：一个 MAC 在多个 LAN 上都有保留时，选所在网桥等于 `interface` 的那条，没有就选网桥名排序在前的。
-- `hostname`：选中的租约里的主机名；它没有就取这个 MAC 其他租约里最晚到期的那个非空主机名。
-- 终端表里没有的终端（只从邻居、租约或保留来的）：计数为 0，没有策略，`first_seen`、`last_seen` 为空串。终端表开启时，邻居表里的终端在列出时登记进终端表（原有行为）；只在租约或保留里出现的不登记，不占编号。给它写策略（`PUT`，按 MAC）照常登记。
-- `sources` 按固定顺序列出这台终端来自哪些来源：`table`、`neighbour`、`lease`、`reservation`。
+- The set of devices is the union of the unicast MACs that appear in any source, sorted by MAC.
+- `interface`, `addresses` and `online` come only from the neighbour tables (entries whose state is not INCOMPLETE or FAILED, as in section 3.2); `online` is true when the device has such an entry on a LAN interface. The IPv4 address and all IPv6 addresses of a MAC (link-local, global unicast, temporary) belong to this one device, with IPv4 before IPv6 in `addresses` and each sorted by address. When a device has entries on two LAN interfaces, `interface` is the one whose name sorts first.
+- `port`: when `interface` is a bridge, the member port on which the forwarding table of this bridge learned this MAC (permanent entries and the device's own address filter entries do not count; with several, the one updated last). Empty when it is not a bridge or nothing was learned.
+- Leases: only leases that have been acknowledged and have not expired count; an address held in the OFFER phase does not. The MAC of a lease is `chaddr` of the message. When a MAC has several leases (on two LANs, or after changing its client id), the one whose bridge equals `interface` is taken, or else the one that expires last.
+- Reservations: when a MAC has reservations on several LANs, the one whose bridge equals `interface` is taken, or else the one whose bridge name sorts first.
+- `hostname`: the host name of the chosen lease; when it has none, the non-empty host name of the MAC's other lease that expires last.
+- Devices that are not in the device table (known only from neighbours, leases or reservations) have counters of 0 and no policy, and `first_seen` and `last_seen` are empty strings. With the device table on, devices in the neighbour table are registered in it when they are listed (as before); devices that appear only in leases or reservations are not registered and take no number. Writing a policy for one (`PUT`, by MAC) registers it as usual.
+- `sources` lists, in a fixed order, where the device comes from: `table`, `neighbour`, `lease`, `reservation`.
 
-### 6.4 在线状态怎么保持准确
+### 6.4 Keeping the online state right
 
-内核只在用到一条邻居表项时才确认它，而数据面的快路径不经过内核的邻居层，所以一台离开的终端的表项会停在 STALE，一台正在用的终端也可能长期是 STALE。
+The kernel confirms a neighbour entry only when it is used, and the fast paths of the dataplane do not go through the kernel's neighbour layer. So the entry of a device that has left stays STALE, and a device in use may be STALE for a long time too.
 
-数据面挂着的网桥上已经有保活（最长 60 秒一次，让内核确认 STALE 表项，见 `kernel_bridge_neighbor_keepalive_linux.rs`）。清单再补一步：列出时让内核确认各 LAN 接口上的 STALE 表项（同一个做法，`NTF_USE`），整个进程最多 30 秒做一次。内核随后探测：有回应的回到 REACHABLE，没有回应的大约 8 秒后变成 FAILED，从清单的在线终端里消失。
+Bridges the dataplane is attached to already have a keepalive (at most every 60 seconds it has the kernel confirm STALE entries, see `kernel_bridge_neighbor_keepalive_linux.rs`). The list adds one step: when listing, it has the kernel confirm the STALE entries on the LAN interfaces (in the same way, with `NTF_USE`), at most once in 30 seconds for the whole process. The kernel then probes: an entry that answers goes back to REACHABLE, and one that does not becomes FAILED after about 8 seconds and is no longer online in the list.
 
-所以页面开着（或插件在轮询）时，离开的终端会变成离线，没人看时不发探测。要多久取决于终端离开时表项的状态：已经是 STALE 的，下一次确认（最多等 30 秒）之后大约 8 秒；还是 REACHABLE 的（刚有过往来，比如刚续过租），内核要先等它的可达时间过去（默认 15 到 45 秒之间随机）才变成 STALE，再等下一次确认，最长约 85 秒。测试机上一台刚 ping 过路由器的终端拔线后 71 秒变成离线（第 6.9 节）。STALE 表项在探测有结果之前算在线，避免空闲的终端一闪一闪。
+So while the page is open (or a plugin polls), a device that left goes offline, and no probes are sent while nobody looks. How long it takes depends on the state of the entry when the device left. When it was STALE already, it is about 8 seconds after the next confirmation (a wait of at most 30 seconds). When it was still REACHABLE (there was traffic just before, such as a lease renewal), the kernel first waits for its reachable time to pass (random between 15 and 45 seconds by default) before it becomes STALE, and then the next confirmation has to come, at most about 85 seconds in all. On the test machine, a device that had just pinged the router went offline 71 seconds after its cable was unplugged (section 6.9). A STALE entry counts as online until the probe has a result, so that idle devices do not flicker.
 
-### 6.5 DHCPv4 租约多记的内容
+### 6.5 What a DHCPv4 lease records in addition
 
-租约原来只记地址和到期时间。现在多记：
+A lease used to hold only the address and the expiry time. It now also has:
 
-- MAC：请求报文的 `chaddr`（租约的键是 client id，没有 client id 时才是 `chaddr`，所以要单独记）。
-- 主机名：请求报文的 option 12。去掉结尾的 NUL 之后必须是 1 到 63 字节的合法 UTF-8，不含控制字符，否则当作没有。续租报文不带 option 12 时保留原来的主机名。
-- 是否已 ACK。
+- The MAC: `chaddr` of the request (the key of a lease is the client id, and `chaddr` only when there is no client id, so it has to be recorded separately).
+- The host name: option 12 of the request. Without the NUL at the end it must be valid UTF-8 of 1 to 63 bytes without control characters, otherwise it counts as missing. When a renewal has no option 12, the existing host name is kept.
+- Whether it has been acknowledged.
 
-主机名是终端自己报的，不可信：接口原样给出，页面只能当文本显示；用它生成域名的一方要自己按域名规则再检查。
+The host name is what the device says about itself and cannot be trusted: the API gives it as it is, and a page may show it only as text; whoever makes a domain name from it has to check it by the rules for domain names.
 
-### 6.6 租约跨重启保存
+### 6.6 Leases across restarts
 
-租约只在内存里，daemon 重启（包括热更新）后是空的，终端要到续租（租期 24 小时，一半时续租）才重新出现在租约里，主机名在这之前一直是空的。所以租约要保存：
+Leases are only in memory. After the daemon restarts (including a hot update) they are empty, and a device appears in the leases again only when it renews (a lease lasts 24 hours and is renewed at half that time); until then its host name is empty. So the leases are saved:
 
-- core 数据库加一张表 `dhcpv4_leases`：网桥、client key（十六进制）、MAC、地址、主机名、到期时间（Unix 秒），主键是（网桥，client key）。
-- daemon 正常退出（包括热更新）时把所有已 ACK、未到期的租约写一遍，一个事务，整表替换。不做周期写入，空闲时没有磁盘 I/O；daemon 崩溃会丢掉上次保存以来的新租约，和今天重启后的情形一样。
-- 启动时读这张表，在 DHCP 服务开始应答之前交给它：某个网桥的服务建起来时装入这个网桥的租约。已到期的丢弃；到期时间比现在晚 24 小时以上的（时钟跳过）截到 24 小时；两条租约占同一个地址时只留先读到的一条。
-- 装入的租约和运行中产生的租约没有区别：地址被占住直到到期，池子或保留改了之后不再合用的租约在这个终端下次请求时按原有逻辑换掉。
+- The core database gets a table `dhcpv4_leases`: bridge, client key (hexadecimal), MAC, address, host name and expiry time (Unix seconds), with the primary key (bridge, client key).
+- When the daemon exits normally (including a hot update) it writes all acknowledged leases that have not expired, in one transaction that replaces the whole table. There are no periodic writes, so no disk I/O while idle; a crash of the daemon loses the leases made since the last save, as any restart did before.
+- The table is read at start and handed to the DHCP service before it begins to answer: when the service of a bridge is created, the leases of that bridge are loaded. Expired ones are dropped; an expiry time more than 24 hours ahead (the clock has jumped) is cut to 24 hours; when two leases hold the same address, only the one read first is kept.
+- A loaded lease is no different from one made at runtime: its address is held until it expires, and a lease that no longer fits after the pool or a reservation changed is replaced by the existing logic at the device's next request.
 
-这也让重启后的地址分配更稳：没续租的终端的地址不会被分给别人。
+This also makes the assignment of addresses after a restart more stable: the address of a device that has not renewed yet is not given to another one.
 
-### 6.7 接口
+### 6.7 API
 
-`GET /api/devices` 的每个终端对象在原有字段之外增加：
+Each device object of `GET /api/devices` has these fields in addition to the existing ones:
 
 ```json
 {
@@ -357,353 +424,409 @@ clang 14、18、21 × 内核 6.12.117、5.10.0-32、5.15.0-25、5.15.0-203 × �
   "online": true,
   "hostname": "printer",
   "lease": { "interface": "br-lan", "address": "192.168.1.50", "expires_at": "2026-12-14T03:41:07Z" },
-  "reservation": { "interface": "br-lan", "address": "192.168.1.50", "remark": "打印机" },
+  "reservation": { "interface": "br-lan", "address": "192.168.1.50", "remark": "Printer" },
   "sources": ["table", "neighbour", "lease", "reservation"]
 }
 ```
 
-- `port`、`hostname` 没有时是空串；`lease`、`reservation` 没有时省略。
-- 原有字段的含义不变：`interface`、`addresses` 仍取自当前邻居表，终端不在线时为空；`enabled` 仍表示终端表是否开启。
-- 终端表关闭时，原来只列数据库里存着的终端，现在列出合并后的全部终端。
-- `PUT`、`DELETE /api/devices/{device}/policy` 返回的终端对象带同样的字段。`{device}` 给 IP 地址时的解析不变（按邻居表）。
+- `port` and `hostname` are empty strings when there is none, as is `name`, added later (section 10); `lease` and `reservation` are left out when there is none.
+- The meaning of the existing fields does not change: `interface` and `addresses` still come from the current neighbour table and are empty when the device is offline, and `enabled` still says whether the device table is on.
+- With the device table off, the list used to have only the devices stored in the database; now it has all devices after merging.
+- The device object returned by `PUT` and `DELETE /api/devices/{device}/policy` has the same fields. How `{device}` is resolved when it is an IP address does not change (by the neighbour table).
 
-### 6.8 插件接口 `devices.list`
+### 6.8 The plugin method `devices.list`
 
-`devices.list()` 返回与 `GET /api/devices` 相同的对象（`enabled`、`capacity`、`devices`）。需要新权限 `devices.read`：清单里有 LAN 上每台设备的 MAC、地址和主机名，不能随别的权限附带给出。SDK 契约版本加一。
+`devices.list()` returns the same object as `GET /api/devices` (`enabled`, `capacity`, `devices`). It needs the new permission `devices.read`: the list has the MAC, addresses and host name of every device on the LAN, which must not come along with another permission. The SDK contract version goes up by one.
 
-没有事件：要跟踪变化的插件自己按需调用。调用会触发第 6.4 节的探测（进程级 30 秒一次的限制对 API 和插件一起算）。
+There are no events: a plugin that wants to follow changes calls it when needed. A call causes the probing of section 6.4 (the limit of once in 30 seconds per process counts the API and plugins together).
 
-### 6.9 测试与验收（4a）
+### 6.9 Tests and acceptance (4a)
 
-验收标准：租约、保留、邻居三处来源合并正确；一台终端的多个 IPv6 地址归到同一项。
+Criteria: the three sources lease, reservation and neighbour are merged correctly, and several IPv6 addresses of a device belong to the same item.
 
-#### 测试机验收
+#### Acceptance on the test machine
 
-脚本 `scripts/devices-box`（`run.sh inventory`，约 4 分钟），测试机 Debian 12、内核 6.12.117，用带 4a 的 release daemon。拓扑：
+Script `scripts/devices-box` (`run.sh inventory`, about 4 minutes), test machine Debian 12 with kernel 6.12.117, a release daemon with 4a. Topology:
 
-- lan_core 的 LAN `br-lan`（192.168.1.1/24、2001:db8:1::1/64，开 DHCPv4），成员口 lan0、lan1、lan3；
-- core 托管网络 `br-m`（192.168.50.1/24，开 DHCPv4），成员口 lan2，两条保留：c2 的 MAC → 192.168.50.20（备注 printer），一个不存在的 MAC → 192.168.50.21（备注 absent）；
-- 每个成员口后面一个终端 netns，MAC 固定，用脚本自带的 DHCPv4 客户端（`dhcpclient.py`，只用标准库）。
+- the LAN `br-lan` of lan_core (192.168.1.1/24, 2001:db8:1::1/64, DHCPv4 on) with the member ports lan0, lan1 and lan3;
+- the core managed network `br-m` (192.168.50.1/24, DHCPv4 on) with the member port lan2 and two reservations: the MAC of c2 → 192.168.50.20 (remark printer), and a MAC that does not exist → 192.168.50.21 (remark absent);
+- behind each member port a netns with a device with a fixed MAC, using the script's own DHCPv4 client (`dhcpclient.py`, standard library only).
 
-终端：
+Devices:
 
-- c0（lan0）租约带主机名 laptop-a，另外手配两个 IPv6 地址 2001:db8:1::a、::b，各从这个源地址 ping 一次路由器；
-- c1（lan1）租约带主机名 phone-b，client id 不是自己的 MAC；
-- c3（lan3）只发 DISCOVER，拿到 OFFER 但不请求；
-- c2（lan2）租约带主机名 printer-c，应拿到保留的地址。
+- c0 (lan0) has a lease with the host name laptop-a, and two more IPv6 addresses set by hand, 2001:db8:1::a and ::b, from each of which it pings the router once;
+- c1 (lan1) has a lease with the host name phone-b and a client id that is not its MAC;
+- c3 (lan3) sends only a DISCOVER, gets an OFFER and does not request it;
+- c2 (lan2) has a lease with the host name printer-c and should get the reserved address.
 
-探针插件是 SDK 的 echo 示例，声明 `devices.read`，用它的 `host_call` 动作转调 `devices.list`。
+The probe plugin is the SDK's echo example with `devices.read` declared; its `host_call` action passes the call on to `devices.list`.
 
-结果：53 项检查全部通过，daemon 日志没有 panic，测完宿主上只剩 lo 和 ens18。
+Result: all 53 checks pass, there is no panic in the daemon's log, and afterwards only lo and ens18 are left on the host.
 
-- 终端表关闭时：清单正好是 c0、c1、c2 和只有保留的那台，按 MAC 排序；只拿到 OFFER 的 c3 不在里面。`enabled` 为 false。
-- c0：在 br-lan 上、端口 lan0、在线；`addresses` 依次是租到的 IPv4、2001:db8:1::a、2001:db8:1::b，后面只有链路本地地址；主机名 laptop-a，租约的接口和地址正确；`sources` 是 neighbour、lease，没有 reservation。
-- c1：client id 不是 MAC 也能按 MAC 合并，端口 lan1，主机名 phone-b，第一个地址就是租约地址。
-- c2：在 br-m 上、端口 lan2，租到保留的 192.168.50.20；保留的接口、地址、备注都在；`sources` 是 neighbour、lease、reservation。
-- 只有保留的终端：离线，接口、地址、端口、主机名为空，没有租约，计数为 0，`first_seen` 为空，`sources` 只有 reservation。
-- 正常停止时 `dhcpv4_leases` 表里正好三行（两个网桥，各带 MAC 和主机名）。终端表打开后冷启动，日志 "restored 2 of 2 saved lease(s)"（br-lan）和 "restored 1 of 1"（br-m）；任何终端续租之前，清单里主机名和租约就都在。这时邻居表里的三台终端 `sources` 多了 table，`first_seen` 有值；只有保留的那台不登记进终端表。
-- c0 用不带主机名的报文续租：地址不变，主机名仍是 laptop-a。
-- `devices.list`（经探针插件）与 `GET /api/devices` 返回相同的终端、主机名、接口、端口、来源、租约和保留。
-- 热重启后：日志再出现两条 restored，清单与冷启动后相同。
-- c1 拔线（netns 里 eth0 down），每 2 秒列一次：两次运行分别在 71 秒、39 秒后显示离线（它刚 ping 过路由器，表项还是 REACHABLE，见第 6.4 节），之后仍以 table、lease 两个来源留在清单里，主机名还在。
-- 一次 `GET /api/devices`（4 台终端、2 个 LAN 网桥，第一次之后）：20 次的中位数 1.36 ms，最大 1.89 ms（curl 的总时间，含 HTTP）。
+- With the device table off: the list is exactly c0, c1, c2 and the device that has only a reservation, sorted by MAC; c3, which only got an OFFER, is not in it. `enabled` is false.
+- c0: on br-lan, port lan0, online; `addresses` has in order the leased IPv4, 2001:db8:1::a, 2001:db8:1::b and after them only the link-local address; host name laptop-a, with the right interface and address of the lease; `sources` is neighbour, lease, without reservation.
+- c1: merged by MAC although the client id is not the MAC, port lan1, host name phone-b, and the first address is the leased one.
+- c2: on br-m, port lan2, with the reserved 192.168.50.20 leased; the interface, address and remark of the reservation are there; `sources` is neighbour, lease, reservation.
+- The device with only a reservation: offline, with empty interface, addresses, port and host name, no lease, counters of 0, an empty `first_seen`, and only reservation in `sources`.
+- After a normal stop the table `dhcpv4_leases` has exactly three rows (two bridges, each with MAC and host name). On a cold start with the device table on, the log says "restored 2 of 2 saved lease(s)" (br-lan) and "restored 1 of 1" (br-m), and host names and leases are in the list before any device renews. The three devices in the neighbour table now also have table in `sources` and a `first_seen`; the one with only a reservation is not registered in the device table.
+- c0 renews with a message without a host name: the address does not change, and the host name is still laptop-a.
+- `devices.list` (through the probe plugin) and `GET /api/devices` return the same devices, host names, interfaces, ports, sources, leases and reservations.
+- After a hot restart: the two restored lines appear in the log again, and the list is the same as after the cold start.
+- c1 is unplugged (eth0 down in its netns) and listed every 2 seconds: in two runs it showed as offline after 71 and 39 seconds (it had just pinged the router, so its entry was still REACHABLE, see section 6.4); after that it stays in the list with the two sources table and lease and still has its host name.
+- One `GET /api/devices` (4 devices, 2 LAN bridges, after the first call): a median of 1.36 ms over 20 calls and a maximum of 1.89 ms (the total time of curl, with HTTP).
 
-#### 自动测试
+#### Automated tests
 
-- 测试机（Linux，root，私有 netns 里）：
-  - veer_app 单元 2021 项、veer_netservice 81 项（包括只在 Linux 跑的 `manager_restores_saved_leases_when_the_server_is_created`）、veer_managednet 49 项、veer_store 9 项、db_schema_test 13 项，全部通过；
-  - veer_netservice 和 veer_managednet 的特权测试 4 + 8 项通过；
-  - 新的 root 测试 `root_device_inventory_merges_neighbours_and_the_learned_port` 通过；
-  - 相关的 root 组：root_device_table 3、hot_restart 22、root_egress_nat 14、root_plugin_control 5、root_plugin_host 2、root_plugin_lan 2、root_ipv6_assignment 2、root_policy_egress 3，全部通过。veer_managednet 的 Go 夹具测试和 root_plugin_lan 第一次失败，原因是测试机上没放夹具文件和 wan_core 插件，补上后通过。
-- Windows：`riir_test --workspace` 2317 项通过、0 失败（4a 之前 2284 项）；clippy（`-D clippy::correctness`）通过。
+- Test machine (Linux, root, in private netns):
+  - 2021 unit tests of veer_app, 81 of veer_netservice (including `manager_restores_saved_leases_when_the_server_is_created`, which runs on Linux only), 49 of veer_managednet, 9 of veer_store and 13 of db_schema_test, all pass;
+  - the privileged tests of veer_netservice and veer_managednet, 4 + 8, pass;
+  - the new root test `root_device_inventory_merges_neighbours_and_the_learned_port` passes;
+  - related root groups: root_device_table 3, hot_restart 22, root_egress_nat 14, root_plugin_control 5, root_plugin_host 2, root_plugin_lan 2, root_ipv6_assignment 2, root_policy_egress 3, all pass. The Go fixture test of veer_managednet and root_plugin_lan failed the first time because the fixture files and the wan_core plugin were not on the test machine, and passed once they were there.
+- Windows: `riir_test --workspace` 2317 pass, 0 fail (2284 before 4a); clippy (`-D clippy::correctness`) passes.
 
-没有跑的：插件 gate；XDP 引擎下的清单（清单不读数据面，只读邻居表、网桥转发表和 DHCP 服务，与引擎无关）。
+Not run: the plugin gates; the list under the XDP engine (the list does not read the dataplane, only neighbour tables, bridge forwarding tables and the DHCP services, so the engine does not matter).
 
-## 7. 终端页面（4b）
+## 7. The devices page (4b)
 
-### 7.1 目标
+### 7.1 Goal
 
-面板里加一个“终端”页：列出第 6 节的清单，每台终端的名称、地址、MAC、所在接口和端口、实时上下行速率、累计流量、活跃连接数和在线状态，默认按速率从高到低排。只读；限速、断流、固定 IP 这些操作是 4c。
+A "Devices" page in the panel shows the list of section 6: name, addresses, MAC, interface and port, live upload and download rates, totals, active connections and online state of every device. It only reads; limits, blocking and fixed IPs are 4c.
 
-验收标准：3 台终端的速率与实际流量相差 ≤ 2%；连接数与实际一致；Playwright 用例；给出页面打开时路由器多用的 CPU。
+Criteria: the rates of 3 devices differ from the actual traffic by ≤ 2%; the connection counts are right; Playwright tests; the additional CPU of the router while the page is open is stated.
 
-### 7.2 数据从哪来
+### 7.2 Where the data comes from
 
-- 名称、地址、端口、在线：`GET /api/devices`（第 6 节）。
-- 速率和累计流量：终端表的计数（第 2、3 节），所以只有终端表开着才有。计数是 IP 字节，只含 IPv4 Egress NAT 流量（TC 引擎）。
-- 连接数：数据面流表里带这台终端编号的连接，也只有终端表开着才有。
+- Names, addresses, ports, online: `GET /api/devices` (section 6).
+- Rates and totals: the counters of the device table (sections 2 and 3), so only with the device table on. The counters are IP bytes and cover the traffic of section 1: IPv4 through egress NAT (the TC engine) and IPv6 the kernel routes.
+- Connections: the connections in the dataplane's flow table that carry the number of the device, also only with the device table on.
 
-终端表关着时页面照常列出终端，速率、累计、连接三列显示“—”，页面顶部一行克制的提示（中性底色、一个琥珀色小圆点）：终端表未开启，这三项暂不可用，在配置文件中开启终端表（`device_table`）并重启后即可查看；提示文案不出现配置字段名。侧栏“终端”右侧的数字是路由器知道的终端数，随其他资源在页面加载和“刷新”时读取（不带连接数扫描），在终端页上随列表刷新。这个开关需要重启，页面上不放按钮。
+With the device table off the page still lists the devices; the columns for rates, totals and connections show "—", and at the top of the page there is one quiet note (a neutral background with a small amber dot): the device table is off, these three are not available, and can be seen after turning the device table on (`device_table`) in the configuration file and restarting. The note does not show the name of the configuration field. The number next to "Devices" in the sidebar is the number of devices the router knows; it is read with the other resources when the page loads and on "Refresh" (without counting connections), and on the devices page it is refreshed with the list. The switch needs a restart, so the page has no button for it.
 
-### 7.3 速率：服务端采样时间
+### 7.3 Rates: the time of sampling on the server
 
-速率在页面里算：两次列表之间计数的差除以两次采样的时间差。用浏览器收到响应的时间做分母不准（请求排队、网络抖动都会算进去），所以列表多给一个字段：
+The page computes the rates: the difference of the counters of two lists divided by the difference of the two sampling times. Using the time the browser received the response as the denominator would not be accurate (queueing and network jitter would go into it), so the list has one more field:
 
-- `sampled_at_ms`：读这批计数时的 Unix 毫秒时间（终端表关闭时为 0）。一次列表里所有终端的计数在同一处连续读出，时间差在微秒级。
+- `sampled_at_ms`: the time these counters were read, in Unix milliseconds (0 when the device table is off). The counters of all devices in a list are read in one go, with differences in the order of microseconds.
 
-页面按 MAC 记住上一次的计数和 `sampled_at_ms`：
+The page remembers the previous counters and `sampled_at_ms` by MAC:
 
-- 时间差不到 1 秒（两次请求挨得太近）时不更新速率，保留上一次的值；
-- 计数变小（daemon 换了计数基准）时这一次不出速率；
-- 第一次只有一个样本，速率显示“—”，下一次刷新后才有。
+- when the times are less than 1 second apart (two requests close together) the rate is not updated and keeps its value;
+- when a counter went down (the daemon changed the base) there is no rate this time;
+- when the sampling time is before the last one (the clock of the router was set back) the rates start anew, and there is none this time;
+- the first time there is only one sample, the rate shows "—" and appears after the next refresh.
 
-页面跟着面板现有的 5 秒刷新走（只刷新当前页、标签页隐藏时停），所以速率是 5 秒的平均值。
+The page follows the panel's existing refresh every 5 seconds (only the current page is refreshed, and it stops while the tab is hidden), so the rates are averages over 5 seconds.
 
-### 7.4 连接数：按需扫流表
+### 7.4 Connections: scanning the flow table on demand
 
-`GET /api/devices?connections=1` 时每台在终端表里的终端多一个 `connections`，列表多一个 `connections_sampled_at_ms`。不带这个参数时不扫，插件的 `devices.list` 和其他调用者照旧。
+With `GET /api/devices?connections=1`, every device in the device table has `connections` and the list has `connections_sampled_at_ms`. Without this parameter nothing is scanned, and `devices.list` of plugins and other callers work as before.
 
-- 算法：批量读（`BPF_MAP_LOOKUP_BATCH`，内核没有时逐个读）TC 引擎 IPv4 流表的两组（当前和旧的），数 `terminal` 不为 0、并且计入规则活跃连接数的表项（与 Egress NAT 的“当前连接数”同一个判断：一条 TCP 连接、一个 UDP 五元组、一个 ICMP echo 标识各算 1），按终端编号累加，再经终端表换成 MAC。终端表里有、流表里没有的终端是 0。
-- 缓存：结果留 5 秒，5 秒内的请求直接用；同时来的请求排队等同一次扫描，不重复扫。页面每 5 秒刷新一次，所以页面开着时大约每 5 秒扫一次，关着时不扫。
-- 不常驻计数：数据面不加任何东西，校验器预算不变。
-- XDP 引擎的流表没有终端编号，那里的连接不计（终端表本来就只在 TC 上，第 3.5 节）。
+- How: both banks (the current and the old) of the TC engine's IPv4 flow table are read in batches (`BPF_MAP_LOOKUP_BATCH`, or one by one when the kernel does not have it). Entries whose `terminal` is not 0 and that count as active connections of a rule (the same decision as for the "current connections" of egress NAT: a TCP connection, a UDP 5-tuple and an ICMP echo identifier each count 1) are added up by device number and turned into MACs with the device table. A device that is in the device table but not in the flow table has 0.
+- Cache: the result is kept for 5 seconds and used for requests in that time; requests that come at the same time wait for the same scan instead of scanning again. The page refreshes every 5 seconds, so there is about one scan in 5 seconds while it is open and none while it is closed.
+- No permanent counting: nothing is added to the dataplane, and the verifier budget does not change.
+- The flow table of the XDP engine has no device numbers, so its connections are not counted (the device table is only on TC anyway, section 3.5).
 
-### 7.5 页面
+### 7.5 The page
 
-- 位置：左侧导航“网络”组的最后，地址 `#devices`。
-- 顶部一行数字：在线 / 全部终端、总上行和总下行速率、总连接数。
-- 表格列：设备（主机名，没有时用保留的备注，再没有显示“—”；下面一行是 MAC）、地址（第一个地址，其余的折成“+N”，悬停看全部）、接口（接口 · 端口）、上行、下行、累计（↑ / ↓）、连接、状态（在线 / 离线）。
-- 默认按上下行速率之和从高到低排；点表头换排序。可以按名称、MAC、地址、接口、端口搜索。每页 25 台。
-- 主机名是终端自己报的（第 6.5 节），页面只当文本放进 DOM（`textContent`），不拼进 HTML；太长时截断，悬停看全文。
-- 不在终端表里的终端（只在租约、保留或邻居表里出现过、还没经过 Egress NAT 的）没有计数，速率、累计、连接三列同样显示“—”，排序时排在有数的终端后面。
-- 没有点表头时的顺序：上下行速率之和从高到低，再在线在前，再按名称和 MAC；点表头后按该列，第三次点回到默认顺序。
+- Place: the last item of the "Network" group in the navigation on the left, address `#devices`.
+- A row of numbers at the top: online / all devices, total upload and download rate, total connections.
+- Columns of the table: device (the name it was given (section 10), or the host name, or the remark of the reservation, or "Unnamed"; the MAC in the line below), addresses (the first one, the others folded into "+N", all of them on hover), interface (interface · port), upload, download, total (↑ / ↓), connections (with the time its TCP connections take to open in the line below, while `tcp_latency` is on), state (online / offline).
+- Sorted by address by default, with the arrow in the header of that column; clicking a column header changes the order. Search by name, MAC, address, interface or port. 25 devices per page.
+- The host name is what the device says about itself (section 6.5); the page puts it into the DOM only as text (`textContent`) and never into HTML; when it is too long it is cut, with the full text on hover.
+- Devices that are not in the device table (seen only in leases, reservations or the neighbour table, and not yet through egress NAT) have no counters; their rates, totals and connections show "—" too, and they sort after the devices with numbers.
+- The default order: by the first address (IPv4 before IPv6, by number), so the rows keep their places while the rates change; offline devices have no address and come last, by MAC. The cards on a phone have that header among the ones above them. Clicking a header sorts by that column, clicking it again turns the order around, and the third click goes back to the default order, as does "Reset View". An earlier version sorted by the sum of the rates, which no header showed and which moved the rows at every refresh.
 
-### 7.6 接口变化
+### 7.6 Changes to the API
 
-- `GET /api/devices`：列表多 `sampled_at_ms`；带 `connections=1` 时多 `connections_sampled_at_ms` 和每台终端的 `connections`。
-- 内核运行时多一个只读方法：按终端编号数流表里的连接。TC 引擎实现，其他引擎没有。
+- `GET /api/devices`: the list has `sampled_at_ms`; with `connections=1` it also has `connections_sampled_at_ms` and `connections` per device.
+- The kernel runtime has one more read-only method: counting the connections in the flow table by device number. The TC engine implements it, the others do not.
 
-### 7.7 测试与验收（4b）
+### 7.7 Tests and acceptance (4b)
 
-#### 测试机验收
+#### Acceptance on the test machine
 
-脚本 `scripts/devices-box`（`run.sh rates`，约 10 分钟），测试机 Debian 12、内核 6.12.117、4 核，用带 4b 的 release daemon。拓扑：lan_core 的 LAN `br-lan`（192.168.1.1/24，不开 DHCP，自动 Egress NAT 到 wan0），成员口 lan0、lan1、lan2，每个后面一个终端 netns（c0、c1、c2，MAC 固定，关掉 IPv6 和 veth 的 offload）；wan0 后面一个服务器 netns。每台终端先向路由器发一个 UDP 包，让邻居表里有它。
+Script `scripts/devices-box` (`run.sh rates`, about 10 minutes), test machine Debian 12 with kernel 6.12.117 and 4 cores, a release daemon with 4b. Topology: the LAN `br-lan` of lan_core (192.168.1.1/24, no DHCP, automatic egress NAT to wan0) with the member ports lan0, lan1 and lan2, behind each a netns with a device (c0, c1, c2, with fixed MACs, and IPv6 and the veth offloads off); behind wan0 a netns with a server. Each device first sends one UDP packet to the router so that it is in the neighbour table.
 
-结果：8 项检查全部通过，daemon 日志没有 panic，测完宿主上只剩 lo 和 ens18。
+Result: all 8 checks pass, there is no panic in the daemon's log, and afterwards only lo and ens18 are left on the host.
 
-连接数：
+Connections:
 
-- 开始时三台都是 0。c0 开 5 条 TCP 和 3 个 UDP 五元组，c1 开 2 条和 1 个，c2 不开：`connections` 正好是 8、3、0。
-- iperf3 跑的时候读数是 7、5、4：每台 2 个会话，每个会话一条控制连接一条数据连接；c0 和 c1 另有 3 个和 1 个还没过期的 UDP 五元组。
-- c0 从 15000 个源端口各发一个 UDP 包之后：c0 是 15003（加上 3 个还没过期的），其他两台不变。
+- All three start at 0. c0 opens 5 TCP connections and 3 UDP 5-tuples, c1 2 and 1, c2 none: `connections` is exactly 8, 3 and 0.
+- While iperf3 runs the readings are 7, 5 and 4: 2 sessions per device, each with a control and a data connection, and c0 and c1 have 3 and 1 UDP 5-tuples that have not expired yet.
+- After c0 has sent one UDP packet from each of 15000 source ports: c0 has 15003 (with the 3 that have not expired), the other two are unchanged.
 
-速率：iperf3 按固定速率发 TCP 75 秒（c0 上行 40 Mbit/s、下行 15；c1 8 和 60；c2 3 和 5），没有重传。页面接口每 5 秒取一次，用 `sampled_at_ms` 算速率。参照是路由器一侧 veth 的计数：字节数减去每帧 14 字节的以太网头，也就是 IPv4 字节，与终端表的口径相同（第 2.5 节）。
+Rates: iperf3 sends TCP at fixed rates for 75 seconds (c0 40 Mbit/s up and 15 down, c1 8 and 60, c2 3 and 5), without retransmissions. The page's endpoint is read every 5 seconds and the rate computed with `sampled_at_ms`. The reference is the counter of the veth on the router's side: its bytes minus 14 bytes of Ethernet header per frame, that is IPv4 bytes, as the device table counts (section 2.5).
 
-- 12 个 5 秒窗口 × 3 台 × 2 个方向：最大误差 0.68%，标准是 2%。这点误差来自两次读数之间采样时刻的差，窗口越短越明显。
-- 一分钟累计：每台每个方向与线路相差不超过 0.0006%（几十字节）。
+- 12 windows of 5 seconds × 3 devices × 2 directions: the largest error is 0.68%, with a criterion of 2%. It comes from the difference in the time of sampling between two readings, which shows more the shorter the window.
+- Totals over a minute: no device and direction differs from the line by more than 0.0006% (a few dozen bytes).
 
-第一次运行时累计误差与速率成反比：c2 上行 3 Mbit/s 时 0.38%，c0 上行 40 Mbit/s 时 0.03%，正好是每条连接每秒漏计一个满长包。由此找到并修了第 2.5 节说的两处漏计，修好后是上面的数。
+In the first run the error of the totals was inversely proportional to the rate: 0.38% for c2 at 3 Mbit/s up and 0.03% for c0 at 40 Mbit/s up, exactly one full-size packet missed per connection per second. This led to the two gaps described in section 2.5; the numbers above are from after the fix.
 
-页面打开时路由器多用的 CPU（daemon 和它的子进程，utime 加 stime，60 秒窗口，单核百分比）：
+Additional CPU of the router while the page is open (the daemon and its child processes, utime plus stime, windows of 60 seconds, as a percentage of one core):
 
-- 连接很少时：空闲 0.050%，页面每 5 秒刷新、不带连接数 0.066%，带连接数 0.083%。页面开着大约多用 0.03%。
-- 15000 条流时：带连接数的一次请求（新扫一次）19.4 ms，不带连接数 1.4 ms。按页面 5 秒扫一次算，扫描最多占单核 0.4%。三个 60 秒窗口（空闲 0.93%、带连接数刷新 0.89%、不带 0.98%）的差别在噪声以内，这时 daemon 的开销主要来自每个窗口开头新建的那 15000 条流本身。
+- With few connections: 0.050% idle, 0.066% with the page refreshing every 5 seconds without connection counts, and 0.083% with them. Having the page open takes about 0.03% more.
+- With 15000 flows: a request with connection counts (with a new scan) takes 19.4 ms, and one without 1.4 ms. With one scan per 5 seconds for the page, scanning takes at most 0.4% of one core. The differences between three windows of 60 seconds (0.93% idle, 0.89% with connection counts, 0.98% without) are within the noise; the daemon's cost at that time is mostly the 15000 flows created at the beginning of each window.
 
-#### 自动测试
+#### Automated tests
 
-- 测试机（Linux，root，私有 netns 里）：
-  - veer_app 单元 2025 项通过；
-  - root_device_table 6 项通过。新增三项：`root_device_table_counts_live_connections_by_terminal`（三条连接数出 `{编号: 3}`）；`root_device_table_counts_every_packet_across_fast_path_windows_symmetric` 和 `_full_cone`（20 个 UDP 包间隔 200 ms，跨四个快路径窗口，上下行包数正好各 20，上行 IPv4 字节正好 20 × 540，连接缓存命中至少 20 次）。后两项在嵌入修正前对象的测试二进制上失败：上行分别只计了 16 和 13 个包；
-  - 跑到这次改动的 TC 路径的 root 组：root_device_inventory 1、root_egress_nat 14、连接缓存 13、root_policy_egress 3、hot_restart 22、root_plugin_lan 2，全部通过。
-- 校验器矩阵（这次改了 forward-tc-bpf.c）：clang 14/18/21 × 6.12、5.10.0-32、5.15.0-25、5.15.0-203 × 流量统计开关 × 终端表开关，48 例全部加载。最坏程序的处理指令数比 3a 多 0.1% 到 1.9%，最紧的是 5.15.0-203 加 clang 14 的 549k（上限 100 万）。
-- Windows：`riir_test --workspace` 2321 项通过、0 失败（4a 之后 2317 项）；clippy（`-D clippy::correctness`）通过。veer-ebpf 的 `tc_object_folds_and_switches_like_go` 固定的计数随这次修正改为：折叠 417 处设置读取（终端表 61 处），255 处可切换的时钟调用，clang 14、18、21 的对象一致。
-- 页面：`npm test` 的 web 195 项、插件 65 项通过；Playwright 全量 66 项通过。新用例“终端页”在桌面 zh-CN 和移动 en-US 两种视口下检查：两次采样算出 2.0 和 3.0 MB/s；地址折成 +2；连接数 12 和 3；只在租约里的终端显示“—”；顶部数字；搜索；按连接数排序；终端表关闭时的提示；`#devices` 直达；恶意主机名只当文本；页面不横向溢出。
+- Test machine (Linux, root, in private netns):
+  - 2025 unit tests of veer_app pass;
+  - all 6 tests of root_device_table pass. Three are new: `root_device_table_counts_live_connections_by_terminal` (three connections count as `{number: 3}`), and `root_device_table_counts_every_packet_across_fast_path_windows_symmetric` and `_full_cone` (20 UDP packets 200 ms apart, across four fast path windows; exactly 20 packets each way, exactly 20 × 540 IPv4 bytes up, and at least 20 flow cache hits). The last two fail on a test binary with the object from before the fix: only 16 and 13 upload packets were counted;
+  - the root groups that go through the TC path changed here: root_device_inventory 1, root_egress_nat 14, flow cache 13, root_policy_egress 3, hot_restart 22, root_plugin_lan 2, all pass.
+- Verifier matrix (forward-tc-bpf.c was changed here): clang 14/18/21 × 6.12, 5.10.0-32, 5.15.0-25, 5.15.0-203 × traffic statistics on/off × device table on/off, all 48 load. The processed instructions of the worst programs are 0.1% to 1.9% more than in 3a; the tightest is 5.15.0-203 with clang 14 at 549k (the limit is 1 million).
+- Windows: `riir_test --workspace` 2321 pass, 0 fail (2317 after 4a); clippy (`-D clippy::correctness`) passes. The fixed counts of `tc_object_folds_and_switches_like_go` in veer-ebpf changed with this fix to 417 folded reads of settings (61 for the device table) and 255 switchable clock calls, the same for the objects of clang 14, 18 and 21.
+- Page: the 195 web and 65 plugin tests of `npm test` pass, and so do all 66 Playwright tests. The new test of the devices page checks, in a desktop zh-CN and a mobile en-US viewport: 2.0 and 3.0 MB/s computed from two samples; addresses folded into +2; connection counts 12 and 3; "—" for a device only in the leases; the numbers at the top; searching; sorting by connections; the note when the device table is off; opening `#devices` directly; a malicious host name appearing only as text; no horizontal overflow of the page.
 
-没有跑的：XDP 引擎（终端表只在 TC 上，第 3.5 节）；插件 gate（这次没有改插件）。
+Not run: the XDP engine (the device table is only on TC, section 3.5); the plugin gates (no plugin was changed).
 
-## 8. 终端页面的操作（4c）
+## 8. Actions on the devices page (4c)
 
-### 8.1 目标
+### 8.1 Goal
 
-在第 7 节的终端页上加三个操作：限速、断流、固定 IP。
+Three actions on the devices page of section 7: limiting, blocking and reserving an IP.
 
-验收标准：断流 1 秒内生效，已有连接被拆掉（不是停住、解除后接着传）；解除后新连接马上能建；只读模式下按钮不可用；限速的实测值落在设定值附近（与 2c 同一口径：设 10 Mbit/s 时 9 到 10.5 Mbit/s）。
+Criteria: a block takes effect within 1 second and existing connections are torn down (not just paused and continued once the block is lifted); new connections work at once after it is lifted; the buttons are disabled in read-only mode; a limit measures close to its setting (as in 2c: 9 to 10.5 Mbit/s with 10 Mbit/s set).
 
-作用范围与终端表相同（第 1 节）：限速和断流只管经 Egress NAT 的 IPv4 流量（TC 引擎）。IPv6、端口转发进来的流量、访问路由器本身的流量（DNS、面板）不受影响，页面在断流的确认框里写明这一点。
+The scope is that of the device table (section 1): limits and blocks concern the Internet traffic of a device, IPv4 and IPv6. Traffic that comes in through port forwards, traffic to the router itself (DNS, the panel) and traffic to the rest of the LAN are not affected, and the confirmation for blocking on the page says so.
 
-### 8.2 断流拆掉已有连接
+### 8.2 A block tears down existing connections
 
-2c 的断流只置标志：数据面对这台终端的每个包（包括连接缓存命中的包）都丢，已有的 TCP 连接停住，解除后这些连接还能接着传。页面上的“断流”应当是把终端断开，所以 4c 在宿主里补一步：
+The block of 2c only set a flag: the dataplane dropped every packet of the device (including those that hit the flow cache), existing TCP connections stood still, and they went on when the block was lifted. "Block" on the page should cut the device off, so 4c adds one step in the host:
 
-- `PUT /api/devices/{device}/policy` 把 `blocked` 从 false 改成 true 时，写完 `terminals` 以后按这台终端的 MAC 驱逐它的连接，与插件的 `dataplane.flows.evict({"client_mac": ...})` 同一个实现：按邻居表把 MAC 换成它当前的地址，删掉流表（两组）里这些地址的连接条目和它们独占的 NAT 映射。
-- 驱逐在写标志之后：数据面先开始丢包，再删条目；删除期间到达的包也被丢掉，不会重新建出条目。
-- 已经是断流状态时再写一次断流、只改限速、解除断流，都不驱逐。
-- 驱逐失败只记日志，不让请求失败：标志已经生效，终端照样断开，只是解除后旧连接还能续上。
-- 响应里多一个 `evicted`：这次驱逐删掉的流表条目数，只在驱逐过时出现。
+- When `PUT /api/devices/{device}/policy` changes `blocked` from false to true, the host evicts the device's connections by its MAC after writing `terminals`. This is the implementation of the plugins' `dataplane.flows.evict({"client_mac": ...})`: the MAC is turned into its current addresses with the neighbour table, and the connection entries of these addresses in the flow table (both banks) are deleted with the NAT mappings that belong to them alone.
+- The eviction comes after the flag: the dataplane first starts to drop, then the entries are deleted; packets that arrive meanwhile are dropped too and do not create entries again.
+- Writing a block while the device is already blocked, changing only the limits and lifting the block evict nothing.
+- A failed eviction is only logged and does not make the request fail: the flag is in effect and the device is cut off all the same; only old connections could go on after the block is lifted.
+- The response has `evicted`: the number of flow table entries deleted by this eviction, present only when there was one.
 
-被删掉条目的 TCP 连接，之后的包（不是 SYN）建不出新条目，被丢掉；服务器发回来的包找不到回程条目，交给路由器本机协议栈，本机回 RST，服务器那头的连接随之关闭。所以解除断流后旧连接不会续上，终端那头的连接在下一次发送时超时或收到 RST，这是预期。UDP 没有连接状态，解除后下一个包按新连接建条目，可能换一个 NAT 端口。
+Later packets (not SYN) of a TCP connection whose entries were deleted cannot create a new entry and are dropped. Packets the server sends back find no reply entry and go to the router's own stack, which answers with a RST, so the connection closes on the server's side. Old connections therefore do not go on after the block is lifted, and the device's side times out or gets a RST the next time it sends; this is intended. UDP has no connection state: after the block is lifted, the next packet creates an entry as a new connection, possibly with another NAT port.
 
-### 8.3 页面
+### 8.3 The page
 
-- 每行最后加一列“操作”，用面板现有的操作下拉菜单：“限速…”、“断流”（已断流时为“恢复”）、“清除策略”（有限速或断流时才有）、“固定 IP…”（见 8.4）。
-- 限速：对话框里两个数字框，上行和下行，单位 Mbit/s，可以有小数，空或 0 为不限，最大 10000（接口上限 10,000,000 kbit/s）。提交时乘 1000 取整换成 kbit/s（`upload_kbps`、`download_kbps`），同时带上当前的断流状态（接口是整体替换）。接口返回的错误显示在对话框里。
-- 断流：先确认（写明 8.1 的作用范围），再写 `blocked: true`，同时带上当前的限速。成功后提示驱逐了几条连接。恢复不用确认，写 `blocked: false`、保留限速。
-- 清除策略：`DELETE /api/devices/{mac}/policy`，不用确认。
-- 状态列：在线、离线之外，有策略的终端多一个标记：“已断流”或“限速 ↑x ↓y”（Mbit/s，不限的方向不写）。
-- 终端表关着时菜单里没有限速、断流和清除策略（接口返回 409），只剩固定 IP；一项都没有时不放菜单。终端表开着时每台终端都有这几项：不在表里的终端（只在租约、保留里出现）限速或断流时，接口按 MAC 把它登记进表。
-- 操作进行中这一行的菜单不可用，完成后重新拉一次列表。
-- 只读模式（`app.state.readOnly`）：菜单按钮不可用，悬停提示“只读模式下不能修改”。只读状态变化时当前页立刻重画。接口那边写操作本来就被拒绝。
+- A last column, "Actions", in every row with the panel's existing action menu: "Rename" (section 10), "Limit", "Block" ("Unblock" when the device is blocked; red, like everything in the menus that deletes or cuts something off), "Clear policy" (only with a limit or a block) and "Reserve IP" (see 8.4). Menu labels are plain words without an ellipsis, on every page.
+- Limit: two number fields in a dialog, upload and download, in Mbit/s, decimals allowed, empty or 0 for no limit, at most 10000 (the limit of the API is 10,000,000 kbit/s). When submitted, the values are multiplied by 1000 and rounded to kbit/s (`upload_kbps`, `download_kbps`), and the current block is sent along (the API replaces the policy as a whole). Errors from the API are shown in the dialog; when the dialog was closed before the answer, a notification names the device.
+- Block: a confirmation first (stating the scope of 8.1), then `blocked: true` with the current limits. When it succeeds, a message says how many connections were evicted. Unblocking needs no confirmation and writes `blocked: false`, keeping the limits.
+- Clear policy: `DELETE /api/devices/{mac}/policy`, without a confirmation.
+- State column: besides online and offline, a device with a policy has one more mark: "Blocked" or "Limited ↑x ↓y" (in Mbit/s; a direction without a limit is left out).
+- With the device table off the menu has no limit, block or clear policy (the API returns 409), only Rename and Reserve IP. With the device table on, every device has these items: limiting or blocking a device that is not in the table (one that appears only in leases or reservations) registers it by MAC.
+- While an action is running the row's menu is disabled, and afterwards the list is fetched again.
+- Read-only mode (`app.state.readOnly`): the menu button is disabled, with the hint "Read-only mode: changes are off". When the read-only state changes, the current page is drawn again at once. The API refuses writes anyway.
 
-### 8.4 固定 IP
+### 8.4 Reserving an IP
 
-“固定 IP”就是给终端在它所在的托管网络上建一条 DHCPv4 保留地址，用已有的 `POST /api/managed-network-reservations`（`managed_network_id`、`mac_address`、`ipv4_address`、`remark`）。
+Reserving an IP creates a DHCPv4 reservation for the device on the LAN it is on. It is written to whoever hands out addresses on that LAN:
 
-- 只有 core 的托管网络有保留地址。终端的租约接口（`lease.interface`）或所在接口（`interface`）是某个托管网络的网桥时，菜单才有这一项。页面加载终端列表时一并读 `GET /api/managed-networks`（结果留 60 秒），用网桥名找到托管网络。
-- 地址取租约地址，没有租约时取第一个 IPv4 地址；备注取主机名。确认框写明“把 192.168.x.y 固定给 名称（托管网络 名称）”，确认后创建。要换地址到托管网络页去改。
-- lan_core 管理的 LAN 没有保留地址功能：lan_core 的 LAN 上的终端不出现这一项。给 lan_core 加保留属于内置插件的迭代，按目前的范围不做，记在这里。
-- 已经有保留的终端（`reservation` 有值）不出现这一项。
+| LAN | How it is recognized | Where it is written |
+|---|---|---|
+| A managed network of the core | enabled in `GET /api/managed-networks`, with IPv4 on | `POST /api/managed-network-reservations` (`managed_network_id`, `mac_address`, `ipv4_address`, `remark`) |
+| A LAN managed by a plugin (lan_core from 1.7.0 on) | a running plugin whose `lan.adapter` service lists the action `set_reservation` and the resource `dhcpv4_plans`; in the enabled records of that resource, `data.bridge` is the bridge and the key of the record is the LAN | the plugin action `set_reservation` (`lan_id`, `mac_address`, `ipv4_address`, `remark`) |
 
-### 8.5 接口变化
+- The menu has this item only when the interface of the device's lease (`lease.interface`) or the one it is on (`interface`) is one of these bridges. The page reads both places when it loads the device list and keeps the result for 60 seconds; when one of them cannot be read, the other still works and it is read again next time. An older lan_core has no `set_reservation` in its service, so its LANs do not have the item.
+- The address is that of the lease, or the first IPv4 address when there is no lease; the remark is the host name. The confirmation says which address is reserved for which device on which managed network or LAN, and the reservation is created after it. To change the address, go to "Fixed IPs" on the managed networks page or the LAN page.
+- Devices that already have a reservation (`reservation` has a value) do not have the item. The reservations in the list come from the host's DHCPv4 configuration, which has both kinds of LAN.
 
-- `PUT /api/devices/{device}/policy`：`blocked` 由 false 变 true 时驱逐这台终端的连接，响应多 `evicted`。
-- 其余不变：固定 IP 用已有的保留地址接口，托管网络列表用已有的 `GET /api/managed-networks`。
+#### The lan_core side (1.7.0)
 
-### 8.6 测试与验收（4c）
+- Reservations are in a resource of their own, `reservations`, with one record per LAN: `{"lan_id", "items": [{"mac_address", "ipv4_address", "remark"}]}`. They are not in `profiles`: saving the LAN page replaces `profiles` as a whole, while the devices page can add reservations at any time, and two sides writing the same record would overwrite each other.
+- Only the actions `set_reservation` (adds or replaces by MAC) and `delete_reservation` write it; the panel and other plugins cannot change the resource directly. The actions check that the MAC is a unicast address; that the IPv4 address is in the LAN's subnet and is not the network address, the broadcast address or the router's own; that no other device has it; that the remark has at most 64 characters; and that a LAN has at most 200 reservations. They are refused in read-only mode.
+- Both actions change and apply only the `dhcpv4_plans` record of this LAN; they do not touch bridges, addresses, NAT or IPv6, and other devices' leases are not affected. When the host refuses the new plan, the stored reservations are put back as they were and the action reports the error.
+- The address may be outside the pool. The device gets the new address at its next renewal or when it reconnects (the server answers a renewal of the old address with a NAK).
+- Reservations that no longer fit after the LAN's subnet was changed stay in `reservations` and are not written into the plan: the host refuses a whole plan for one that does not fit, and the LAN would be without DHCP. The LAN page marks them as outside the subnet; they work again when the subnet is changed back.
+- Without reservations the plan has no `reservations` field, as written by 1.6, so an upgrade does not rewrite the plan. `status.dhcpv4_plan` has no reservations (they change without applying the network).
 
-#### 测试机验收
+### 8.5 Changes to the API
 
-脚本 `scripts/devices-box/block.sh`（`run.sh block`，约 2 分钟），测试机 Debian 12、内核 6.12.117、4 核，用带 4c 的 release daemon。拓扑与 7.7 相同，只用两台终端：c0（被操作的）和 c1（对照），lan_core 的 `br-lan`，自动 Egress NAT 到 wan0，后面一个服务器 netns。服务器在每条 TCP 连接上每 20 ms 发一行计数，并回显 UDP；c0 和 c1 各开一条 TCP 连接收计数，c0 另外每 20 ms 发一个 UDP 包。时间都用同一台机器的时钟。
+- `PUT /api/devices/{device}/policy`: when `blocked` changes from false to true, the device's connections are evicted and the response has `evicted`.
+- The rest is unchanged: reserving an IP uses the existing reservation endpoint or the LAN plugin's action (8.4), and the host has no new endpoint.
 
-结果：23 项检查全部通过（跑了两次，第二次是修了脚本漏杀后台进程之后），daemon 日志没有 panic，测完宿主上只剩 lo 和 ens18。
+### 8.6 Tests and acceptance (4c)
 
-| 项目 | 结果 |
+#### Acceptance on the test machine
+
+Script `scripts/devices-box/block.sh` (`run.sh block`, about 2 minutes), test machine Debian 12 with kernel 6.12.117 and 4 cores, a release daemon with 4c. The topology is that of 7.7 with only two devices, c0 (the one acted on) and c1 (for comparison), the `br-lan` of lan_core with automatic egress NAT to wan0, and a netns with a server behind it. The server sends a line with a counter every 20 ms on each TCP connection and echoes UDP; c0 and c1 each open a TCP connection and receive the counter, and c0 also sends a UDP packet every 20 ms. All times are from the clock of the same machine.
+
+Result: all 23 checks pass (run twice, the second time after fixing a background process the script had failed to end), there is no panic in the daemon's log, and afterwards only lo and ens18 are left on the host.
+
+| Item | Result |
 |---|---|
-| 断流请求 | `PUT` 用时 16 ms，`evicted` 为 4（一条 TCP 连接和一个 UDP 五元组，各有去程和回程两个条目） |
-| 断流生效 | c0 收到的最后一个 TCP 计数和最后一个 UDP 回显都在请求发出前后 0.011 秒以内（标准 1 秒）；之后 4 秒一个都没有 |
-| 已有连接被拆掉 | 服务器端那条连接在请求发出后 0.045 秒和 0.231 秒（两次运行）收到 RST 而关闭：重传的包找不到回程条目，路由器本机回了 RST |
-| 断流期间 | c0 新建连接失败；c0 在流表里没有条目（连接数 0）；c1 照常收计数 |
-| 恢复 | 响应里没有 `evicted`；c0 新建连接 4 ms 收到第一个计数；UDP 回显立刻恢复；旧连接之后一个计数也没收到 |
-| 限速 10 Mbit/s（接口设置，上下行） | iperf3 去掉前 2 秒的接收端吞吐：上行 9548 和 9543 kbit/s，下行 9551 和 9542 kbit/s（标准 9 到 10.5）；清除后上行超过 50 Mbit/s |
+| The block request | `PUT` takes 16 ms, `evicted` is 4 (one TCP connection and one UDP 5-tuple, each with a forward and a reply entry) |
+| The block takes effect | the last TCP counter and the last UDP echo c0 received are both within 0.011 seconds of sending the request (criterion 1 second); none at all in the following 4 seconds |
+| Existing connections are torn down | the connection on the server's side is closed by a RST 0.045 and 0.231 seconds (two runs) after the request was sent: the retransmitted packet finds no reply entry, and the router itself answers with a RST |
+| While blocked | c0 cannot open new connections; c0 has no entries in the flow table (0 connections); c1 goes on receiving the counter |
+| Unblocking | the response has no `evicted`; a new connection of c0 gets its first counter after 4 ms; UDP echoes are back at once; the old connection never receives a counter again |
+| A limit of 10 Mbit/s (set through the API, both directions) | iperf3 throughput at the receiver without the first 2 seconds: 9548 and 9543 kbit/s up, 9551 and 9542 kbit/s down (criterion 9 to 10.5); above 50 Mbit/s up after clearing |
 
-作为对照，2c 的断流只置标志（第 5 节）：TCP 传输停住，解除后同一条连接接着传。4c 之后旧连接不会续上，这正是第 8.2 节要的。
+For comparison, the block of 2c only set the flag (section 5): the TCP transfer stood still, and the same connection went on when the block was lifted. Since 4c old connections do not go on, as section 8.2 intends.
 
-限速的吞吐是 TCP 载荷：限速按 IP 字节算，1448 字节载荷的包是 1500 个 IP 字节，10 Mbit/s 的 IP 流量对应约 9.65 Mbit/s 的载荷，实测略低于这个数。
+The throughput under a limit is TCP payload: the limit counts IP bytes, a packet with 1448 bytes of payload has 1500 IP bytes, so 10 Mbit/s of IP traffic is about 9.65 Mbit/s of payload, and the measurements are slightly below that.
 
-第一次运行发现脚本本身的问题：c0 的两个后台客户端进程是经 `sh -c` 起的，结束时只杀了外层 shell，两个 python 进程留了下来，占着 netns 包装脚本的锁，挡住了下一次 root 测试。脚本改成直接起 `ip netns exec`（它会 exec 成 python），按它们自己的 PID 结束；第二次运行后没有残留进程。
+The first run showed a problem of the script itself: the two background clients of c0 were started through `sh -c`, only the outer shell was ended, and two python processes were left holding the lock of the netns wrapper script, which blocked the next root tests. The script now starts `ip netns exec` directly (which execs into python) and ends the processes by their own PIDs; after the second run no processes were left.
 
-#### 自动测试
+#### Automated tests
 
-- 单元测试：`a_policy_write_says_when_it_blocked_a_device`（只有从未断流变成断流时报告，包括新登记的终端；已断流再写、只改限速、解除都不报告；限速随断流保留）；`a_block_evicts_the_flows_of_the_device_once`（经 HTTP 接口：断流驱逐一次，`evicted` 是驱逐的条目数；再写断流、改限速、解除、清除都不再驱逐。按 MAC 解析地址只在 Linux 上有，其他平台断流照样成功、没有 `evicted`）。
-- 测试机（Linux，root，私有 netns 里）：veer_app 单元 2026 项通过，`a_block_evicts_the_flows_of_the_device_once` 走 Linux 分支通过；root_device_table 6、root_device_inventory 1、root_policy_egress 3（含按条件驱逐流的 `root_policy_egress_targets_select_exits_fail_closed_and_evict`）全部通过。那次单元运行里 API 语料测试有 1 项不符：测试二进制编在更新 `auth.js` 那条语料之前，更新后在 Windows 上通过。
-- Windows：veer-app 单元 1531 项通过、0 失败；API 语料（992 项）通过；clippy（`-D clippy::correctness`）通过。
-- 页面：`npm test` 的 web 198 项、插件 65 项通过；新的页面单测检查 Mbit/s 与 kbit/s 的换算和范围、每行有哪些操作（终端表开关、有无策略、核心托管网络、停用的和只有 IPv6 的托管网络、lan_core 的网桥、已有保留、没有 IPv4 地址）、状态标记。Playwright 全量 68 项通过。新用例在桌面 zh-CN 和移动 en-US 下走一遍：菜单项；限速对话框（非法输入留在框里、改了输入错误提示消失、回车提交、发出的是 kbit/s、Esc 关闭不写）；断流确认框写明 IPv6 不受影响，发出的请求保留限速，提示驱逐的条目数，状态显示“已断流”；恢复保留限速；清除策略；固定 IP 用租约地址和托管网络；只读模式下每行菜单不可用并有提示，解除只读后恢复。页面不横向溢出。
+- Unit tests: `a_policy_write_says_when_it_blocked_a_device` (only a change from not blocked to blocked is reported, also for a newly registered device; writing a block again, changing only the limits and lifting the block are not; the limits are kept with a block); `a_block_evicts_the_flows_of_the_device_once` (through the HTTP API: a block evicts once, and `evicted` is the number of entries evicted; a second block, a changed limit, lifting and clearing evict nothing. Resolving addresses by MAC exists only on Linux; on other platforms the block still succeeds, without `evicted`).
+- Test machine (Linux, root, in private netns): 2026 unit tests of veer_app pass, with `a_block_evicts_the_flows_of_the_device_once` on its Linux branch; root_device_table 6, root_device_inventory 1 and root_policy_egress 3 (with `root_policy_egress_targets_select_exits_fail_closed_and_evict`, which evicts flows by condition) all pass. In that unit run 1 item of the API corpus did not match, because the test binary was built before the corpus entry for `auth.js` was updated; it passes on Windows after the update.
+- Windows: 1531 unit tests of veer-app pass, 0 fail; the API corpus (992 items) passes; clippy (`-D clippy::correctness`) passes.
+- Page: the 198 web and 65 plugin tests of `npm test` pass. New unit tests of the page check the conversion and range of Mbit/s and kbit/s, which actions a row has (device table on or off, with and without a policy, managed networks of the core, disabled ones and ones with only IPv6, the bridges of lan_core, an existing reservation, no IPv4 address), and the state marks. All 68 Playwright tests pass. The new tests go through this on desktop zh-CN and mobile en-US: the menu items; the limit dialog (invalid input stays in the field, the error disappears when it is changed, Enter submits, kbit/s is what is sent, Esc closes without writing); the block confirmation says that IPv6 is not affected, the request keeps the limits, a message gives the number of evicted entries, and the state shows as blocked; unblocking keeps the limits; clearing the policy; reserving an IP with the leased address and the managed network; in read-only mode the menu of every row is disabled with a hint, and works again when the mode is off. The page has no horizontal overflow.
 
-没有跑的：校验器矩阵和数据面相关的 root 组（4c 没有改 BPF C）；插件 gate（没有改插件）；lan_core 的 LAN 上没有保留地址（第 8.4 节，属于内置插件的迭代，不在这次范围）。
+Not run: the verifier matrix and the root groups of the dataplane (4c did not change the BPF C code); the plugin gates (no plugin was changed). Reserving an IP on a LAN of lan_core was added later, see 8.7.
 
-## 9. 删除离线终端的记录
+### 8.7 Tests and acceptance (fixed IPs of lan_core)
 
-### 9.1 目标
+Script `scripts/devices-box/reserve.sh` (`run.sh reserve`, about 40 seconds), test machine Debian 12 with kernel 6.12.117, the real daemon and lan_core 1.7.0, two client netns on a member port each, leasing real addresses with a DHCP client. 2026-12-18: all 35 checks pass.
 
-终端表开着时，邻居表里出现过的每个 MAC 都登记进终端表并存进数据库（第 3.2、3.3 节），离线不会删掉。随机 MAC 的手机、来过一次的访客设备会一直留在列表里，直到 4095 个编号用完、开始收回。这一节给终端页和接口加三样东西：
+| Item | Result |
+|---|---|
+| Reserving the current address | a renewal gets the same address; `GET /api/devices` has the reserved address and the remark |
+| Changing to an address outside the pool | there is still one entry in the plan; renewing the old address gets a NAK, and a new lease has the reserved address; the other device renews as usual; bridge and member ports do not change |
+| Refusals | an address another device has, one outside the subnet, the router's own address, a multicast MAC, a LAN that does not exist: each with its reason, and existing reservations do not change |
+| Applying again, changing the subnet | the reservation is still there after applying again; after changing to 10.8.0.0/24 it is not in the plan, the device leases an address from the new pool, and it is still stored in `reservations`; after changing back it works again |
+| Restarting the daemon | the reserved address is leased and is still in the list |
+| Deleting | the plan has no `reservations` field, the list has no reservation, and the device leases an address from the pool; deleting once more is not an error |
 
-- 删除一台终端的记录。
-- 一次清理所有可以删的离线终端。
-- 离线超过 N 天的终端自动清理，默认 30 天，可以改，可以关。
+Automated tests: unit tests of lan_core (the checks of the actions, replacing by MAC, the plan and rolling it back, reservations that do not fit the subnet, read-only mode, an unchanged plan without reservations); `devices.test.js` (how both kinds of LAN are recognized, an older lan_core does not have the item); Playwright goes through reserving an IP on the devices page and adding, changing and deleting on the "Fixed IPs" card of the LAN page, on desktop zh-CN and mobile en-US.
 
-三者删的是同一样东西，规则也相同。
+## 9. Deleting the records of offline devices
 
-**能删的终端**同时满足：
+### 9.1 Goal
 
-1. 有记录：来源里有 `table`（终端表开着时在终端表里；关着时在数据库的 `devices` 表里）。只出现在邻居表、租约或保留地址里的终端没有记录可删。
-2. 离线：`online` 为 false，任何 LAN 接口的邻居表里都没有它。
-3. 没有策略：没有限速，没有断流。策略是用户设的，不能顺手删掉；要删先清除策略。
-4. 没有固定 IP：没有 DHCPv4 保留地址。保留是用户为这台设备建的，它的记录（累计流量、首次见到的时间）也该留着。
+With the device table on, every MAC that appeared in the neighbour table is registered in it and stored in the database (sections 3.2 and 3.3), and going offline does not delete it. Phones with random MACs and visitors that came once stay in the list until the 4095 numbers have run out and reclaiming begins. This section adds three things to the devices page and the API:
 
-**删掉的内容**：数据库 `devices` 表里的那一行（策略、累计计数、首次和最后见到的时间、编号）。终端表开着时还从内存里去掉这台终端，并和收回（第 3.2 节）一样清 eBPF map：先删 `terminal_ids[MAC]`，再清 `terminals[编号]` 和 `terminal_stats[编号]`，编号排到空闲队列末尾。所以刚删掉的编号要再等 16 次登记才会被重用，与收回相同。
+- Deleting the record of one device.
+- Cleaning up all offline devices that can be deleted at once.
+- Cleaning up devices automatically that have been offline for more than N days, 30 by default, which can be changed or turned off.
 
-**删掉以后**：
+All three delete the same thing by the same rules.
 
-- 这台设备再上线时，邻居事件照常把它登记进来，换一个编号，计数从 0 开始，首次见到的时间是这次上线的时间。
-- 它的 DHCPv4 租约不动。租约到期前它仍出现在列表里（来源只剩 `lease`），只是没有了记录，不能再删；租约到期后从列表里消失。确认框里会写明这一点。
-- 不影响别的东西：租约、保留地址、邻居表、连接、规则都不动。
+**A device can be deleted** when all of these hold:
 
-顺序：先删数据库里的行，再改内存和 map。删库失败时请求失败，内存和 map 不动。删的时候持有终端表的锁，再检查一次策略：检查之后、删除之前恰好有人给它设了策略，它就留下（单个删除返回 409）。检查之后终端恰好上线的，记录照样删掉，下一次邻居事件会重新登记它。
+1. It has a record: `table` is one of its sources (with the device table on, it is in the device table; with it off, in the `devices` table of the database). Devices that appear only in the neighbour table, leases or reservations have no record to delete.
+2. It is offline: `online` is false, and no neighbour table of a LAN interface has it.
+3. It has no policy: no limit and no block. A policy was set by the user and must not go along with something else; clear it first.
+4. It has no fixed IP: no DHCPv4 reservation. The user made the reservation for this machine, so its record (totals, first time seen) should stay too.
 
-### 9.2 删除一台终端的记录
+**What is deleted**: the row in the `devices` table of the database (policy, totals, first and last time seen, number). With the device table on, the device is also removed from memory and the eBPF maps are cleared as when reclaiming (section 3.2): first `terminal_ids[MAC]` is deleted, then `terminals[number]` and `terminal_stats[number]` are cleared, and the number goes to the end of the free queue. A number just deleted is therefore reused only after 16 more registrations, as with reclaiming.
+
+**Afterwards**:
+
+- When the machine comes online again, the neighbour event registers it as usual, with another number, counters from 0 and this time as the first time seen.
+- Its DHCPv4 lease is not touched. Until the lease expires the device still appears in the list (with `lease` as the only source), without a record and so without a way to delete it again; it disappears from the list when the lease expires. The confirmation says so.
+- Nothing else is affected: leases, reservations, neighbour tables, connections and rules are not touched.
+
+The order is: first the row in the database, then memory and the maps. When deleting from the database fails, the request fails and memory and maps are not touched. The deletion holds the lock of the device table and checks the policy once more: when someone set a policy just between the check and the deletion, the device stays (deleting a single one returns 409). When the device happens to come online after the check, its record is deleted all the same, and the next neighbour event registers it again.
+
+### 9.2 Deleting the record of one device
 
 `DELETE /api/devices/{mac}`
 
-`{mac}` 只接受 MAC 地址（格式同 `/api/devices/{device}/policy`）。不接受 IP 地址：离线的终端在 LAN 上没有地址，按邻居表解析不出来。
+`{mac}` accepts only a MAC address (in the formats of `/api/devices/{device}/policy`). IP addresses are not accepted: an offline device has no address on the LAN, so the neighbour table cannot resolve it.
 
-成功返回 200：
+On success it returns 200:
 
 ```json
 { "removed": ["aa:bb:cc:dd:ee:ff"], "count": 1 }
 ```
 
-| 状态 | 情况 |
+| Status | Case |
 |---|---|
-| 400 | MAC 格式不对、不是单播地址，或者给的是 IP 地址 |
-| 404 | 这台终端没有记录（不在列表里，或只来自邻居表、租约、保留地址） |
-| 409 | 终端在线；有限速或断流（先清除策略）；有固定 IP（先删保留地址）。按这个顺序检查，错误信息说明是哪一条 |
-| 423 | 只读模式 |
+| 400 | The MAC is malformed or not a unicast address, or an IP address was given |
+| 404 | There is no record of this device (it is not in the list, or comes only from the neighbour table, a lease or a reservation) |
+| 409 | The device is online; has a limit or a block (clear the policy first); has a fixed IP (delete the reservation first). Checked in this order, and the error says which |
+| 423 | Read-only mode |
 
-`/api/devices/{mac}` 只有 `DELETE`，别的方法返回 405。终端表关着时也能删：删的是数据库里的行。
+`/api/devices/{mac}` has only `DELETE`; other methods return 405. It works with the device table off too and then deletes the row in the database.
 
-### 9.3 清理离线终端
+### 9.3 Cleaning up offline devices
 
 `POST /api/devices/cleanup`
 
-请求体可以省略，或者：
+The body can be left out, or be:
 
 ```json
 { "offline_days": 7 }
 ```
 
-删掉所有能删的终端（9.1）；给了 `offline_days`（1 到 3650）时只删最后见到的时间早于这么多天以前的。0 或省略表示不看时间。“最后见到”取 `last_seen`，没有时取 `first_seen`，都没有算作很久以前。
+Deletes all devices that can be deleted (9.1); with `offline_days` (1 to 3650), only those last seen more than that many days ago. 0 or leaving it out means that the time does not matter. "Last seen" is `last_seen`, or `first_seen` when there is none, and a device with neither counts as a long time ago.
 
-返回 200 和删掉的终端：`{"removed": [...], "count": n}`，没有可删的时 `count` 为 0。`offline_days` 不是 0 到 3650 的整数、请求体不是 JSON 对象时返回 400，只读模式返回 423。
+It returns 200 and the deleted devices: `{"removed": [...], "count": n}`, with `count` 0 when there was nothing to delete. An `offline_days` that is not an integer from 0 to 3650 or a body that is not a JSON object returns 400, and read-only mode 423.
 
-列表时（9.5）同样的条件算出 `cleanup.removable`，所以页面确认框里的数量就是这次会删的数量，除非两次请求之间有终端上线、下线或改了策略。
+The list (9.5) computes `cleanup.removable` with the same conditions, so the number in the page's confirmation is the number that will be deleted, unless a device goes online or offline or changes its policy between the two requests.
 
-### 9.4 自动清理
+### 9.4 Automatic cleanup
 
-daemon 每小时检查一次：离线超过 N 天的终端，按 9.3 的规则删掉记录（与 `offline_days: N` 的 `POST /api/devices/cleanup` 相同），删了的写一行日志。
+The daemon checks every hour: the records of devices offline for more than N days are deleted by the rules of 9.3 (like `POST /api/devices/cleanup` with `offline_days: N`), with a line in the log when something was deleted.
 
-- N 默认 30，0 表示关闭，上限 3650。设置存在 core 数据库的新表 `device_settings`（`name` 主键、`value` 整数），这一项叫 `auto_cleanup_days`。没有这一行时用默认值，所以升级上来的安装默认开着、30 天。读设置出错时这一次按默认值，不缓存，下次再读。
-- 第一次在 daemon 启动 10 分钟后，之后每小时一次。不另开定时器：挂在宿主监控循环上（它本来就至少每 20 秒走一遍），到点的那一遍顺带做，所以空闲唤醒不增加，实际间隔是一小时加上最多 20 秒。启动后先等 10 分钟，是为了让邻居表和终端表在热更新、重启之后先稳定下来，不把还没来得及重新出现在邻居表里的终端当成离线。
-- 和列表一样先让内核确认 LAN 接口上过期（STALE）的邻居（第 6.4 节，进程级 30 秒最多一次），所以已经离开的终端在这一次就算离线。
-- 终端表关着时也做：删的是数据库里存着的终端。
-- 只读模式不影响它：只读模式只挡接口上的写，这是 daemon 自己按用户先前的设置做的维护。要停掉就把 N 设成 0。
-- 离线时间按墙上时钟算（`last_seen` 是 Unix 时间）。系统时钟往回拨不会多删；往前跳一大段（比如没有 RTC 的设备开机后才对时）会让终端显得离线很久。默认 30 天比这类跳变大得多；首次对时之前 daemon 刚启动，又有 10 分钟的等待。
+- N is 30 by default, 0 turns it off, and the maximum is 3650. The setting is stored in a new table `device_settings` of the core database (`name` as the primary key, `value` an integer) under the name `auto_cleanup_days`. Without that row the default is used, so upgraded installations have it on with 30 days. When the setting cannot be read, the default is used this time without caching it, and it is read again next time.
+- The first time is 10 minutes after the daemon starts, then once an hour. There is no separate timer: it hangs on the host's monitoring loop (which runs at least every 20 seconds anyway), and the round in which it is due does it along the way, so there are no more idle wakeups and the actual interval is an hour plus at most 20 seconds. The wait of 10 minutes after the start lets the neighbour and device tables settle after a hot update or restart, so that devices that have not had time to appear in the neighbour table again are not taken for offline.
+- As with the list, the kernel first confirms neighbours on the LAN interfaces that are out of date (STALE) (section 6.4, at most once in 30 seconds per process), so a device that has left counts as offline this time.
+- It also runs with the device table off and then deletes devices stored in the database.
+- Read-only mode does not affect it: that mode only blocks writes through the API, and this is maintenance the daemon does by itself, following a setting the user made earlier. Set N to 0 to stop it.
+- The time offline is measured with the wall clock (`last_seen` is Unix time). Setting the system clock back does not delete too much; a big jump forward (a machine without an RTC that sets its clock only after booting, for example) makes devices look offline for a long time. The default of 30 days is much larger than such jumps, and before the first synchronization the daemon has just started and waits for 10 minutes anyway.
 
-### 9.5 设置接口、列表字段和页面
+### 9.5 The settings endpoint, list fields and the page
 
-**设置接口**
+**The settings endpoint**
 
-- `GET /api/devices/settings`：`{"auto_cleanup_days": 30}`。
-- `PUT /api/devices/settings`：请求体 `{"auto_cleanup_days": 7}`，字段必填，0 到 3650 的整数，0 为关闭。返回保存后的值。只读模式返回 423。
+- `GET /api/devices/settings`: `{"auto_cleanup_days": 30}`.
+- `PUT /api/devices/settings`: the body is `{"auto_cleanup_days": 7}`, with the field required, an integer from 0 to 3650, and 0 for off. Returns the stored value. Read-only mode returns 423.
 
-**`GET /api/devices` 多的字段**
+**New fields of `GET /api/devices`**
 
-- 每个终端对象多一个 `removable`：按 9.1 能不能删。
-- 列表多一个对象：
+- Each device object has `removable`: whether it can be deleted by 9.1.
+- The list has one more object:
 
 ```json
 "cleanup": { "auto_cleanup_days": 30, "removable": 12 }
 ```
 
-`auto_cleanup_days` 是当前设置，`removable` 是现在能删的终端数。插件的 `devices.list` 返回同一个对象，也带这两个字段；插件不能删终端记录，也不能改设置（没有对应的宿主方法）。
+`auto_cleanup_days` is the current setting and `removable` the number of devices that can be deleted now. `devices.list` of plugins returns the same object with both fields; plugins can neither delete device records nor change the setting (there is no host method for it).
 
-**页面**
+**The page**
 
-- 行操作菜单最后一项“删除”，只在 `removable` 为 true 的行上出现，红字，和其他页面菜单里的删除一样。点了先确认：确认框写明删的是这台终端的记录（累计流量、首次和最后见到的时间），再上线会重新出现、从零计数；它有租约时加一句“DHCP 租约到期前仍会显示在列表中”。确认后 `DELETE /api/devices/{mac}`，提示“已删除 名称 的记录”，再拉一次列表。菜单收在下拉里，行高和列不变。
-- 页面标题右侧（和托管网络页的运行时工具同一个位置）放两样东西：
-  - “离线自动清理”和一个下拉框：关闭、7、14、30、60、90、180、365 天；当前值不在其中（接口设过别的天数）时把它加进去。改了立刻 `PUT /api/devices/settings`，提示新的设置；失败时提示错误并恢复原值。列表还没返回 `cleanup`（旧 daemon）时不显示。
-  - “清理离线”按钮：`cleanup.removable` 为 0 时隐藏。点了先确认，确认框写明要删几台（就是 `removable`）、哪些会保留，其中有租约的几台到期前仍会显示；确认后 `POST /api/devices/cleanup`（不带 `offline_days`），提示删了几台，再拉一次列表。
-  - 两者和标题区其他按钮一样高、一样的边框和圆角，没有额外的提示条。下拉框的悬停提示说明自动清理的规则。
-- 只读模式：菜单本来就不可用（第 8.3 节）；下拉框和按钮不可用，悬停提示“只读模式下不能修改”。
+- The last item of a row's action menu is "Delete", only in rows where `removable` is true, in red like the delete items of the other pages' menus. It asks first: the confirmation says that the record of this device is deleted (its totals and the first and last time seen), and that the device appears again and counts from zero when it comes back online; when it has a lease, a sentence says that it stays in the list until the DHCP lease expires. After the confirmation comes `DELETE /api/devices/{mac}`, a message that the record of the device was deleted, and the list is fetched again. The menu is folded into the dropdown, so the height of the rows and the columns do not change.
+- To the right of the page title (where the managed networks page has its runtime tools) there are two things:
+  - "Auto clean-up" with a dropdown: off, 7, 14, 30, 60, 90, 180 and 365 days; when the current value is none of these (another number of days was set through the API), it is added. A change sends `PUT /api/devices/settings` at once, with a message about the new setting; when it fails, the error is shown and the old value comes back. It is not shown when the list has no `cleanup` yet (an old daemon).
+  - The "Clean Up Offline" button: hidden when `cleanup.removable` is 0. It asks first: the confirmation says how many will be deleted (that is `removable`), which ones are kept, and how many of them have a lease and stay in the list until it expires. After the confirmation comes `POST /api/devices/cleanup` (without `offline_days`), a message with the number deleted, and the list is fetched again.
+  - Both have the same height, border and corners as the other buttons in the title area, without an additional note. The hint on hovering over the dropdown explains the rules of the automatic cleanup.
+- Read-only mode: the menu is disabled anyway (section 8.3); the dropdown and the button are disabled, with the hint "Read-only mode: changes are off".
 
-### 9.6 测试
+### 9.6 Tests
 
-- 单元测试（veer-app）：
-  - `a_record_is_removable_only_offline_without_a_policy_or_a_reservation`：`removable` 和拒绝的原因按 9.1 的顺序（没有记录 404，在线、有策略、有保留 409），几条同时不满足时报排在前面的那条（在线又断流的报在线）。
-  - `remove_takes_the_record_out_of_the_maps_and_the_store`：删掉后 `terminal_ids`、`terminals`、`terminal_stats` 和数据库里都没有了，编号排到空闲队列末尾；有策略的终端留下。
-  - `a_record_is_deleted_only_offline_without_a_policy_or_a_reservation`（经 HTTP 接口，测试里没有 LAN 接口，终端都离线）：有策略、有保留返回 409，只有租约的返回 404，IP 地址和组播 MAC 返回 400，`GET /api/devices/{mac}` 返回 405；`-` 分隔的大写 MAC 也能删，删掉后数据库、终端表和列表里都没有了，`cleanup.removable` 跟着变，再删返回 404。`PUT /api/devices/{mac}` 返回 405 在 `bad_requests_are_refused` 里。
-  - `cleanup_removes_offline_records_by_age`：终端表开、关两种情况；`offline_days` 只删足够旧的，省略时全删；有策略的留下；非法天数、请求体不是对象返回 400，`GET /api/devices/cleanup` 返回 405。
-  - `the_cleanup_setting_is_stored_and_checked`：默认 30；越界、小数、布尔、缺字段返回 400；保存后列表里的 `cleanup` 跟着变，新的进程从数据库读到同一个值；0 存成 0。
-  - `the_monitor_cleans_old_records_hourly_after_a_delay`：启动 10 分钟内不清理，到点清理离线超过 30 天的，有策略的留下；设成 0 后那一次不做；改成 1 天后一小时内不再做，下一次按新设置清理。
-  - 只读模式的拒绝列表加上 `DELETE /api/devices/{mac}`、`POST /api/devices/cleanup`、`PUT /api/devices/settings`；`GET /api/devices/settings` 照常。
-  - veer-store：`device_settings` 的读写和 `delete_devices`。
-- 页面单测：哪些行有“删除”（只认 `removable === true`），自动清理下拉框的选项（固定天数、接口设的别的天数、非法值）。
-- Playwright（桌面 zh-CN、移动 en-US）：菜单里“删除”只在能删的行上、在最后、是红字；取消不写；删除发出 `DELETE`、提示、其余行的行高不变；有租约的终端确认框里有租约那句；“清理离线”确认框里的数量和租约台数，发出 `POST`，清完按钮消失、下拉框还在；下拉框和按钮同高同圆角，改设置发出 `PUT`（7 天、关闭）；只读模式下两者不可用并有提示，深浅两种主题可读；别的页面不显示这两样东西；页面不横向溢出。
+- Unit tests (veer-app):
+  - `a_record_is_removable_only_offline_without_a_policy_or_a_reservation`: `removable` and the reason for a refusal in the order of 9.1 (404 without a record; 409 when online, with a policy or with a reservation); when several do not hold, the first one is reported (online and blocked is reported as online).
+  - `remove_takes_the_record_out_of_the_maps_and_the_store`: after deleting it is gone from `terminal_ids`, `terminals`, `terminal_stats` and the database, and the number is at the end of the free queue; a device with a policy stays.
+  - `a_record_is_deleted_only_offline_without_a_policy_or_a_reservation` (through the HTTP API; the test has no LAN interfaces, so all devices are offline): 409 with a policy or a reservation, 404 for one with only a lease, 400 for an IP address and a multicast MAC, 405 for `GET /api/devices/{mac}`; an upper-case MAC separated by `-` can be deleted too, after which it is gone from the database, the device table and the list, `cleanup.removable` changes accordingly, and deleting again returns 404. That `PUT /api/devices/{mac}` returns 405 is in `bad_requests_are_refused`.
+  - `cleanup_removes_offline_records_by_age`: with the device table on and off; `offline_days` deletes only those old enough, and without it all are deleted; those with a policy stay; an invalid number of days and a body that is not an object return 400, and `GET /api/devices/cleanup` returns 405.
+  - `the_cleanup_setting_is_stored_and_checked`: 30 by default; out of range, decimals, booleans and a missing field return 400; after saving, `cleanup` of the list changes accordingly and a new process reads the same value from the database; 0 is stored as 0.
+  - `the_monitor_cleans_old_records_hourly_after_a_delay`: no cleanup within 10 minutes of the start; when due, devices offline for more than 30 days are cleaned up and those with a policy stay; with 0 nothing is done that time; after changing to 1 day nothing is done within the hour, and the next time the new setting applies.
+  - The list of refusals in read-only mode now has `DELETE /api/devices/{mac}`, `POST /api/devices/cleanup` and `PUT /api/devices/settings`; `GET /api/devices/settings` works as usual.
+  - veer-store: reading and writing `device_settings`, and `delete_devices`.
+- Unit tests of the page: which rows have "Delete" (only `removable === true` counts), and the options of the automatic cleanup dropdown (the fixed numbers of days, another number set through the API, invalid values).
+- Playwright (desktop zh-CN, mobile en-US): "Delete" is in the menu only in rows that can be deleted, at the end and in red; cancelling writes nothing; deleting sends `DELETE` and shows a message, and the height of the other rows does not change; the confirmation for a device with a lease has the sentence about it; the confirmation of "Clean Up Offline" has the number and how many have a lease, sends `POST`, and afterwards the button is gone and the dropdown still there; the dropdown and the button have the same height and corners, and changing the setting sends `PUT` (7 days, off); in read-only mode both are disabled with a hint and readable in the light and the dark theme; other pages do not show the two; the page has no horizontal overflow.
+
+## 10. Names of devices
+
+### 10.1 Goal
+
+The list takes a device's name from the host name in its DHCPv4 request or from the remark of its reservation. A device with a static IP set on the device itself has neither and was listed as "Unnamed". Any device on the list can therefore be given a name on the page.
+
+- The name belongs to the MAC address. It stays when the IP address changes, and with the device table off. A phone that changes its random MAC address is a new device without a name.
+- It is only for display: `hostname` keeps what the device said, and local names in DNS still come from the leases.
+- It is stored apart from the record (the table `device_names`: `mac`, `name`). Deleting the record of a device (section 9) keeps the name, which is back when the device is. Backups have it.
+- The daemon does not look for names on the LAN by itself (mDNS, NetBIOS, LLMNR). That needs a listener that runs while nobody looks at the page, reaches only devices on the same link, and anyone on the LAN can answer with any name.
+
+### 10.2 The API
+
+- `PUT /api/devices/{mac}/name` with `{"name": "NAS"}`: at most 64 characters, without control characters; spaces around it are removed, and an empty name takes the given one back. It returns the object of the device. Only a MAC address is accepted; a device that is not on the list returns 404. Read-only mode returns 423.
+- Each device object of `GET /api/devices` and `devices.list` has `name`, an empty string when none was given. Plugins cannot set it.
+
+### 10.3 The page
+
+- "Rename" is the first item of every row's action menu. The dialog shows the MAC and the address, the name given so far, and as a placeholder the name the list would use without it.
+- The first column shows the given name; the host name is in the hint on hovering over it. Search finds both, and sorting by device, confirmations and messages use the name shown.
+
+### 10.4 Tests
+
+- veer-store: reading, writing and removing names; both stores give the same answers.
+- API: with the table on and off; a device with only a lease or a reservation; a name survives deleting the record; length, control characters, IP address, unknown device, read-only mode.
+- Page (unit and Playwright, desktop zh-CN and mobile en-US): the order of the names, search, the dialog with the keyboard, an error from the API, taking a name back.

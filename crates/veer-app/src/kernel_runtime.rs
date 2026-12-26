@@ -12,7 +12,7 @@
 //! [`crate::kernel_runtime_linux`]; on other systems
 //! [`new_kernel_rule_runtime`] returns [`UnavailableKernelRuleRuntime`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 
@@ -28,6 +28,8 @@ pub fn default_kernel_engine_order() -> GoSlice<String> {
     GoSlice::from_vec(vec![KERNEL_ENGINE_TC.to_string()])
 }
 
+/// The configured engines in order, known ones once each; xdp only in a
+/// build with the `xdp` feature (config_check warns about the rest).
 pub fn normalize_kernel_engine_order(values: &[String]) -> GoSlice<String> {
     if values.is_empty() {
         return default_kernel_engine_order();
@@ -35,7 +37,7 @@ pub fn normalize_kernel_engine_order(values: &[String]) -> GoSlice<String> {
     let mut out: Vec<String> = Vec::with_capacity(values.len());
     for raw in values {
         let name = crate::config::go_trim_space(raw).to_lowercase();
-        if (name == KERNEL_ENGINE_XDP || name == KERNEL_ENGINE_TC) && !out.contains(&name) {
+        if (name == KERNEL_ENGINE_TC || (name == KERNEL_ENGINE_XDP && crate::edition::XDP)) && !out.contains(&name) {
             out.push(name);
         }
     }
@@ -158,6 +160,34 @@ pub struct BridgeFdbEntry {
     pub forwards: bool,
 }
 
+/// Where the plugin hooks that name their interfaces run (not in Go).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginHookLinks {
+    /// Every interface the running plugins' hooks name.
+    pub names: BTreeSet<String>,
+    /// Those that exist without the hook, by name with their ifindex: the
+    /// interface was made again, or came after the hook was attached.
+    pub unhooked: BTreeMap<String, i64>,
+}
+
+impl PluginHookLinks {
+    /// Takes in one hook: the interfaces it names and whether it runs on an
+    /// ifindex. `resolve` is the ifindex of a name, None without the link.
+    pub fn add(&mut self, names: &[String], runs_on: impl Fn(i64) -> bool, resolve: impl Fn(&str) -> Option<i64>) {
+        for name in names {
+            self.names.insert(name.clone());
+            if let Some(index) = resolve(name).filter(|index| !runs_on(*index)) {
+                self.unhooked.insert(name.clone(), index);
+            }
+        }
+    }
+
+    pub fn merge(&mut self, other: PluginHookLinks) {
+        self.names.extend(other.names);
+        self.unhooked.extend(other.unhooked);
+    }
+}
+
 /// Go `kernelRuleRuntime`, with the optional interfaces Go finds by type
 /// assertion as `as_*` accessors.
 pub trait KernelRuleRuntime: Send + Sync {
@@ -181,6 +211,22 @@ pub trait KernelRuleRuntime: Send + Sync {
     /// `parent` is its parent handle (`TC_H_ROOT` for the link's root). The
     /// netlink monitor calls it for every qdisc event, like `note_bridge_fdb`.
     fn note_bridge_qdisc(&self, _link_index: i32, _parent: u32) {}
+    /// Not in Go: the interfaces the forwarding programs are attached to.
+    fn forwarding_link_indexes(&self) -> Vec<i64> {
+        Vec::new()
+    }
+    /// Not in Go: where the plugin hooks run, looked up now (netlink). It
+    /// may wait for a reconcile.
+    fn plugin_hook_links(&self) -> PluginHookLinks {
+        PluginHookLinks::default()
+    }
+    /// Not in Go: no plugin of the catalog has a hook that would run here,
+    /// so there is no interface to wait for either.
+    fn forget_waiting_plugin_hooks(&self) {}
+    /// Not in Go: a link's root qdisc, or a filter on one, was added,
+    /// changed or deleted, so a shaper may have started or stopped telling
+    /// LAN hosts apart (crate::lan_sender_mark_linux).
+    fn note_shaper_classifiers(&self) {}
     /// Not in Go: the live flows by terminal-table index (flows that count
     /// toward the rules' live connections and carry a terminal), read from
     /// the flow maps on demand (docs/DEVICES.md 7.4). None when the engine
@@ -294,6 +340,17 @@ pub trait KernelRuleRuntime: Send + Sync {
     /// first packet meets them.
     #[cfg(target_os = "linux")]
     fn set_device_table_hook(&self, _hook: DeviceTableHook) {}
+    /// The IPv6 addresses or routes of this host changed: what the terminal
+    /// table takes for local traffic may be another
+    /// (crate::kernel_device_v6_linux). It reads the routes and blocks, for
+    /// the time of a reconcile too.
+    #[cfg(target_os = "linux")]
+    fn refresh_device_nets_v6(&self) {}
+    /// Puts back the devices' IPv6 programs that lost their place, which the
+    /// engine's own attachment health does not cover: without them only
+    /// what the terminal table does for IPv6 stands still.
+    #[cfg(target_os = "linux")]
+    fn repair_device_v6(&self) {}
     /// `rt.(pluginEBPFStateMigrationRuntime)` (plugin_state_map_migration_linux.go):
     /// the TC engine.
     fn as_plugin_ebpf_state_migration_runtime(&self) -> Option<&dyn crate::plugin_state_map_migration::PluginEBPFStateMigrationRuntime> {
@@ -574,7 +631,9 @@ mod tests {
             normalize_kernel_engine_order(&values.iter().map(|s| s.to_string()).collect::<Vec<_>>()).iter().cloned().collect()
         };
         assert_eq!(order(&[]), vec!["tc"]);
-        assert_eq!(order(&[" XDP ", "tc", "xdp", "bogus"]), vec!["xdp", "tc"]);
+        let xdp_tc: &[&str] = if crate::edition::XDP { &["xdp", "tc"] } else { &["tc"] };
+        assert_eq!(order(&[" XDP ", "tc", "xdp", "bogus"]), xdp_tc);
         assert_eq!(order(&["bogus"]), vec!["tc"]);
+        assert_eq!(order(&["xdp"]), if crate::edition::XDP { vec!["xdp"] } else { vec!["tc"] });
     }
 }

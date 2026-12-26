@@ -530,6 +530,7 @@ fn os_error_text(line: &str) -> bool {
     ["no such file", "permission denied", "is a directory", "not a directory", "too many levels", "lstat ", "openat ", "readlink "].iter().any(|needle| line.contains(needle))
 }
 
+#[cfg_attr(not(feature = "plugin-host"), ignore = "loads plugins from a directory")]
 #[test]
 fn plugin_catalog_matches_go() {
     let mut cases: GoSlice<Case> = GoSlice::default();

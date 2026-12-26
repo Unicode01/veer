@@ -369,13 +369,21 @@ fn socket_filters_match_go() {
     ];
     let mut programs = HashMap::new();
     for (name, insts) in cases {
-        assert_eq!(assemble_filter(&insts).unwrap(), raw_filter(&filters[name]), "filter {name}");
+        // Go's filters do not look at the VLAN tag.
+        let vlan_check = if ["empty", "word"].contains(&name) { 0 } else { 3 };
+        assert_eq!(assemble_filter(&insts).unwrap()[vlan_check..], raw_filter(&filters[name]), "filter {name}");
         programs.insert(name, insts);
     }
     for file in ["dhcpv4.json", "dhcpv6.json"] {
         for run in load(file)["filter_runs"].as_array().unwrap() {
             let program = &programs[s(&run["filter"]).as_str()];
-            assert_eq!(i64::from(run_filter(program, &unhex(&s(&run["frame"])))), int(&run["result"]), "{run}");
+            let frame = unhex(&s(&run["frame"]));
+            assert_eq!(i64::from(run_filter(program, &frame)), int(&run["result"]), "{run}");
+            if ["dhcpv4", "dhcpv6", "router_solicitation"].contains(&s(&run["filter"]).as_str()) {
+                // Priority 5 of no VLAN, and VLAN 20.
+                assert_eq!(i64::from(run_filter_tagged(program, 5 << 13, &frame)), int(&run["result"]), "{run}");
+                assert_eq!(run_filter_tagged(program, 5 << 13 | 20, &frame), 0, "{run}");
+            }
         }
     }
     for case in load("ra.json")["router_solicitation"].as_array().unwrap() {
@@ -554,6 +562,8 @@ fn ra_state(v: &Value) -> IPv6RouterAdvertisementState {
             prefix_lifetimes: lifetimes,
         },
         deprecated: strings(&v["deprecated"]),
+        retired_dns_servers: Vec::new(),
+        last: false,
         now: ra_now(),
     }
 }

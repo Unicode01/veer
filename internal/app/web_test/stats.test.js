@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const domStub = require('./dom_stub.js');
 const vm = require('node:vm');
 
 function makeNode(tagName, opts = {}) {
@@ -218,6 +219,7 @@ function createHarness() {
   };
 
   const app = {
+    ...domStub,
     state: {
       kernelRuntime: { data: null },
       kernelRuntimeDismissedNotes: {},
@@ -239,6 +241,16 @@ function createHarness() {
         if (!Object.prototype.hasOwnProperty.call(params, name)) return '';
         return params[name] == null ? '' : String(params[name]);
       });
+    },
+    updateEmptyState(node, options) {
+      node.textContent = options.message || '';
+      node.style.display = 'block';
+    },
+    hideEmptyState(node) {
+      node.style.display = 'none';
+    },
+    noteListLoad() {
+      return false;
     },
     translateRuntimeReason(value) {
       return String(value || '').trim();
@@ -787,6 +799,29 @@ test('the kernel assignments card shows kernel memory and marks an estimate', ()
   assert.ok(!text.includes('kernel.memory') && !text.includes('kernel.cpu'), text);
 });
 
+test('the status and kernel assignments cards end in a foot that holds the detail button', () => {
+  const { app } = createHarness();
+  const triggerOf = (card) => {
+    const foot = card.childNodes[card.childNodes.length - 1];
+    assert.equal(foot.className, 'kernel-runtime-card-foot');
+    assert.equal(new Set(foot.childNodes).size, 1);
+    return String(foot.childNodes[0].className);
+  };
+  app.state.kernelRuntime.data = Object.assign(baseRuntimeData(), { kernel_capabilities: { tc: { available: true } } });
+  app.applyKernelMemory(kernelMemoryData());
+  app.renderKernelRuntime();
+  const cards = app.el.kernelRuntimeSummary.childNodes;
+  assert.ok(triggerOf(cards[0]).includes('kernel-runtime-status-trigger'));
+  assert.ok(triggerOf(cards[1]).includes('kernel-memory-trigger'));
+  const feet = () => collectNodes(app.el.kernelRuntimeSummary, (node) => node.className === 'kernel-runtime-card-foot').length;
+  assert.equal(feet(), 2, 'cards without a detail button have no foot');
+
+  // Without memory data there is no button, so no empty foot either.
+  app.applyKernelMemory({});
+  app.renderKernelRuntime();
+  assert.equal(feet(), 1);
+});
+
 test('the memory panel lists the largest maps and folds the rest', () => {
   const { app } = createHarness();
   app.popoverSection = (opts) => makeNode('section', { className: opts.className, text: opts.title + (opts.summary ? ' ' + opts.summary : ''), children: opts.children, attrs: opts.open ? { open: true } : {} });
@@ -803,6 +838,12 @@ test('the memory panel lists the largest maps and folds the rest', () => {
   assert.ok(rest.textContent.includes('3 · '), rest.textContent);
   assert.ok(!Object.prototype.hasOwnProperty.call(rest.attributes, 'open'), 'the rest starts folded');
   assert.ok(collectText(sections[0]).includes('kernel.memory.accuracyFootprint'), collectText(sections[0]));
+
+  // Why there is no CPU line is told here, and only when the kernel does not count.
+  const cpuRow = (memory) => app.kernelMemoryPanelSections(memory)[0].childNodes[0].childNodes.map((row) => row.textContent).filter((row) => row.includes('kernel.cpu'));
+  assert.deepEqual(cpuRow(kernelMemoryData()), ['kernel.cpu.label | kernel.cpu.notCounted | kernel.cpu.off']);
+  assert.deepEqual(cpuRow(kernelMemoryData({ cpu: { bpf_stats_enabled: true, run_time_ns: 1, run_count: 1, sampled_at_ns: 1 } })), []);
+  assert.deepEqual(cpuRow(kernelMemoryData({ cpu: undefined })), []);
 });
 
 test('the CPU line follows the kernel statistic and two samples', () => {
@@ -810,12 +851,13 @@ test('the CPU line follows the kernel statistic and two samples', () => {
   app.state.kernelRuntime.data = baseRuntimeData();
   app.applyKernelMemory(kernelMemoryData());
   app.renderKernelRuntime();
-  assert.ok(collectText(activeKernelCard(app)).includes('kernel.cpu.off'));
+  let text = collectText(activeKernelCard(app));
+  assert.ok(text.includes('kernel.memory.summary') && !text.includes('kernel.cpu'), 'no CPU line while the kernel does not count: ' + text);
 
   // The first sample with the statistic on: the average since it was switched on.
   app.applyKernelMemory(kernelMemoryData({ cpu: { bpf_stats_enabled: true, run_time_ns: 2000000, run_count: 10000, sampled_at_ns: 1000000000 } }));
   app.renderKernelRuntime();
-  let text = collectText(activeKernelCard(app));
+  text = collectText(activeKernelCard(app));
   assert.ok(text.includes('kernel.cpu.average') && !text.includes('kernel.cpu.off'), text);
 
   // The next sample 5 s later: share of one CPU and runs per second.
@@ -835,6 +877,69 @@ test('the CPU line follows the kernel statistic and two samples', () => {
 
   assert.equal(app.kernelMemoryCpuRate(null, { bpf_stats_enabled: true }), null);
   assert.equal(app.kernelMemoryCpuRate({ bpf_stats_enabled: true, sampled_at_ns: 5 }, { bpf_stats_enabled: true, sampled_at_ns: 5 }), null);
+});
+
+test('egress targets of plugins are rows of the egress NAT statistics with their own connections', async () => {
+  const { app } = createHarness();
+  const t = app.t;
+  app.t = (key, params) => (key === 'stats.egressNATs.id.target.title' ? 'target ' + params.id + ' of ' + params.plugin : t(key, params));
+  Object.assign(app.el, { egressNATStatsBody: makeNode('tbody'), noEgressNATStats: makeNode('p') });
+  ['ruleStats', 'siteStats', 'rangeStats', 'egressNATStats'].forEach((key) => { app.state[key] = { data: [], page: 1, pageSize: 20 }; });
+  ['renderRuleStatsTable', 'renderSiteStatsTable', 'renderRangeStatsTable'].forEach((name) => { app[name] = () => {}; });
+  Object.assign(app, {
+    updateSortIndicators() {},
+    renderPagination() {},
+    hideEmptyState() {},
+    noteListLoad: () => false,
+    formatSpeed: (value) => value + '/s',
+    formatEgressNATStatsChildScope: () => 'any child',
+    formatEgressNATNatType: (value) => value || 'symmetric'
+  });
+  const targetID = 0xffff0000 + 64001;
+  app.apiCall = async (method, url) => (url === '/api/stats/current-conns'
+    ? { egress_nats: [{ egress_nat_id: -5, current_conns: 1 }, { egress_nat_id: targetID, current_conns: 6, egress_id: 64001 }] }
+    : {
+      page: 1, page_size: 20, total: 2, items: [
+        { egress_nat_id: -5, parent_interface: 'vmbr1', out_interface: 'eno1', protocol: 'tcp+udp', nat_type: 'symmetric', total_conns: 4 },
+        {
+          egress_nat_id: targetID, egress_id: 64001, plugin_id: 'vpn_core', remark: 'VPN hk', parent_interface: '', child_interface: '',
+          out_interface: 'veervpn1', out_source_ip: '', protocol: '', nat_type: '', total_conns: 11, speed_in: 100, speed_out: 200, bytes_in: 3000, bytes_out: 4000
+        }
+      ]
+    });
+  await app.loadEgressNATStats();
+  await app.loadCurrentConns();
+  const rows = app.el.egressNATStatsBody.childNodes;
+  assert.equal(rows.length, 2);
+  const cells = (row) => row.childNodes.map((cell) => collectText(cell));
+  assert.deepEqual(cells(rows[1]), ['vpn_core', '-', '-', 'veervpn1', '-', '-', '-', '6', '11', '100/s', '200/s', '3000', '4000']);
+  assert.equal(rows[1].childNodes[0].childNodes[0].title, 'target 64001 of vpn_core · VPN hk');
+  // A plain Egress NAT keeps its own columns.
+  assert.deepEqual(cells(rows[0]).slice(0, 8), ['stats.egressNATs.id.auto', 'vmbr1', 'any child', 'eno1', '-', 'TCP/UDP', 'symmetric', '1']);
+});
+
+test('a late answer does not undo the page, size or order chosen in the meantime', async () => {
+  const { app } = createHarness();
+  Object.assign(app, { noteListLoad: () => false });
+  ['renderRuleStatsTable', 'renderRangeStatsTable', 'renderEgressNATStatsTable'].forEach((name) => { app[name] = () => {}; });
+  for (const [table, load] of [['ruleStats', 'loadRuleStats'], ['rangeStats', 'loadRangeStats'], ['egressNATStats', 'loadEgressNATStats']]) {
+    for (const choice of [{ pageSize: 50, page: 1 }, { page: 3 }, { sortKey: 'total_conns', sortAsc: false }]) {
+      const st = app.state[table] = { data: ['old'], total: 1, page: 2, pageSize: 20 };
+      let answer;
+      app.apiCall = () => new Promise((resolve) => { answer = resolve; });
+      const late = app[load]();
+      Object.assign(st, choice);
+      const chosen = JSON.stringify(st);
+      answer({ page: 2, page_size: 20, total: 60, items: [{ remark: 'late' }] });
+      await late;
+      assert.equal(JSON.stringify(st), chosen, table);
+
+      const own = app[load]();
+      answer({ page: 1, page_size: st.pageSize, total: 60, items: [{ remark: 'own' }] });
+      await own;
+      assert.deepEqual([st.total, st.page, st.data.length, st.data[0].remark], [60, 1, 1, 'own'], table);
+    }
+  }
 });
 
 test('the memory view is only fetched for the diagnostics page', async () => {

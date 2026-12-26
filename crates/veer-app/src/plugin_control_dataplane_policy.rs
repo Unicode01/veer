@@ -1,5 +1,6 @@
 //! The plugin host's `dataplane` API: `dataplane.flows.evict`,
-//! `dataplane.accounting.read` and `dataplane.egressTargets.list`
+//! `dataplane.accounting.read`, `dataplane.latency.read` and
+//! `dataplane.egressTargets.list`
 //! (crate::dataplane_policy, docs/PLUGIN.md).
 
 use std::sync::Arc;
@@ -64,15 +65,31 @@ impl PluginControlHost {
         }
     }
 
-    /// `dataplane.egressTargets.list()`: the egress targets and their state.
-    pub fn dataplane_egress_targets_list(&self, _call: &FunctionCall) -> HostResult<Value> {
-        const API: &str = "dataplane.egressTargets.list";
+    /// Reading about the exits takes either permission of a plugin that
+    /// works with them.
+    fn require_exit_read_permission(&self) -> HostResult<()> {
         let plugin = self.plugin();
         let permission = [PLUGIN_PERMISSION_FLOW_EVICT, PLUGIN_PERMISSION_ACCOUNTING_READ]
             .into_iter()
             .find(|permission| crate::plugin_manifest::pending::plugin_control_has_permission(&plugin, permission))
             .unwrap_or(PLUGIN_PERMISSION_FLOW_EVICT);
-        self.require_permission(permission)?;
+        self.require_permission(permission)
+    }
+
+    /// `dataplane.latency.read()`: the handshake times of each exit.
+    pub fn dataplane_latency_read(&self, _call: &FunctionCall) -> HostResult<Value> {
+        const API: &str = "dataplane.latency.read";
+        self.require_exit_read_permission()?;
+        match self.dataplane_policy_controller(API)?.read_tcp_latency() {
+            Ok(view) => host_value(&view),
+            Err(err) => Err(hv::Exception::new(format!("{API}: {err:#}"))),
+        }
+    }
+
+    /// `dataplane.egressTargets.list()`: the egress targets and their state.
+    pub fn dataplane_egress_targets_list(&self, _call: &FunctionCall) -> HostResult<Value> {
+        const API: &str = "dataplane.egressTargets.list";
+        self.require_exit_read_permission()?;
         let controller = self.dataplane_policy_controller(API)?;
         host_value(&serde_json::Value::Array(controller.egress_targets()))
     }

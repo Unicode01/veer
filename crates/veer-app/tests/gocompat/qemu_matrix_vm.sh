@@ -198,7 +198,7 @@ kernel_load() {
 
 qemu() {
 	cd "$T" && env TMPDIR="$W/tmp" python3 scripts/verify-qemu-platform.py "$1" --binary "$B/veer" \
-		--test-binary "$B/veer-app-plain" --driver "$B/driver.test" --cache "$C/images" --output "$L/platform-vm-$1"
+		--test-binary "$B/veer-app-plain" --cache "$C/images" --output "$L/platform-vm-$1"
 }
 
 kmod_phase() {

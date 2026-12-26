@@ -129,7 +129,7 @@
       noRangeStats: $('noRangeStats'),
       egressNATStatsBody: $('egressNATStatsBody'),
       noEgressNATStats: $('noEgressNATStats'),
-      refreshCurrentConnsBtns: Array.from(document.querySelectorAll('.refresh-current-conns-btn')),
+      refreshCurrentConnsBtn: $('refreshCurrentConnsBtn'),
 
       masterVersion: $('masterVersion')
     },
@@ -402,53 +402,13 @@
     );
   };
 
-	app.getPluginAdminToken = function getPluginAdminToken() {
-		try {
-			return sessionStorage.getItem('veer_plugin_admin_token') || '';
-		} catch (_) {
-			return '';
-		}
-	};
-	app.setPluginAdminToken = function setPluginAdminToken(token) {
-		try {
-			const value = String(token || '').trim();
-			if (value) sessionStorage.setItem('veer_plugin_admin_token', value);
-			else sessionStorage.removeItem('veer_plugin_admin_token');
-		} catch (_) {}
-	};
-	app.clearPluginAdminToken = function clearPluginAdminToken() {
-		app.setPluginAdminToken('');
-	};
-	app.pluginAdminAPICall = async function pluginAdminAPICall(method, path, body) {
-		const headers = { 'Content-Type': 'application/json' };
-		const adminToken = app.getPluginAdminToken();
-		if (adminToken) headers['X-Veer-Plugin-Admin'] = adminToken;
-		const opts = { method, headers };
-		if (body !== undefined && body !== null) opts.body = JSON.stringify(body);
-		const resp = await app.authFetch(path, opts);
-		const payload = await resp.json().catch(() => ({ error: resp.statusText }));
-		if (!resp.ok) {
-			const error = new Error(payload.error || resp.statusText);
-			error.payload = payload;
-			error.status = resp.status;
-			throw error;
-		}
-		return payload;
-	};
-
-  // apiCall sends a JSON request with the session (see auth.js). GET requests
-  // made by the auto refresh are marked as background polls, which do not
-  // keep an idle session alive.
-  app.apiCall = async function apiCall(method, path, body) {
-    const pollContext = String(method || '').toUpperCase() === 'GET'
-      ? app.state.pollRequestContext || null
-      : null;
+  async function requestJSON(method, path, body, background) {
     const opts = {
       method,
       headers: { 'Content-Type': 'application/json' }
     };
     if (body) opts.body = JSON.stringify(body);
-    const resp = await app.authFetch(path, opts, { background: !!pollContext });
+    const resp = await app.authFetch(path, opts, { background });
     if (!resp.ok) {
       const err = await resp.json().catch(() => ({ error: resp.statusText }));
       const error = new Error(err.error || resp.statusText);
@@ -456,11 +416,35 @@
       error.status = resp.status;
       throw error;
     }
-    const payload = await resp.json();
-    if (pollContext && typeof app.awaitAutoRefreshResume === 'function') {
-      await app.awaitAutoRefreshResume(pollContext);
+    return resp.json();
+  }
+
+  // Writes that ended, well or not. The answer to a poll sent before one may
+  // be from before it, and would put the old values back on the page.
+  let endedWrites = 0;
+
+  // apiCall sends a JSON request with the session (see auth.js). GET requests
+  // made by the auto refresh, and what a caller says works in the background,
+  // are marked as background polls, which do not keep an idle session alive.
+  app.apiCall = async function apiCall(method, path, body, options) {
+    const reads = String(method || '').toUpperCase() === 'GET';
+    const background = !!(options && options.background);
+    const pollContext = reads ? app.state.pollRequestContext || null : null;
+    if (!pollContext) {
+      try {
+        return await requestJSON(method, path, body, background);
+      } finally {
+        // What a page sends by itself only asks something.
+        if (!reads && !background) endedWrites += 1;
+      }
     }
-    return payload;
+    for (;;) {
+      const before = endedWrites;
+      const payload = await requestJSON(method, path, body, true);
+      if (typeof app.awaitAutoRefreshResume === 'function') await app.awaitAutoRefreshResume(pollContext);
+      // A stopped refresh still draws its answer, but signed out nobody asks.
+      if (endedWrites === before || (pollContext.cancelled && !app.isAuthenticated())) return payload;
+    }
   };
 
   app.compareValues = function compareValues(a, b) {
@@ -480,11 +464,13 @@
     return out;
   };
 
+  // Ascending, descending, then the table's own order: defaultSort, a column
+  // that shows it like any other, or the order the list came in.
   app.toggleSort = function toggleSort(st, key) {
     if (st.sortKey === key) {
       if (st.sortAsc) st.sortAsc = false;
       else {
-        st.sortKey = '';
+        st.sortKey = st.defaultSort || '';
         st.sortAsc = true;
       }
     } else {
@@ -495,9 +481,12 @@
 
   app.updateSortIndicators = function updateSortIndicators(tableId, st) {
     document.querySelectorAll('#' + tableId + ' thead th.sortable').forEach((th) => {
-      th.classList.remove('sort-asc', 'sort-desc', 'tag-filtered');
-      if (th.dataset.sort === st.sortKey) th.classList.add(st.sortAsc ? 'sort-asc' : 'sort-desc');
-      if (th.dataset.sort === 'tag' && st.filterTag) th.classList.add('tag-filtered');
+      const sorted = th.dataset.sort === st.sortKey;
+      th.classList.toggle('sort-asc', sorted && !!st.sortAsc);
+      th.classList.toggle('sort-desc', sorted && !st.sortAsc);
+      th.classList.toggle('tag-filtered', th.dataset.sort === 'tag' && !!st.filterTag);
+      th.tabIndex = 0;
+      th.setAttribute('aria-sort', !sorted ? 'none' : st.sortAsc ? 'ascending' : 'descending');
     });
   };
 
@@ -608,6 +597,12 @@
     return list.find((iface) => iface && (iface.name === target || app.interfaceOptionLabel(iface) === target)) || null;
   };
 
+  // What stands in the field for an interface. With plainName the field holds a
+  // name to edit, and the rest of the label would become part of it.
+  function pickerText(iface, options) {
+    return options.plainName ? iface.name : app.interfaceOptionLabel(iface);
+  }
+
   app.getInterfacePickerItems = function getInterfacePickerItems(hiddenEl, options) {
     const opts = options || {};
     const baseItems = Array.isArray(opts.items)
@@ -642,7 +637,7 @@
     }
     const items = app.getInterfacePickerItems(hiddenEl, opts);
     const iface = app.findInterfaceByName(normalized, items) || app.findInterfaceByName(normalized);
-    pickerEl.value = iface ? app.interfaceOptionLabel(iface) : normalized;
+    pickerEl.value = iface ? pickerText(iface, opts) : normalized;
     return iface || null;
   };
 
@@ -659,26 +654,33 @@
     const exact = app.findInterfaceByDisplayText(text, items) || app.findInterfaceByDisplayText(text);
     if (exact) {
       hiddenEl.value = exact.name;
-      if (pickerEl && opts.commitLabel !== false) pickerEl.value = app.interfaceOptionLabel(exact);
+      if (pickerEl && opts.commitLabel !== false) pickerEl.value = pickerText(exact, opts);
       return { value: exact.name, item: exact, items: items, text: text };
     }
+
+    // The entry names an interface the host does not have now. Untouched, it
+    // is not a search for another one with a similar name.
+    if (text === hiddenEl.value) return { value: text, item: null, items: items, text: text };
 
     const matches = app.filterInterfaceItems(items, text);
     if (matches.length === 1) {
       hiddenEl.value = matches[0].name;
-      if (pickerEl && opts.commitLabel) pickerEl.value = app.interfaceOptionLabel(matches[0]);
+      if (pickerEl && opts.commitLabel) pickerEl.value = pickerText(matches[0], opts);
       return { value: matches[0].name, item: matches[0], items: items, text: text, matches: matches };
     }
 
     hiddenEl.value = '';
+    if (pickerEl) pickerEl.dataset.unmatched = text;
     return { value: '', item: null, items: items, text: text, matches: matches };
   };
 
+  // Also asked for the preview after every letter, so it leaves the text in the
+  // field alone: "br-lan" may still become "br-lan2".
   app.getInterfaceSubmissionValue = function getInterfaceSubmissionValue(hiddenEl, pickerEl, options) {
     const currentValue = hiddenEl ? String(hiddenEl.value || '').trim() : '';
     const currentText = String(pickerEl && pickerEl.value || '').trim();
     if (!currentText) return currentValue;
-    const result = app.syncInterfacePickerSelection(hiddenEl, pickerEl, Object.assign({}, options || {}, { commitLabel: true }));
+    const result = app.syncInterfacePickerSelection(hiddenEl, pickerEl, Object.assign({}, options || {}, { commitLabel: false }));
     if (result && result.value) return result.value;
     return currentText;
   };
@@ -690,7 +692,7 @@
       app.clearNode(listEl);
       items.forEach((iface) => {
         const opt = document.createElement('option');
-        opt.value = app.interfaceOptionLabel(iface);
+        opt.value = pickerText(iface, opts);
         opt.label = iface.name;
         listEl.appendChild(opt);
       });
@@ -706,11 +708,17 @@
     }
     const currentValue = hiddenEl ? String(hiddenEl.value || '').trim() : '';
     const currentInItems = currentValue ? app.findInterfaceByName(currentValue, items) : null;
+    // Typing into the field also brings its list up to date; the text stays
+    // as typed, whatever interface it matches so far.
+    const textEl = pickerEl === document.activeElement ? null : pickerEl;
     if (currentValue && (opts.preserveSelected || currentInItems)) {
-      app.setInterfacePickerValue(hiddenEl, pickerEl, currentValue, opts);
+      app.setInterfacePickerValue(hiddenEl, textEl, currentValue, opts);
     } else {
       if (hiddenEl && currentValue && !opts.preserveSelected) hiddenEl.value = '';
-      if (pickerEl && !opts.preserveText) pickerEl.value = '';
+      // A name that is no interface stays to be corrected: without it the
+      // entry would be for all of them.
+      const typed = textEl && !currentValue && textEl.value !== '' && textEl.value.trim() === textEl.dataset.unmatched;
+      if (textEl && !opts.preserveText && !typed) textEl.value = '';
     }
     return items;
   };
@@ -872,6 +880,7 @@
       const resp = await app.apiCall('GET', '/api/host-network');
       app.hostNetworkInterfaces = Array.isArray(resp && resp.interfaces) ? resp.interfaces : [];
       app.hostSummary = resp && resp.host || null;
+      app.hostAnswered = true;
       if (typeof app.updateDocumentTitle === 'function') app.updateDocumentTitle();
       if (typeof app.refreshManagedNetworkInterfaceSelectors === 'function') {
         app.refreshManagedNetworkInterfaceSelectors({ preservePrefix: true });
@@ -880,6 +889,7 @@
         app.refreshIPv6AssignmentInterfaceSelectors({ preservePrefix: true });
       }
     } catch (e) {
+      app.hostAnswered = false;
       if (e.message !== 'unauthorized') console.error('load host network:', e);
     }
   };
@@ -924,7 +934,7 @@
         app.populateSourceIPSelect(el.egressNATOutInterface, el.egressNATOutSourceIP, el.egressNATOutSourceIP.value);
       }
       if (typeof app.populateEgressNATInterfaceSelectors === 'function') {
-        app.populateEgressNATInterfaceSelectors();
+        app.populateEgressNATInterfaceSelectors({ preserveOutSelection: true });
       }
       app.updateRuleTransparentWarning();
       app.updateSiteTransparentWarning();

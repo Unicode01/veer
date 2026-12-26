@@ -2,16 +2,15 @@
   const app = window.VeerApp;
   if (!app) return;
 
-  app.pluginRemoteInstallEnabled = function pluginRemoteInstallEnabled() {
-    const runtime = app.state.plugins && app.state.plugins.catalog && app.state.plugins.catalog.runtime;
-    return !!(runtime && runtime.remote_install_enabled === true);
-  };
-
   const pluginUIRPCMaxInflight = 32;
   const pluginUIRPCMaxPayloadBytes = 2 * 1024 * 1024;
   const pluginUIRPCMaxPendingBytes = 4 * 1024 * 1024;
   const pluginUIRPCRateWindowMs = 10 * 1000;
   const pluginUIRPCRateLimit = 120;
+  // What a page asks this soon after input, after it was opened or after one
+  // of its changes was answered belongs to that; later requests without new
+  // input are the page's own refresh.
+  const pluginUIActivityMs = 10 * 1000;
   const pluginUIAssetTextMaxBytes = 1024 * 1024;
   const pluginUIAssetDataMaxBytes = 4 * 1024 * 1024;
   const pluginFrameRPCStates = new WeakMap();
@@ -323,7 +322,7 @@
         className: 'plugin-detail-header',
         title: item.name || item.id || app.t('plugins.details'),
         meta: meta || app.t('common.dash'),
-        aside: [pluginStabilityBadgeNode(item), app.createStatusBadgeNode(info, '')].filter(Boolean),
+        aside: [app.createStatusBadgeNode(info, ''), pluginStabilityBadgeNode(item)].filter(Boolean),
         actions: manageButton,
         closeClassName: 'plugin-detail-close',
         onClose: () => hidePluginPopover({ restoreFocus: true })
@@ -1026,20 +1025,19 @@
         segment.apply ? 'is-apply' : '',
         segment.error ? 'is-error' : ''
       ].filter(Boolean).join(' ');
-      const button = app.createNode('button', {
+      return app.createNode('button', {
         className: classes,
         text: segment.text || app.t('common.dash'),
         title: segment.detailTitle || segment.title || segment.text || '',
-        attrs: { type: 'button', 'aria-expanded': 'false' }
+        attrs: { type: 'button', 'aria-expanded': 'false' },
+        on: {
+          click: (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            togglePluginLinkPopover(e.currentTarget, row, segment, index);
+          }
+        }
       });
-      if (button && typeof button.addEventListener === 'function') {
-        button.addEventListener('click', (e) => {
-          if (e && typeof e.preventDefault === 'function') e.preventDefault();
-          if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
-          togglePluginLinkPopover(button, row, segment, index);
-        });
-      }
-      return button;
     };
     const rowNode = (row) => {
       return app.createNode('div', {
@@ -1100,8 +1098,7 @@
       return;
     }
     if (current) {
-      if (current.parentNode && typeof current.parentNode.replaceChild === 'function') current.parentNode.replaceChild(next, current);
-      else if (typeof current.replaceWith === 'function') current.replaceWith(next);
+      app.patchChildren(current, Array.from(next.childNodes));
       return;
     }
     const pageSection = panel.querySelector ? panel.querySelector('.plugin-page-section') : null;
@@ -1111,6 +1108,18 @@
     } else {
       panel.appendChild(next);
     }
+  }
+
+  // The plugin pages in the sidebar, on the overview and in every list made
+  // from the sidebar: from the uplink to the clients, then what works on the
+  // traffic, then what looks at it. Other plugins follow, by page.
+  const pluginPageOrder = [
+    'router_wizard', 'wan_core', 'pppoe_client', 'multiwan', 'lan_core', 'dns_core', 'firewall',
+    'vpn_core', 'qos', 'upnp', 'ddns', 'vtolocal', 'packet_observer'
+  ];
+  function pluginPageRank(page) {
+    const rank = pluginPageOrder.indexOf(page.pluginID);
+    return rank < 0 ? pluginPageOrder.length : rank;
   }
 
   function pluginPages() {
@@ -1123,7 +1132,7 @@
       seen.add(page.tabID);
       pages.push(page);
     });
-    pages.sort((a, b) => a.page < b.page ? -1 : a.page > b.page ? 1 : 0);
+    pages.sort((a, b) => pluginPageRank(a) - pluginPageRank(b) || (a.page < b.page ? -1 : a.page > b.page ? 1 : 0));
     return pages;
   }
 
@@ -1202,56 +1211,11 @@
     return rows;
   }
 
-  function selectedPluginUpdateIDs() {
-    const selected = app.state.plugins.selectedUpdateIDs || {};
-    return Object.keys(selected).filter((id) => selected[id]).sort();
-  }
-
-  function pluginUpdateChoiceText(update) {
-    const change = String(update && update.change || '').toLowerCase();
-    if (change === 'added') return app.t('plugins.update.selectAdded');
-    if (change === 'removed') return app.t('plugins.update.selectRemoved');
-    return app.t('plugins.update.selectModified');
-  }
-
+  // A change on disk waits for root on the host: veer plugin reload.
   function pluginUpdateChoiceTitle(update) {
     const applied = update && update.applied_version || app.t('common.dash');
     const detected = update && update.detected_version || app.t('common.dash');
-    return app.t('plugins.update.rowDetail', { applied, detected });
-  }
-
-  function pluginUpdateSelectorNode(update) {
-    if (!app.pluginRemoteInstallEnabled()) return null;
-    if (!update || !update.plugin_id) return null;
-    const id = String(update.plugin_id);
-    const applying = app.state.plugins.applyingUpdate === true;
-    const selected = !!(app.state.plugins.selectedUpdateIDs && app.state.plugins.selectedUpdateIDs[id]);
-    const input = app.createNode('input', {
-      className: 'plugin-update-checkbox',
-      attrs: {
-        type: 'checkbox',
-        checked: selected ? 'checked' : null,
-        disabled: applying ? 'disabled' : null,
-        'aria-label': pluginUpdateChoiceText(update)
-      },
-      dataset: { pluginId: id }
-    });
-    input.checked = selected;
-    return app.createNode('label', {
-      className: 'plugin-update-choice' + (selected ? ' is-selected' : '') + (applying ? ' is-disabled' : ''),
-      title: pluginUpdateChoiceTitle(update),
-      children: [
-        input,
-        app.createNode('span', {
-          className: 'plugin-update-check',
-          attrs: { 'aria-hidden': 'true' }
-        }),
-        app.createNode('span', {
-          className: 'plugin-update-choice-label',
-          text: pluginUpdateChoiceText(update)
-        })
-      ]
-    });
+    return app.t('plugins.update.rowDetail', { applied, detected, id: update && update.plugin_id || '' });
   }
 
   function pluginActionsNode(plugin) {
@@ -1277,8 +1241,8 @@
   }
 
   function pluginControlsNode(plugin) {
-    const controls = [pluginUpdateSelectorNode(plugin && plugin._pendingUpdate), pluginUINode(plugin), pluginActionsNode(plugin)].filter(Boolean);
-    if (!controls.length) return app.emptyCellNode('stat-muted');
+    const controls = [pluginUINode(plugin), pluginActionsNode(plugin)].filter(Boolean);
+    if (!controls.length) return '';
     if (controls.length === 1) return controls[0];
     return app.createNode('div', {
       className: 'plugin-table-actions',
@@ -1644,22 +1608,26 @@ select.veer-input {
 :where(details[open] > summary) { margin-bottom: 4px; }
 :where(details[open]) { padding-bottom: 16px; }
 .veer-badge { min-height: 20px; padding: 0 6px; border-radius: var(--veer-radius); background: transparent; color: var(--veer-muted); font: 500 var(--veer-fs-xs) var(--veer-mono); }
-.veer-status { gap: 6px; min-height: 22px; border: 0; }
+.veer-status { gap: 6px; min-height: 22px; border: 0; font-family: var(--veer-sans); }
 .veer-status::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
 .veer-status[data-tone="off"] { background: var(--veer-off-bg); color: var(--veer-muted); }
 .veer-status[data-tone="warn"] { background: var(--veer-warn-bg); color: var(--veer-warn); }
 .veer-status[data-tone="error"] { background: var(--veer-danger-soft); color: var(--veer-danger); }
 .veer-table { border: 0; border-radius: 0; background: transparent; }
+.veer-table th.veer-cell-actions { text-align: right; }
 .veer-table th { padding: 10px; background: transparent; color: var(--veer-muted); font-size: var(--veer-fs-xs); font-weight: 600; letter-spacing: .08em; text-transform: uppercase; }
 .veer-table td { padding: 12px 10px; font-size: var(--veer-fs-md); }
 .veer-table tbody tr:hover td { background: var(--veer-surface-soft); }
 .veer-collection-row { padding: 12px 44px 12px 12px; background: transparent; }
 .veer-empty { padding: 40px 16px; }
 .veer-collection-empty { padding: 4px 0; border: 0; border-radius: 0; background: transparent; color: var(--veer-muted); font-size: var(--veer-fs-sm); }
-.veer-button { font-weight: 500; font-size: var(--veer-fs-md); padding: 0 12px; }
+.veer-button { font-family: inherit; font-weight: 500; font-size: var(--veer-fs-md); padding: 0 12px; }
 .veer-button.secondary { color: var(--veer-text); border-color: var(--veer-border-strong); }
 .veer-button.secondary:hover, .veer-button.secondary:focus { color: var(--veer-text); }
 .veer-input { font-size: var(--veer-fs-md); border-color: var(--veer-border-strong); }
+/* An example is paler than a value, and a locked list as dark as a locked field. */
+.veer-input::placeholder { opacity: .7; }
+.veer-input:disabled { opacity: 1; }
 .veer-input:focus { border-color: var(--veer-muted); box-shadow: 0 0 0 3px var(--veer-primary-soft); }
 @media (max-width: 720px) {
   .veer-page { padding: 0 0 4px; }
@@ -1683,6 +1651,8 @@ select.veer-input {
 .veer-page > .veer-stack > .veer-grid > .veer-stat { padding: 0 16px; border-left: 1px solid var(--veer-border); }
 .veer-page > .veer-stack > .veer-grid > .veer-stat:first-child { padding-left: 0; border-left: 0; }
 .veer-page > .veer-stack > .veer-grid .veer-stat-value { font-size: var(--veer-fs-lg); }
+/* A neighbour with more lines does not pull a label and its value apart. */
+.veer-stat { align-content: start; }
 /* Values are addresses, interfaces and numbers: monospace, and never cut off. */
 .veer-stat-value {
   font-family: var(--veer-mono); font-weight: 500; font-variant-numeric: tabular-nums;
@@ -1703,7 +1673,7 @@ select.veer-input {
 .veer-record-picker:has(> [hidden]) { grid-template-columns: minmax(0, 1fr); }
 textarea.veer-input { min-height: 88px; line-height: 1.6; }
 /* An empty result reads as a dashed box, not a stray line. */
-.veer-card .veer-stack > .veer-desc:only-child {
+.veer-card .veer-stack > .veer-desc:only-child, .veer-card p.veer-empty {
   padding: 16px; border: 1px dashed var(--veer-border-strong); border-radius: var(--veer-radius); text-align: center;
 }
 /* Checkboxes (§6.3): settings that take effect on save use a plain checkbox. */
@@ -1751,6 +1721,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
 @media (max-width: 720px) {
   .veer-card > .veer-toolbar:last-child:not(:first-child) .veer-button { flex: 1 1 calc(50% - 4px); }
   .veer-record-picker { grid-template-columns: minmax(0, 1fr); }
+  .veer-card > .veer-toolbar:first-child > div:first-child { flex-basis: 120px; }
 }
 /* Below 680px a table becomes stacked cards (§3.1): the first cell and the status
    cell head the card, the labelled cells follow, the actions close it. */
@@ -1765,7 +1736,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     display: grid; grid-template-columns: minmax(88px, 36%) minmax(0, 1fr); gap: 8px; grid-column: 1 / -1;
     padding: 0; border: 0; white-space: normal; overflow-wrap: anywhere;
   }
-  .veer-table td::before { color: var(--veer-muted); content: attr(data-label); font-size: var(--veer-fs-xs); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
+  .veer-table td::before { color: var(--veer-muted); content: attr(data-label); font-family: var(--veer-sans); font-size: var(--veer-fs-xs); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
   .veer-table td:not([data-label]), .veer-table td[data-label=""] { display: block; }
   .veer-table td:not([data-label])::before, .veer-table td[data-label=""]::before,
   .veer-table td:first-child::before, .veer-table td.veer-cell-status::before, .veer-table td.veer-cell-actions::before { content: none; }
@@ -1797,10 +1768,11 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
 /* Notices (F.notice): a quiet line on the page's own ground. A dot carries the tone, the text keeps
    the secondary ink in both themes, and a close button puts it away. */
 .veer-notice {
-  display: flex; align-items: flex-start; gap: 8px; box-sizing: border-box; width: fit-content; max-width: 100%; margin: 0;
+  display: flex; align-items: flex-start; gap: 8px; box-sizing: border-box; width: fit-content; max-width: 100%;
   padding: 4px 4px 4px 10px; border: 1px solid var(--veer-border); border-radius: var(--veer-radius);
   background: var(--veer-surface-soft); color: var(--veer-muted); font-size: var(--veer-fs-sm); line-height: 1.5;
 }
+.veer-notice:not(:has(> .veer-notice-close)) { padding-right: 10px; }
 .veer-notice[hidden] { display: none; }
 .veer-notice::before {
   content: ''; flex: none; width: 6px; height: 6px; margin-top: calc(0.75em + 2px - 3px);
@@ -1923,6 +1895,20 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
   var navigationListeners = [];
   var currentReadOnly = host.readOnly === true;
   var readOnlyListeners = [];
+  // The browser tells the frame about its own tab only. A page in a panel tab that is not
+  // open is as hidden as one in another browser tab, so the document answers for both.
+  var hiddenInPanel = false;
+  Object.defineProperty(document, 'hidden', { configurable: true, get: function () {
+    return hiddenInPanel || Reflect.get(Document.prototype, 'hidden', document);
+  } });
+  Object.defineProperty(document, 'visibilityState', { configurable: true, get: function () {
+    return document.hidden ? 'hidden' : 'visible';
+  } });
+  function updateVisibility(visible) {
+    var before = document.hidden;
+    hiddenInPanel = visible === false;
+    if (document.hidden !== before) document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+  }
   function updateReadOnly(value) {
     var next = value === true;
     if (next === currentReadOnly) return;
@@ -2058,6 +2044,30 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
   // Help tips: a "?" button whose aria-label shows in one box on hover, focus or tap, kept inside the page.
   var tipBox = null;
   var tipFor = null;
+  // The part of the page the window shows, or null until it is known.
+  var tipView = null;
+  // Where on the screen the pointer last was on the "?" of the open tip. An opening tip may scroll the
+  // page, which takes the "?" from under the pointer: one that still rests about there has not left it.
+  // Only screen pixels are compared, because those of a zoomed page have another size.
+  var tipPoint = null;
+  function atTipPoint(event) {
+    return !!tipPoint && tipFor.isConnected &&
+      Math.abs(event.screenX - tipPoint.x) <= 12 && Math.abs(event.screenY - tipPoint.y) <= 12;
+  }
+  // The scroll waits until the pointer rests: one that only passes over a "?" scrolls nothing, and
+  // one that still moves would leave the tip behind.
+  var tipRest = 0;
+  function dropTipReveal() {
+    clearTimeout(tipRest);
+    tipRest = 0;
+  }
+  function revealTipAtRest() {
+    dropTipReveal();
+    tipRest = setTimeout(function () {
+      tipRest = 0;
+      fitTip(true);
+    }, 120);
+  }
   function tipButton(text) {
     var el = document.createElement('button');
     el.type = 'button';
@@ -2070,7 +2080,6 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     if (!tipFor || !tipBox) return;
     var root = document.documentElement;
     var width = root.clientWidth;
-    var height = Math.max(root.clientHeight, root.scrollHeight);
     tipBox.style.maxWidth = Math.max(160, Math.min(320, width - 16)) + 'px';
     tipBox.style.left = '0px';
     tipBox.style.top = '0px';
@@ -2078,12 +2087,33 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     var box = tipBox.getBoundingClientRect();
     var y = window.scrollY || 0;
     var left = Math.max(8, Math.min(at.left + at.width / 2 - box.width / 2, width - box.width - 8));
-    var top = at.bottom + 6 + y;
-    if (top + box.height > height - 4 && at.top + y - box.height - 6 >= 4) top = at.top + y - box.height - 6;
+    var below = at.bottom + 6;
+    var above = at.top - box.height - 6;
+    function side(view) {
+      if (below + box.height <= view.bottom - 12) return below;
+      return above >= view.top + 4 ? above : null;
+    }
+    var top = tipView ? side(tipView) : null;
+    if (top === null) top = side({ top: -y, bottom: Math.max(root.clientHeight, root.scrollHeight) - y });
+    if (top === null) top = below;
     tipBox.style.left = Math.round(left + (window.scrollX || 0)) + 'px';
-    tipBox.style.top = Math.round(top) + 'px';
+    tipBox.style.top = Math.round(top + y) + 'px';
   }
-  function showTip(el) {
+  // The frame is as tall as its page, so only the browser knows which part of it the window
+  // shows. A tip that opens and fits on neither side is scrolled into view; an open one
+  // leaves the scroll position to the person.
+  function fitTip(opens) {
+    var el = tipFor;
+    if (!el || !window.IntersectionObserver) return;
+    new IntersectionObserver(function (entries, observer) {
+      observer.disconnect();
+      if (tipFor !== el || !entries[0].isIntersecting) return;
+      tipView = entries[0].intersectionRect;
+      placeTip();
+      if (opens) revealElement(tipBox);
+    }).observe(document.documentElement);
+  }
+  function showTip(el, hovered) {
     var text = el.getAttribute('aria-label') || '';
     if (!text || !document.body) return;
     if (!tipBox) {
@@ -2093,29 +2123,53 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       tipBox.setAttribute('role', 'tooltip');
     }
     if (tipFor && tipFor !== el) tipFor.removeAttribute('aria-describedby');
+    if (tipFor !== el) tipPoint = null;
     if (!tipBox.isConnected) document.body.appendChild(tipBox);
     tipFor = el;
     tipBox.textContent = text;
     tipBox.hidden = false;
     el.setAttribute('aria-describedby', tipBox.id);
+    tipView = null;
     placeTip();
+    dropTipReveal();
+    fitTip(!hovered);
+    if (hovered) revealTipAtRest();
   }
   function hideTip() {
     if (tipFor) tipFor.removeAttribute('aria-describedby');
     tipFor = null;
+    tipPoint = null;
+    dropTipReveal();
     if (tipBox) tipBox.hidden = true;
   }
   function tipOf(target) {
     return target && target.closest ? target.closest('.veer-tip') : null;
   }
-  document.addEventListener('mouseover', function (event) {
-    var el = tipOf(event.target);
-    if (el && el !== tipFor) showTip(el);
-  });
-  document.addEventListener('mouseout', function (event) {
-    var el = tipOf(event.target);
-    if (el && el === tipFor && !el.contains(event.relatedTarget) && document.activeElement !== el) hideTip();
-  });
+  // Where the pointer is now: on a node, or out of the page when there is none. A "?" opens as the
+  // pointer enters it, or as it moves on from the point where it held another tip open.
+  function pointerOver(event, node, enters) {
+    var el = tipOf(node);
+    if (!el || el !== tipFor) {
+      if (node && atTipPoint(event)) return;
+      var held = !!tipPoint;
+      tipPoint = null;
+      if (el && (enters || held)) showTip(el, true);
+      else if (tipFor && document.activeElement !== tipFor) hideTip();
+    }
+    if (!el || el !== tipFor) return;
+    tipPoint = { x: event.screenX, y: event.screenY };
+    if (tipRest) revealTipAtRest();
+  }
+  document.addEventListener('mouseover', function (event) { pointerOver(event, event.target, true); });
+  document.addEventListener('mouseout', function (event) { pointerOver(event, event.relatedTarget, false); });
+  document.addEventListener('mousemove', function (event) { pointerOver(event, event.target, false); });
+  // Scrolling on, the person leaves the tip behind.
+  document.addEventListener('wheel', function (event) {
+    if (!tipPoint) return;
+    tipPoint = null;
+    dropTipReveal();
+    if (tipOf(event.target) !== tipFor && document.activeElement !== tipFor) hideTip();
+  }, { passive: true });
   document.addEventListener('focusin', function (event) {
     var el = tipOf(event.target);
     if (el) showTip(el);
@@ -2151,7 +2205,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     if (el) {
       event.preventDefault();
       showTip(el);
-    } else if (tipFor) hideTip();
+    } else if (tipFor && !atTipPoint(event)) hideTip();
   });
   document.addEventListener('keydown', function (event) {
     if (event.key !== 'Escape' || !tipFor) return;
@@ -2159,7 +2213,27 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     hideTip();
     if (el.blur) el.blur();
   });
-  window.addEventListener('resize', placeTip);
+  window.addEventListener('resize', function () {
+    placeTip();
+    fitTip(false);
+  });
+  // The panel does not see input inside the frame, so a request says when it follows none:
+  // that is the page's own refresh, which does not keep a session alive.
+  var inputAt = 0;
+  var newInput = false;
+  ['pointerdown', 'keydown', 'input', 'wheel', 'touchstart'].forEach(function (type) {
+    document.addEventListener(type, function (event) {
+      if (!event.isTrusted) return;
+      inputAt = Date.now();
+      newInput = true;
+    }, { capture: true, passive: true });
+  });
+  function followsNoInput(op) {
+    var none = !newInput && Date.now() - inputAt >= ${pluginUIActivityMs};
+    // The ui calls end at the panel and leave the input to the next real request.
+    if (op.indexOf('ui.') !== 0) newInput = false;
+    return none;
+  }
   var rpcSeq = 0;
   var rpcEpoch = Date.now().toString(36) + ':' + Math.random().toString(36).slice(2);
   var pendingRPC = Object.create(null);
@@ -2175,7 +2249,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     headerTimer = window.setTimeout(function () {
       headerTimer = 0;
       var actions = headerButtons.map(function (button, index) {
-        return { id: String(index), label: button.textContent.trim().slice(0, 80), primary: !button.classList.contains('secondary'), disabled: button.disabled, hidden: button.hidden, title: String(button.title || '').slice(0, 300) };
+        return { id: String(index), label: button.textContent.trim().slice(0, 80), primary: !button.classList.contains('secondary'), danger: button.classList.contains('is-danger'), disabled: button.disabled, hidden: button.hidden, title: String(button.title || '').slice(0, 300) };
       });
       var signature = JSON.stringify(actions);
       if (signature === headerSignature) return;
@@ -2237,7 +2311,8 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     }
     var id = host.pluginId + ':' + rpcEpoch + ':' + (++rpcSeq);
     // A long request (a file upload) waits as long as the host reports
-    // progress; any other has 30 seconds.
+    // progress, a question for as long as a person takes to answer it; any
+    // other has 30 seconds.
     var waitMs = options.idleTimeoutMs > 0 ? options.idleTimeoutMs : 30000;
     return new Promise(function (resolve, reject) {
       function arm() {
@@ -2256,7 +2331,8 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
           pluginId: host.pluginId,
           id: id,
           op: op,
-          payload: payload
+          payload: payload,
+          background: followsNoInput(op)
         }, '*');
       } catch (error) {
         releasePendingRPC(id);
@@ -2272,6 +2348,10 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       applyHostTheme(data.theme);
       if (typeof data.readOnly === 'boolean') updateReadOnly(data.readOnly);
       if (headerButtons.length) syncHeaderActions();
+      return;
+    }
+    if (data && data.type === 'veer-plugin-visibility' && data.pluginId === host.pluginId) {
+      updateVisibility(data.visible);
       return;
     }
     if (data && data.type === 'veer-plugin-navigate' && data.pluginId === host.pluginId) {
@@ -2344,9 +2424,11 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
   };
   host.button = function (text, onClick, secondary) {
     var btn = host.h('button', { className: secondary ? host.classes.secondaryButton : host.classes.button, text: text, attrs: { type: 'button' } });
-    if (typeof onClick === 'function') btn.addEventListener('click', onClick);
+    if (typeof onClick === 'function') btn.onclick = onClick;
     return btn;
   };
+  // host.patch(parent, nodes): like parent.replaceChildren(...nodes), but in place (dom.js).
+  host.patch = (${app.createDOMPatcher})().patch;
   host.setButtonState = function (button, state) {
     if (!button) return button;
     state = state || {};
@@ -2356,7 +2438,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     if (busy && button.dataset && !button.dataset.veerBusyWidth && typeof button.getBoundingClientRect === 'function') {
       busyWidth = Math.ceil(Number(button.getBoundingClientRect().width) || 0);
     }
-    if (state.label != null) button.textContent = String(state.label);
+    if (state.label != null && button.textContent !== String(state.label)) button.textContent = String(state.label);
     if (button.dataset) {
       if (busy && !button.dataset.veerBusyWidth && busyWidth > 0) {
         button.dataset.veerBusyWidth = String(busyWidth);
@@ -2391,16 +2473,19 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     return host.h('span', { className: host.classes.badge, text: text, title: title || '' });
   };
   // The pill's tone follows its text, and keeps following it when a page rewrites the label later.
+  // A page that knows the tone gives it: 'live', 'off', 'warn' or 'error'.
   function statusTone(value) {
     var text = String(value || '').toLowerCase();
     if (/error|fail|invalid|conflict|失败|错误|异常|冲突/.test(text)) return 'error';
-    if (/warn|degrad|retry|partial|警告|降级|重试/.test(text)) return 'warn';
-    if (/not[ _]configured|idle|disabled|stopped|inactive|pending|unknown|ing$|空闲|未|已停止|已禁用|已拆除|中$/.test(text)) return 'off';
+    if (/warn|degrad|retry|partial|partly|incomplete|redial|no result|leftover|警告|降级|重试|部分|不完整|重拨|没有收到|残留/.test(text)) return 'warn';
+    if (/(^|[ _])not[ _]|unsaved|idle|disabled|disconnected|stopped|inactive|pending|unknown|deleted|removed|torn down|^(tearing|saving|installing)|ing$|空闲|未|已停止|已禁用|已断开|已拆除|已删除|中$/.test(text)) return 'off';
     return 'live';
   }
-  host.status = function (text) {
+  host.status = function (text, tone) {
     var node = host.h('span', { className: host.classes.status, text: String(text || '').replace(/_/g, ' ') });
-    var sync = function () { node.setAttribute('data-tone', statusTone(node.textContent)); };
+    // The given tone is an attribute too: F.patch takes it to the pill on the page with the new text.
+    if (tone) node.setAttribute('data-tone-set', tone);
+    var sync = function () { node.setAttribute('data-tone', node.getAttribute('data-tone-set') || statusTone(node.textContent)); };
     sync();
     if (typeof MutationObserver === 'function') new MutationObserver(sync).observe(node, { childList: true, characterData: true, subtree: true });
     return node;
@@ -2836,7 +2921,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       confirmText: options.confirmText,
       cancelText: options.cancelText,
       danger: options.danger === true
-    }).then(function (confirmed) { return confirmed === true; });
+    }, { idleTimeoutMs: 24 * 3600 * 1000 }).then(function (confirmed) { return confirmed === true; });
   };
   host.requestResize = scheduleHeight;
   host.scrollIntoView = revealElement;
@@ -2859,13 +2944,17 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     el.appendChild(body);
     if (options.dismissible === false) return el;
     var id = (options.key != null ? String(options.key) : '') + '\\u0000' + body.textContent;
+    el.patchKey = 'notice' + id;
     var close = host.h('button', { className: 'veer-notice-close', attrs: { type: 'button', 'aria-label': noticeCloseLabel(), title: noticeCloseLabel() } });
-    close.addEventListener('click', function () {
+    close.onclick = function (event) {
+      var closed = event.currentTarget.parentNode;
       if (options.remember !== false) closedNotices[id] = true;
-      el.hidden = true;
+      // The same error shown again gets a new notice.
+      else closed.patchKey = 'closed' + id;
+      closed.hidden = true;
       if (typeof options.onClose === 'function') options.onClose();
       scheduleHeight();
-    });
+    };
     el.appendChild(close);
     if (options.remember !== false && closedNotices[id]) el.hidden = true;
     return el;
@@ -3035,8 +3124,11 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     const header = iframe.closest && iframe.closest('.plugin-page-tab-content');
     const actions = header && header.querySelector && header.querySelector('.plugin-header-actions');
     if (actions) actions.replaceChildren();
+    updatePluginPageNotice(iframe, null);
     securePluginFrame(iframe);
-    iframe.style.height = '';
+    // The frame keeps the height of the page it had until the new one
+    // measures: emptied, it would shorten the dashboard and pull its scroll
+    // position up.
     if (iframe.dataset) {
       iframe.dataset.interacting = '';
       iframe.dataset.pluginFrame = '1';
@@ -3045,6 +3137,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     }
     iframe.onload = function () {
       postPluginFrameLocale(iframe);
+      postPluginFrameVisibility(iframe);
     };
   }
 
@@ -3059,12 +3152,41 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
   // A frame grows with its page up to this height (a guard against pages that grow with
   // their frame); a longer page scrolls inside it. The frame helper knows it too.
   const PLUGIN_FRAME_MAX_HEIGHT = 20000;
+  // A page loaded again into a frame that shows one: the frame keeps the old
+  // height (and the dashboard where it was scrolled) until the new page is as
+  // tall, or for PLUGIN_FRAME_HOLD_MS after it was loaded. A new page measures
+  // before its data comes: shrunk to that, the frame would pull the dashboard
+  // up to the top.
+  const PLUGIN_FRAME_HOLD_MS = 2000;
+  const pluginFrameHolds = new WeakMap();
+  function holdPluginFrame(iframe) {
+    const height = parseFloat(iframe.style.height) || 0;
+    if (height > 0) pluginFrameHolds.set(iframe, { height, scrollY: window.scrollY || 0, report: 0 });
+  }
+  function releasePluginFrame(iframe) {
+    const hold = pluginFrameHolds.get(iframe);
+    if (!hold) return;
+    pluginFrameHolds.delete(iframe);
+    if (hold.report > 0) setPluginFrameHeight(iframe, hold.report);
+  }
+  function pluginFrameHeight(value) {
+    return Math.min(Math.max(value + 2, 180), PLUGIN_FRAME_MAX_HEIGHT);
+  }
   function setPluginFrameHeight(iframe, height) {
     const value = Math.ceil(Number(height) || 0);
     if (!iframe || value <= 0) return;
     // The first height report means the page has rendered; the host placeholder can step aside.
     if (iframe.dataset) iframe.dataset.ready = '1';
-    iframe.style.height = Math.min(Math.max(value + 2, 180), PLUGIN_FRAME_MAX_HEIGHT) + 'px';
+    const hold = pluginFrameHolds.get(iframe);
+    if (hold) {
+      if (pluginFrameHeight(value) < hold.height) {
+        hold.report = value;
+        return;
+      }
+      pluginFrameHolds.delete(iframe);
+    }
+    iframe.style.height = pluginFrameHeight(value) + 'px';
+    if (hold && typeof window.scrollTo === 'function' && window.scrollY < hold.scrollY) window.scrollTo(window.scrollX, hold.scrollY);
   }
 
   // VeerPluginHost.scrollIntoView: scrolls the dashboard by the least amount that shows the
@@ -3098,10 +3220,14 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     return null;
   }
 
+  // Neither in a panel tab that is not open nor behind the sign-in form.
+  function pluginFrameDrawn(frame) {
+    return typeof frame.getClientRects !== 'function' || frame.getClientRects().length > 0;
+  }
+
   function pluginFrameCanPrompt(frame) {
-    if (!frame) return false;
     // An inline plugin panel may remain open inside an inactive ancestor tab.
-    if (typeof frame.getClientRects === 'function' && frame.getClientRects().length === 0) return false;
+    if (!frame || !pluginFrameDrawn(frame)) return false;
     if (frame === app.el.pluginUIFrame) {
       return !!(app.el.pluginUIPanel && !app.el.pluginUIPanel.hidden);
     }
@@ -3143,6 +3269,16 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
   }
 
   app.syncPluginTheme = postAllPluginFrameLocales;
+
+  // Pages rest while nobody can see them and refresh when they are shown again.
+  function postPluginFrameVisibility(iframe) {
+    const pluginId = iframe && iframe.contentWindow && iframe.dataset && iframe.dataset.pluginId || '';
+    if (pluginId) iframe.contentWindow.postMessage({ type: 'veer-plugin-visibility', pluginId, visible: pluginFrameDrawn(iframe) }, '*');
+  }
+
+  app.syncPluginVisibility = function syncPluginVisibility() {
+    document.querySelectorAll('iframe[data-plugin-frame="1"]').forEach(postPluginFrameVisibility);
+  };
 
   function postPluginRPCResult(source, pluginId, id, ok, result, error, errorPayload, status) {
     if (!source || !id) return;
@@ -3237,7 +3373,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
   function pluginFrameRPCState(frame) {
     let state = pluginFrameRPCStates.get(frame);
     if (!state) {
-      state = { inflight: 0, pendingBytes: 0, ids: new Set(), calls: [] };
+      state = { inflight: 0, pendingBytes: 0, ids: new Set(), calls: [], reads: new Map(), workAt: Date.now() };
       pluginFrameRPCStates.set(frame, state);
     }
     return state;
@@ -3278,6 +3414,60 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       state.pendingBytes = Math.max(0, state.pendingBytes - bytes);
       state.ids.delete(data.id);
     };
+  }
+
+  // Whether an RPC may change what is stored or running, as against reading it.
+  function pluginRPCChanges(pluginId, data) {
+    if (data.op !== 'action') return /^(data\.(create|update|delete)|files\.(put|delete))$/.test(data.op);
+    const plugin = pluginUIByID(pluginId);
+    const action = (Array.isArray(plugin && plugin.actions) ? plugin.actions : []).find((item) => item && item.id === (data.payload && data.payload.action));
+    return !!action && action.runtime_update !== 'runtime_query';
+  }
+
+  // The page's word can only make a request a background one, never the other
+  // way, and a change always counts as activity.
+  function pluginRPCInBackground(state, data, changes) {
+    return data.background === true && !changes &&
+      Date.now() - Math.max(state.workAt, app.state.lastActivityAt) >= pluginUIActivityMs;
+  }
+
+  // A page fills its form from its own records. Until the first read of a
+  // resource has an answer the form shows defaults, and saving those would
+  // replace what is stored, so the panel refuses the write whatever the page
+  // does. An answer of "no such record" counts as read.
+  function pluginFrameReadResource(data) {
+    if (data.op !== 'data.list' && data.op !== 'data.get') return '';
+    return String(data.payload && data.payload.resource || '');
+  }
+
+  function pluginFrameReadAnswered(error) {
+    const status = Number(error && error.status) || 0;
+    return status >= 400 && status < 500 && ![401, 408, 425, 429].includes(status);
+  }
+
+  function notePluginFrameRead(frame, state, resource, result) {
+    if (!resource || state.reads.get(resource) === 'loaded') return;
+    state.reads.set(resource, result);
+    // A reply to a page that was reloaded meanwhile says nothing about the new one.
+    if (pluginFrameRPCStates.get(frame) === state) updatePluginPageNotice(frame, state);
+  }
+
+  function updatePluginPageNotice(frame, state) {
+    const panel = frame && typeof frame.closest === 'function' ? frame.closest('.plugin-page-tab-content') : null;
+    const notice = panel && typeof panel.querySelector === 'function' ? panel.querySelector('.plugin-page-notice') : null;
+    if (notice) notice.hidden = !(state && Array.from(state.reads.values()).includes('failed'));
+  }
+
+  function requirePluginFrameReads(state, data, changes) {
+    const payload = data.payload && typeof data.payload === 'object' ? data.payload : {};
+    let reads = [];
+    if (data.op === 'data.create' || data.op === 'data.update' || data.op === 'data.delete') {
+      reads = [state.reads.get(String(payload.resource || ''))];
+    } else if (data.op === 'action' && changes) {
+      reads = Array.from(state.reads.values());
+    }
+    if (reads.includes('failed')) throw pluginRPCFailure(app.t('plugins.page.notLoaded'), 409, 'plugin_ui_not_loaded');
+    if (reads.includes('pending')) throw pluginRPCFailure(app.t('plugins.page.stillLoading'), 409, 'plugin_ui_not_loaded');
   }
 
   function normalizePluginUIAssetPath(value) {
@@ -3478,21 +3668,21 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     });
   }
 
-  async function callPluginFileRPC(pluginId, op, payload, progress) {
+  async function callPluginFileRPC(pluginId, op, payload, progress, options) {
     const id = encodeURIComponent(pluginId);
     if (op === 'files.list') {
       if (payload.area != null && payload.area !== '') {
         const area = pluginUIFileArea(pluginId, pluginRPCString(payload.area, 'file area'), 'list');
-        return app.apiCall('GET', '/api/plugins/' + id + '/files/' + encodeURIComponent(area.area));
+        return app.apiCall('GET', '/api/plugins/' + id + '/files/' + encodeURIComponent(area.area), undefined, options);
       }
-      const listed = await app.apiCall('GET', '/api/plugins/' + id + '/files');
+      const listed = await app.apiCall('GET', '/api/plugins/' + id + '/files', undefined, options);
       const allowed = new Set(pluginUIFileAreas(pluginUIByID(pluginId)).filter((area) => Array.isArray(area.ui) && area.ui.includes('list')).map((area) => area.area));
       if (listed && Array.isArray(listed.areas)) listed.areas = listed.areas.filter((area) => area && allowed.has(area.area));
       return listed;
     }
     if (op === 'files.text' || op === 'files.blob' || op === 'files.download') {
       const target = pluginFilePath(pluginId, payload, 'get');
-      const resp = await app.authFetch(target.path, { method: 'GET' });
+      const resp = await app.authFetch(target.path, { method: 'GET' }, options);
       if (!resp.ok) throw await pluginFileResponseError(resp);
       const sha256 = resp.headers.get('X-Veer-File-Sha256') || '';
       const bytes = Number(resp.headers.get('Content-Length')) || 0;
@@ -3622,10 +3812,10 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     return true;
   }
 
-  async function callPluginRPCAPI(pluginId, op, payload, frame, progress) {
+  async function callPluginRPCAPI(pluginId, op, payload, frame, progress, options) {
     payload = payload && typeof payload === 'object' ? payload : {};
     const id = encodeURIComponent(pluginRPCString(pluginId, 'plugin id'));
-    if (op.startsWith('files.')) return callPluginFileRPC(pluginId, op, payload, progress);
+    if (op.startsWith('files.')) return callPluginFileRPC(pluginId, op, payload, progress, options);
     if (op === 'ui.confirm') return showPluginUIConfirm(pluginId, frame, payload);
     if (op === 'ui.navigate') return navigatePluginUI(pluginId, frame, payload);
     if (op === 'ui.toast' || op === 'ui.header') {
@@ -3638,18 +3828,24 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
         return true;
       }
       const actions = payload.actions;
-      if (!Array.isArray(actions) || actions.length > 2 || typeof payload.epoch !== 'string' || payload.epoch.length > 160 || actions.some((action, index) => !action || action.id !== String(index) || typeof action.label !== 'string' || !action.label.trim() || action.label.length > 80 || typeof action.primary !== 'boolean' || typeof action.disabled !== 'boolean' || typeof action.hidden !== 'boolean' || (action.title != null && (typeof action.title !== 'string' || action.title.length > 300))) || actions.filter((action) => action.primary).length > 1) throw pluginRPCFailure('invalid header actions', 400, 'plugin_ui_invalid');
+      if (!Array.isArray(actions) || actions.length > 2 || typeof payload.epoch !== 'string' || payload.epoch.length > 160 || actions.some((action, index) => !action || action.id !== String(index) || typeof action.label !== 'string' || !action.label.trim() || action.label.length > 80 || typeof action.primary !== 'boolean' || (action.danger != null && typeof action.danger !== 'boolean') || typeof action.disabled !== 'boolean' || typeof action.hidden !== 'boolean' || (action.title != null && (typeof action.title !== 'string' || action.title.length > 300))) || actions.filter((action) => action.primary).length > 1) throw pluginRPCFailure('invalid header actions', 400, 'plugin_ui_invalid');
       const panel = frame.closest && frame.closest('.plugin-page-tab-content');
       const container = panel && panel.querySelector('.plugin-header-actions');
       if (!container) throw pluginRPCFailure('plugin header is unavailable', 409, 'plugin_ui_unavailable');
-      container.replaceChildren(...actions.map((action) => {
-        const button = app.createNode('button', { className: action.primary ? 'primary-button' : 'mini-btn', text: action.label, attrs: { type: 'button' } });
+      app.patchChildren(container, actions.map((action) => {
+        const button = app.createNode('button', {
+          className: action.danger ? 'mini-btn mini-btn-danger' : action.primary ? 'primary-button' : 'mini-btn',
+          text: action.label,
+          attrs: { type: 'button' },
+          on: {
+            click: () => {
+              if (pluginFrameCanPrompt(frame)) frame.contentWindow.postMessage({ type: 'veer-plugin-header-action', pluginId, epoch: payload.epoch, id: action.id }, '*');
+            }
+          }
+        });
         button.disabled = action.disabled;
         button.hidden = action.hidden;
         if (action.title) button.title = action.title;
-        button.addEventListener('click', () => {
-          if (pluginFrameCanPrompt(frame)) frame.contentWindow.postMessage({ type: 'veer-plugin-header-action', pluginId, epoch: payload.epoch, id: action.id }, '*');
-        });
         return button;
       }));
       return true;
@@ -3667,14 +3863,14 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       const query = [];
       if (payload.limit != null && payload.limit !== '') query.push('limit=' + encodeURIComponent(String(payload.limit)));
       if (payload.offset != null && payload.offset !== '') query.push('offset=' + encodeURIComponent(String(payload.offset)));
-      return app.apiCall('GET', '/api/plugins/' + id + '/resources/' + resource + (query.length ? '?' + query.join('&') : ''));
+      return app.apiCall('GET', '/api/plugins/' + id + '/resources/' + resource + (query.length ? '?' + query.join('&') : ''), undefined, options);
     }
     if (op === 'data.get') {
       if (!pluginUIOwnResourceAccessAllowed(pluginId, resourceText, 'get')) {
         throw pluginRPCFailure('plugin UI resource capability denied', 403, 'plugin_ui_capability_denied');
       }
       if (!key) throw new Error('key is required');
-      return app.apiCall('GET', '/api/plugins/' + id + '/resources/' + resource + '/' + key);
+      return app.apiCall('GET', '/api/plugins/' + id + '/resources/' + resource + '/' + key, undefined, options);
     }
     if (op === 'data.create') {
       if (!pluginUIOwnResourceAccessAllowed(pluginId, resourceText, 'create')) {
@@ -3714,10 +3910,10 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
         const query = [];
         if (payload.limit != null && payload.limit !== '') query.push('limit=' + encodeURIComponent(String(payload.limit)));
         if (payload.offset != null && payload.offset !== '') query.push('offset=' + encodeURIComponent(String(payload.offset)));
-        return app.apiCall('GET', '/api/plugins/' + targetPlugin + '/resources/' + targetResource + (query.length ? '?' + query.join('&') : ''));
+        return app.apiCall('GET', '/api/plugins/' + targetPlugin + '/resources/' + targetResource + (query.length ? '?' + query.join('&') : ''), undefined, options);
       }
       const targetKey = encodeURIComponent(pluginRPCString(payload.key, 'target resource key'));
-      return app.apiCall('GET', '/api/plugins/' + targetPlugin + '/resources/' + targetResource + '/' + targetKey);
+      return app.apiCall('GET', '/api/plugins/' + targetPlugin + '/resources/' + targetResource + '/' + targetKey, undefined, options);
     }
     if (op === 'action') {
       const actionText = pluginRPCString(payload.action, 'action');
@@ -3725,7 +3921,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
         throw pluginRPCFailure('plugin UI action capability denied', 403, 'plugin_ui_capability_denied');
       }
       const action = encodeURIComponent(actionText);
-      return app.apiCall('POST', '/api/plugins/' + id + '/actions/' + action, { payload: payload.payload || {} });
+      return app.apiCall('POST', '/api/plugins/' + id + '/actions/' + action, { payload: payload.payload || {} }, options);
     }
     throw new Error('unsupported plugin operation');
   }
@@ -3736,8 +3932,13 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     if (typeof data.id !== 'string' || data.id.length < 1 || data.id.length > 128) return;
     if (typeof data.op !== 'string' || data.op.length < 1 || data.op.length > 64) return;
     let release;
+    const state = pluginFrameRPCState(frame);
+    const read = pluginFrameReadResource(data);
+    const changes = pluginRPCChanges(pluginId, data);
     try {
       release = admitPluginFrameRPC(frame, data);
+      requirePluginFrameReads(state, data, changes);
+      if (read && !state.reads.has(read)) state.reads.set(read, 'pending');
       let lastProgress = 0;
       const progress = (loaded, total) => {
         const now = Date.now();
@@ -3749,12 +3950,15 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
           // The page went away; the upload finishes or fails on its own.
         }
       };
-      const result = await callPluginRPCAPI(pluginId, data.op, data.payload, frame, progress);
+      const result = await callPluginRPCAPI(pluginId, data.op, data.payload, frame, progress, { background: pluginRPCInBackground(state, data, changes) });
+      notePluginFrameRead(frame, state, read, 'loaded');
       postPluginRPCResult(event.source, pluginId, data.id, true, result, '');
     } catch (e) {
+      notePluginFrameRead(frame, state, read, pluginFrameReadAnswered(e) ? 'loaded' : 'failed');
       postPluginRPCResult(event.source, pluginId, data.id, false, null, e.message || String(e), e.payload || null, e.status || 0);
     } finally {
       if (release) release();
+      if (changes) state.workAt = Date.now();
     }
   }
 
@@ -3812,7 +4016,19 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
           app.createNode('button', {
             className: 'mini-btn btn-reload-plugin-page',
             text: app.t('plugins.refresh'),
-            dataset: { pluginTab: page.tabID }
+            dataset: { pluginTab: page.tabID, i18n: 'plugins.refresh' }
+          })
+        ]
+      }),
+      app.createNode('div', {
+        className: 'plugin-page-notice',
+        attrs: { role: 'alert', hidden: '' },
+        children: [
+          app.createNode('span', { text: app.t('plugins.page.notLoaded'), dataset: { i18n: 'plugins.page.notLoaded' } }),
+          app.createNode('button', {
+            className: 'mini-btn btn-reload-plugin-page',
+            text: app.t('plugins.page.reload'),
+            dataset: { pluginTab: page.tabID, i18n: 'plugins.page.reload' }
           })
         ]
       })
@@ -3843,19 +4059,17 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     const meta = panel.querySelector && panel.querySelector('.plugin-header-meta');
     if (!meta) return;
     const status = pluginStatusInfo(page.plugin);
-    meta.replaceChildren(app.createNode('span', { className: 'badge badge-' + status.badge, text: status.text }), app.createNode('span', { text: page.plugin.version || '—' }), app.createNode('span', { text: page.pluginID }));
+    app.patchChildren(meta, [app.createNode('span', { className: 'badge badge-' + status.badge, text: status.text }), app.createNode('span', { text: page.plugin.version || '—' }), app.createNode('span', { text: page.pluginID })]);
   }
 
   function setPluginPageLoadingState(tabID, loading) {
     const selector = '.btn-reload-plugin-page[data-plugin-tab="' + String(tabID || '').replace(/"/g, '\\"') + '"]';
-    let button = null;
-    const panel = typeof document.getElementById === 'function' ? document.getElementById('tab-' + tabID) : null;
-    if (panel && typeof panel.querySelector === 'function') button = panel.querySelector(selector);
-    if (!button && typeof document.querySelector === 'function') button = document.querySelector(selector);
-    if (!button) return;
-    button.disabled = !!loading;
-    if (button.classList && typeof button.classList.toggle === 'function') button.classList.toggle('is-busy', !!loading);
-    button.setAttribute('aria-busy', loading ? 'true' : 'false');
+    if (typeof document.querySelectorAll !== 'function') return;
+    Array.from(document.querySelectorAll(selector)).forEach((button) => {
+      button.disabled = !!loading;
+      if (button.classList && typeof button.classList.toggle === 'function') button.classList.toggle('is-busy', !!loading);
+      button.setAttribute('aria-busy', loading ? 'true' : 'false');
+    });
   }
 
   function pluginTabShown(tabID) {
@@ -3888,8 +4102,9 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
 
     const tabAnchor = document.querySelector('.tab[data-tab="diagnostics"]');
     const diagnosticsPanel = document.getElementById('tab-diagnostics');
-    pages.forEach((page) => {
-      let button = document.querySelector('.tab[data-tab="' + page.tabID + '"]');
+    const tabButton = (page) => document.querySelector('.tab[data-tab="' + page.tabID + '"]');
+    pages.forEach((page, index) => {
+      let button = tabButton(page);
       if (!button) {
         button = document.createElement('button');
         button.id = 'tab-' + page.tabID + '-button';
@@ -3900,10 +4115,15 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
         button.setAttribute('aria-selected', 'false');
         button.setAttribute('aria-controls', 'tab-' + page.tabID);
         button.setAttribute('tabindex', '-1');
-        if (tabAnchor && tabAnchor.parentNode === tabs) tabs.insertBefore(button, tabAnchor);
+        button.textContent = page.title;
+        // Before the next page that is there: a tab that is there never moves.
+        const next = pages.slice(index + 1).map(tabButton).find(Boolean) || tabAnchor;
+        if (next && next.parentNode === tabs) tabs.insertBefore(button, next);
         else tabs.appendChild(button);
       }
-      button.textContent = page.title;
+      // The sidebar draws the label from this (patchbay.js, renderNav). Writing
+      // the button's text here would drop a click whose press came before it.
+      button.dataset.pageTitle = page.title;
       button.title = page.pluginID;
       bindPluginTabButton(button);
 
@@ -3981,16 +4201,17 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     pluginWidgetStates.set(item.key, state);
     const source = item.widget.source;
     const id = encodeURIComponent(item.page.pluginID);
+    const options = { background: true };
     try {
       let data;
       if (source.action) {
         const actions = Array.isArray(item.page.plugin && item.page.plugin.actions) ? item.page.plugin.actions : [];
         const action = actions.find((entry) => entry && entry.id === source.action);
         if (!action || action.runtime_update !== 'runtime_query') throw new Error('action ' + source.action + ' is not a runtime query');
-        const resp = await app.apiCall('POST', '/api/plugins/' + id + '/actions/' + encodeURIComponent(source.action), { payload: {} });
+        const resp = await app.apiCall('POST', '/api/plugins/' + id + '/actions/' + encodeURIComponent(source.action), { payload: {} }, options);
         data = resp && resp.result;
       } else {
-        const resp = await app.apiCall('GET', '/api/plugins/' + id + '/resources/' + encodeURIComponent(String(source.resource || '')) + '/' + encodeURIComponent(String(source.key || '')));
+        const resp = await app.apiCall('GET', '/api/plugins/' + id + '/resources/' + encodeURIComponent(String(source.resource || '')) + '/' + encodeURIComponent(String(source.key || '')), undefined, options);
         data = resp && resp.data;
       }
       state.data = normalizePluginWidgetData(data);
@@ -4027,18 +4248,18 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     const card = app.createNode('button', {
       className: 'overview-card overview-plugin-widget',
       attrs: { type: 'button', 'data-plugin-widget': item.key, title: app.t('overview.pluginWidgetOpen', { name: item.page.title }) },
-      children
+      children,
+      on: { click: () => app.activateTab(item.page.tabID) }
     });
-    card.addEventListener('click', () => app.activateTab(item.page.tabID));
+    card.patchKey = item.key;
     return card;
   }
 
   function paintPluginDashboardWidgets(items) {
     const container = typeof document.getElementById === 'function' ? document.getElementById('overviewPluginWidgets') : null;
     if (!container) return;
-    app.clearNode(container);
     container.hidden = items.length === 0;
-    items.forEach((item) => container.appendChild(createPluginWidgetCard(item)));
+    app.patchChildren(container, items.map(createPluginWidgetCard));
   }
 
   function pluginWidgetsVisible() {
@@ -4084,14 +4305,12 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     const catalog = app.state.plugins.catalog || {};
     const runtime = catalog.runtime || {};
     const hotReload = catalog.hot_reload || null;
-    syncPluginUpdateButton(hotReload);
     if (!el) return;
     const hotReloadInfo = pluginHotReloadInfo(hotReload);
     const enabled = catalog.external_plugins_enabled !== false;
     const attach = !!runtime.external_dataplane_attach;
     const attachEngines = pluginRuntimeEngineList(runtime.external_dataplane_engines);
     const registrationOnlyEngines = pluginRuntimeEngineList(runtime.registration_only_engines);
-    app.clearNode(el);
     const titleParts = [app.t('plugins.catalog.meta', {
       dir: catalog.directory || '',
       enabled: enabled ? app.t('common.yes') : app.t('common.no'),
@@ -4099,7 +4318,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     })];
     if (hotReload) titleParts.push(app.t('plugins.catalog.hotReloadDetail', { status: hotReloadInfo.detail }));
     el.title = titleParts.join('; ');
-    el.appendChild(app.createNode('div', {
+    const heading = app.createNode('div', {
       className: 'plugin-meta-heading',
       children: [
         app.createNode('span', { className: 'plugin-meta-title', text: app.t('plugins.catalog.title') }),
@@ -4108,7 +4327,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
           text: enabled ? app.t('plugins.catalog.scanOn') : app.t('plugins.catalog.scanOff')
         })
       ]
-    }));
+    });
     const items = [
       pluginMetaItem(app.t('plugins.catalog.dir'), catalog.directory || app.t('common.dash'), 'mono'),
       pluginMetaItem(app.t('plugins.catalog.scan'), enabled ? app.t('common.yes') : app.t('common.no'), enabled ? 'ok' : 'muted'),
@@ -4131,7 +4350,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
         items.push(pluginMetaItem(app.t('plugins.catalog.detectedFingerprint'), hotReload.detected_fingerprint_short_hash, 'warning', hotReload.detected_fingerprint || hotReload.detected_fingerprint_short_hash));
       }
     }
-    el.appendChild(app.createNode('div', { className: 'plugin-meta-items', children: items }));
+    app.patchChildren(el, [heading, app.createNode('div', { className: 'plugin-meta-items', children: items })]);
   }
 
   function pluginMetaItem(label, value, tone, title) {
@@ -4199,40 +4418,6 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       tone: 'muted',
       detail: app.t('plugins.catalog.hotReloadIdle')
     };
-  }
-
-  function syncPluginUpdateButton(status) {
-    const button = app.el.applyPluginUpdateBtn;
-    const remoteInstall = app.pluginRemoteInstallEnabled();
-    if (app.el.addPluginBtn) app.el.addPluginBtn.hidden = !remoteInstall;
-    if (!remoteInstall) {
-      app.state.plugins.selectedUpdateIDs = {};
-      if (app.el.pluginUpdateSelectionBar) app.el.pluginUpdateSelectionBar.hidden = true;
-      if (button) { button.hidden = true; button.disabled = true; }
-      return;
-    }
-    const item = status && typeof status === 'object' ? status : {};
-    const updates = pendingPluginUpdates(item);
-    const available = new Set(updates.map((update) => String(update.plugin_id)));
-    const selected = app.state.plugins.selectedUpdateIDs || {};
-    Object.keys(selected).forEach((id) => {
-      if (!available.has(id)) delete selected[id];
-    });
-    app.state.plugins.selectedUpdateIDs = selected;
-    const selectedIDs = selectedPluginUpdateIDs();
-    const applying = app.state.plugins.applyingUpdate === true;
-    const visible = selectedIDs.length > 0 || applying;
-    if (app.el.pluginUpdateSelectionBar) app.el.pluginUpdateSelectionBar.hidden = !visible;
-    if (app.el.pluginUpdateSelectionMeta) {
-      app.el.pluginUpdateSelectionMeta.textContent = app.t('plugins.update.selected', { count: selectedIDs.length });
-    }
-    if (!button) return;
-    button.hidden = !visible;
-    button.disabled = applying || selectedIDs.length === 0 || app.state.activeRequests > 0;
-    button.classList.toggle('is-busy', applying);
-    button.setAttribute('aria-busy', applying ? 'true' : 'false');
-    button.textContent = app.t(applying ? 'plugins.update.applying' : 'plugins.update.applySelected', { count: selectedIDs.length });
-    button.title = selectedIDs.join(', ');
   }
 
   function formatPluginHotReloadTimestamp(value) {
@@ -4373,26 +4558,23 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       appendPipelineNode(nodes, pluginPipelineChip(app.t('plugins.chain.replyApplyCompact'), 'apply', app.t('plugins.chain.replyApply')));
     }
 
-    app.clearNode(el);
     el.title = detail;
-    el.appendChild(app.createNode('div', {
-      className: 'plugin-meta-heading',
-      children: [
-        app.createNode('span', { className: 'plugin-meta-title', text: app.t('plugins.chain.title') }),
-        app.createNode('span', {
-          className: 'plugin-meta-badge ' + (chain.length ? 'is-ok' : 'is-muted'),
-          text: chain.length ? app.t('plugins.chain.chained', { count: chain.length }) : app.t('plugins.chain.none')
-        })
-      ]
-    }));
-    el.appendChild(app.createNode('div', {
-      className: 'plugin-pipeline',
-      children: nodes
-    }));
+    app.patchChildren(el, [
+      app.createNode('div', {
+        className: 'plugin-meta-heading',
+        children: [
+          app.createNode('span', { className: 'plugin-meta-title', text: app.t('plugins.chain.title') }),
+          app.createNode('span', {
+            className: 'plugin-meta-badge ' + (chain.length ? 'is-ok' : 'is-muted'),
+            text: chain.length ? app.t('plugins.chain.chained', { count: chain.length }) : app.t('plugins.chain.none')
+          })
+        ]
+      }),
+      app.createNode('div', { className: 'plugin-pipeline', children: nodes })
+    ]);
   }
 
   app.renderPluginsTable = function renderPluginsTable() {
-    if (typeof app.syncPluginManagerPolicy === 'function') app.syncPluginManagerPolicy();
     const el = app.el;
     const st = app.state.plugins;
     const appliedData = Array.isArray(st.data) ? st.data : [];
@@ -4405,7 +4587,6 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     filteredList = app.sortByState(filteredList, st, pluginSortValue);
     const list = app.paginateList(st, filteredList).items;
 
-    app.clearNode(el.pluginsBody);
     app.updateSortIndicators('pluginsTable', st);
     app.renderFilterMeta('plugins', filteredList.length, data.length);
     app.renderPagination('plugins', filteredList.length);
@@ -4417,6 +4598,7 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
         message: data.length > 0 && app.hasActiveFilters(st) ? app.t('common.noMatches') : app.t('plugins.empty'),
         filtered: app.hasActiveFilters(st)
       });
+      app.renderRows('plugins', el.pluginsBody, []);
       app.toggleTableVisibility('pluginsTable', false);
       return;
     }
@@ -4424,9 +4606,9 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
     app.hideEmptyState(el.noPlugins);
     app.toggleTableVisibility('pluginsTable', true);
 
-    const fragment = document.createDocumentFragment();
-    list.forEach((plugin) => {
+    const rows = list.map((plugin) => {
       const tr = document.createElement('tr');
+      tr.patchKey = String(plugin && plugin.id || '');
       const pluginID = String(plugin && plugin.id || '').trim();
       const pending = pluginID && app.isRowPending && app.isRowPending('plugin', pluginID);
       const info = pluginStatusInfo(plugin);
@@ -4476,93 +4658,88 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       const update = plugin._pendingUpdate;
       const appliedVersion = update && update.applied_version || plugin.version || '';
       const detectedVersion = update && update.detected_version || '';
-      const versionText = appliedVersion && detectedVersion && appliedVersion !== detectedVersion
+      const knownVersion = appliedVersion && detectedVersion && appliedVersion !== detectedVersion
         ? appliedVersion + ' -> ' + detectedVersion
         : (detectedVersion || appliedVersion);
+      const versionText = knownVersion === 'builtin' ? app.t('plugins.status.builtin') : knownVersion;
       tr.appendChild(app.createCell(versionText ? app.createNode('span', {
         className: 'plugin-text-truncate',
         text: versionText,
         title: update ? pluginUpdateChoiceTitle(update) : versionText
       }) : app.emptyCellNode('stat-muted'), 'plugin-cell-tight'));
       tr.appendChild(app.createCell(pluginControlsNode(plugin), 'plugin-cell-tight'));
-      fragment.appendChild(tr);
+      return tr;
     });
 
-    el.pluginsBody.appendChild(fragment);
+    app.renderRows('plugins', el.pluginsBody, rows);
   };
 
-  app.loadPlugins = async function loadPlugins(options) {
-    const opts = options || {};
+  app.loadPlugins = async function loadPlugins() {
+    app.state.plugins.readAt = Date.now();
     try {
       const resp = await app.apiCall('GET', '/api/plugins');
       app.state.plugins.catalog = resp || {};
       app.state.plugins.data = Array.isArray(resp && resp.plugins) ? resp.plugins : [];
+      app.noteListLoad(app.el.noPlugins);
       renderPluginPageTabs();
       app.renderPluginsTable();
-      if (opts.notify) app.notify('success', app.t('toast.refreshed', { item: app.t('plugins.title') }));
       return true;
     } catch (e) {
       if (e.message !== 'unauthorized') {
         console.error('load plugins:', e);
-        if (opts.notify) app.notify('error', app.t('errors.actionFailed', {
-          action: app.t('plugins.refresh'),
-          message: app.translateValidationMessage(e.message)
-        }));
+        if (app.noteListLoad(app.el.noPlugins, e)) app.renderPluginsTable();
       }
       return false;
     }
   };
 
-  app.togglePluginUpdateSelection = function togglePluginUpdateSelection(pluginId, selected) {
-    const id = String(pluginId || '').trim();
-    if (!id || app.state.plugins.applyingUpdate) return;
-    const updates = pluginUpdateMap(app.state.plugins.catalog && app.state.plugins.catalog.hot_reload);
-    if (!updates.has(id)) return;
-    app.state.plugins.selectedUpdateIDs = app.state.plugins.selectedUpdateIDs || {};
-    if (selected) app.state.plugins.selectedUpdateIDs[id] = true;
-    else delete app.state.plugins.selectedUpdateIDs[id];
-    app.renderPluginsTable();
-  };
-
-  app.applyPluginUpdate = async function applyPluginUpdate() {
-    if (!app.pluginRemoteInstallEnabled()) return;
-    const hotReload = app.state.plugins.catalog && app.state.plugins.catalog.hot_reload;
-    const pluginIDs = selectedPluginUpdateIDs();
-    if (app.state.plugins.applyingUpdate || !hotReload || pluginIDs.length === 0) return;
-    app.state.plugins.applyingUpdate = true;
-    app.renderPluginsTable();
-    try {
-      const resp = await (typeof app.pluginAdminAPICall === 'function' ? app.pluginAdminAPICall : app.apiCall)('POST', '/api/plugins/reload', { plugin_ids: pluginIDs });
-      app.state.plugins.catalog = resp || {};
-      app.state.plugins.data = Array.isArray(resp && resp.plugins) ? resp.plugins : [];
-      app.state.plugins.selectedUpdateIDs = {};
-      renderPluginPageTabs();
-      app.renderPluginsTable();
-      app.notify('success', app.t('plugins.update.appliedSelected', { count: pluginIDs.length }));
-    } catch (e) {
-      await app.loadPlugins();
-      const message = e && e.message ? e.message : String(e);
-      app.notify('error', app.t('plugins.update.failed', { message }));
-    } finally {
-      app.state.plugins.applyingUpdate = false;
-      app.renderPluginsTable();
+  // The running plugins that cannot work without this one, directly or
+  // through another: the host stops them together with it.
+  function pluginsThatNeed(id) {
+    const running = (app.state.plugins.data || []).filter((plugin) => plugin && plugin.enabled !== false &&
+      !/^(disabled|error)$/i.test(String(plugin.status || '')));
+    const stopped = new Set([id]);
+    const found = [];
+    for (let before = -1; before !== found.length;) {
+      before = found.length;
+      running.forEach((plugin) => {
+        if (stopped.has(plugin.id)) return;
+        if (!(plugin.dependencies || []).some((dependency) => dependency && !dependency.optional && stopped.has(dependency.id))) return;
+        stopped.add(plugin.id);
+        found.push(plugin);
+      });
     }
-  };
+    return found;
+  }
+
+  function confirmDisablePlugin(id) {
+    const name = (plugin) => plugin && plugin.name || plugin && plugin.id || id;
+    const parts = [app.t('plugins.disable.message')];
+    const others = pluginsThatNeed(id);
+    if (others.length) parts.push(app.t('plugins.disable.others', { names: others.map(name).join(app.t('settings.listSeparator')) }));
+    return app.confirmAction({
+      title: app.t('plugins.disable.title', { name: name((app.state.plugins.data || []).find((plugin) => plugin && plugin.id === id)) }),
+      message: parts.join('\n\n'),
+      confirmText: app.t('common.disable'),
+      danger: true
+    });
+  }
 
   app.togglePluginEnabled = async function togglePluginEnabled(pluginId, enabled) {
     const id = String(pluginId || '').trim();
     if (!id || id === 'veer_core') return;
     if (app.isRowPending && app.isRowPending('plugin', id)) return;
     const willEnable = !!enabled;
+    if (!willEnable && !await confirmDisablePlugin(id)) return;
     if (app.setRowPending) app.setRowPending('plugin', id, true);
     app.renderPluginsTable();
     try {
-      await (typeof app.pluginAdminAPICall === 'function' ? app.pluginAdminAPICall : app.apiCall)('PUT', '/api/plugins/' + encodeURIComponent(id) + '/state', { enabled: willEnable });
+      await app.apiCall('PUT', '/api/plugins/' + encodeURIComponent(id) + '/state', { enabled: willEnable });
       await app.loadPlugins();
       app.notify('success', app.t(willEnable ? 'toast.enabled' : 'toast.disabled', { item: app.t('noun.plugin') }));
     } catch (e) {
       const message = e && e.message ? e.message : String(e);
-      app.notify('error', app.t('errors.operationFailed', { message: message }));
+      if (message !== 'unauthorized') app.notify('error', app.t('errors.operationFailed', { message: message }));
     } finally {
       if (app.setRowPending) app.setRowPending('plugin', id, false);
       app.renderPluginsTable();
@@ -4621,7 +4798,11 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       return;
     }
     panel.dataset.loaded = 'loading';
-    if (iframe.dataset) iframe.dataset.ready = '';
+    // A page shown already is replaced in place: no placeholder, the frame
+    // keeps its height and the dashboard its scroll position.
+    const again = !!(iframe.dataset && iframe.dataset.ready === '1' && iframe.style.height);
+    if (again) holdPluginFrame(iframe);
+    else if (iframe.dataset) iframe.dataset.ready = '';
     setPluginPageLoadingState(page.tabID, true);
     try {
       const html = await fetchDecoratedPluginHTML(page.plugin, page.entry);
@@ -4629,9 +4810,11 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       preparePluginFrame(iframe, page.plugin, page.entry);
       iframe.src = 'about:blank';
       iframe.srcdoc = html;
+      if (again && typeof setTimeout === 'function') setTimeout(() => releasePluginFrame(iframe), PLUGIN_FRAME_HOLD_MS);
       // A page that never reports its height still appears.
       if (typeof setTimeout === 'function') setTimeout(() => { if (iframe.dataset && iframe.dataset.ready === '') iframe.dataset.ready = '1'; }, 4000);
     } catch (e) {
+      pluginFrameHolds.delete(iframe);
       panel.dataset.loaded = '';
       if (iframe.dataset) iframe.dataset.ready = '1';
       if (e.message !== 'unauthorized') {
@@ -4669,6 +4852,8 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
 
   if (app.__enablePluginTests) {
     app.__pluginLinkRowsForTest = pluginVirtualLinkItems;
+    app.__pluginPagesForTest = pluginPages;
+    app.__pluginHostThemeForTest = pluginHostTheme;
     app.__createPluginLinkCardForTest = createPluginVirtualLinkCard;
     app.__createPluginTabPanelForTest = createPluginTabPanel;
     app.__decoratePluginHTMLForTest = decoratePluginHTML;
@@ -4713,11 +4898,6 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
         e.stopPropagation();
         togglePluginPopover(trigger);
       }
-    });
-    document.addEventListener('change', (e) => {
-      const checkbox = e.target.closest && e.target.closest('.plugin-update-checkbox[data-plugin-id]');
-      if (!checkbox) return;
-      app.togglePluginUpdateSelection(checkbox.dataset.pluginId, checkbox.checked);
     });
   }
   if (window && typeof window.addEventListener === 'function') {

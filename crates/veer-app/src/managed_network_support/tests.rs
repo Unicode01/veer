@@ -108,6 +108,7 @@ fn guest_nic(vmid: &str, guest: &str) -> ManagedNetworkPVEGuestNIC {
         config_key: "net0".into(),
         bridge: "vmbr1".into(),
         mac_address: "bc:24:11:31:53:db".into(),
+        ..Default::default()
     }
 }
 
@@ -155,7 +156,7 @@ fn pve_guest_link_candidates_include_lxc_veth() {
 #[test]
 fn detect_detached_pve_guest_link_supports_lxc_veth() {
     let (detached, name) = detect_managed_network_detached_pve_guest_link(
-        &ManagedNetworkPVEBridgeBinding { vmid: "101".into(), slot: "0".into(), bridge: "vmbr1".into() },
+        &ManagedNetworkPVEBridgeBinding { vmid: "101".into(), slot: "0".into(), bridge: "vmbr1".into(), ..Default::default() },
         "vmbr1",
         &HashMap::from([("veth101i0".to_string(), "vmbr9".to_string())]),
     );
@@ -241,7 +242,7 @@ fn repair_pve_bridge_links_prefers_fwpr_when_present() {
     let ops = FakeRepairLinkOps::new(&[&bridge("vmbr1", 10, 0), &dummy("fwpr100p0", 11, 0, 0), &dummy("tap100i0", 12, 0, 0)]);
     let (result, err) = repair_managed_network_pve_bridge_links(
         &vmbr1_networks(),
-        &[ManagedNetworkPVEBridgeBinding { vmid: "100".into(), slot: "0".into(), bridge: "vmbr1".into() }],
+        &[ManagedNetworkPVEBridgeBinding { vmid: "100".into(), slot: "0".into(), bridge: "vmbr1".into(), ..Default::default() }],
         &ops,
     );
     err.unwrap();
@@ -257,7 +258,7 @@ fn repair_pve_bridge_links_falls_back_to_lxc_veth() {
     let ops = FakeRepairLinkOps::new(&[&bridge("vmbr1", 10, 0), &dummy("veth101i0", 11, 0, 0)]);
     let (result, err) = repair_managed_network_pve_bridge_links(
         &vmbr1_networks(),
-        &[ManagedNetworkPVEBridgeBinding { vmid: "101".into(), slot: "0".into(), bridge: "vmbr1".into() }],
+        &[ManagedNetworkPVEBridgeBinding { vmid: "101".into(), slot: "0".into(), bridge: "vmbr1".into(), ..Default::default() }],
         &ops,
     );
     err.unwrap();

@@ -805,6 +805,8 @@ pub fn plugin_resource_migration_error_is_pending(err: &anyhow::Error) -> bool {
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]
+mod bundled_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod runtime_tests;

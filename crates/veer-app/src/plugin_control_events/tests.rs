@@ -870,6 +870,136 @@ fn durable_event_schedules_next_retry_and_idle_recovery() {
     assert!(sub.queue_len() == 1 && sub.last_error().is_empty(), "queued batch reread database: {:?}", sub.last_error());
 }
 
+/// A runtime that knows the plugin without its files, and the plugin with
+/// `count` durable subscriptions to its own `changed` topic.
+fn durable_subscriptions_runtime(db: &Db, plugin_id: &str, count: usize) -> (Arc<PluginControlManager>, BTreeMap<String, LoadedPlugin>) {
+    let mut plugin = event_plugin(plugin_id, &["event", "worker"]);
+    let subscriptions: Vec<PluginEventSubscription> = (0..count)
+        .map(|i| {
+            let mut spec = PluginEventSubscription {
+                id: format!("changes{i}"),
+                topic: format!("plugin.{plugin_id}.changed"),
+                delivery: PLUGIN_EVENT_DELIVERY_DURABLE.to_string(),
+                max_attempts: 1,
+                ..Default::default()
+            };
+            normalize_plugin_event_subscription(&plugin, &mut spec).expect("normalize durable subscription");
+            spec
+        })
+        .collect();
+    plugin.event_subscriptions = subscriptions.into();
+    let rt = new_test_runtime(db, &test_config(std::path::Path::new("")));
+    let plugins = BTreeMap::from([(plugin_id.to_string(), plugin)]);
+    rt.mu.lock().plugins = Some(plugins.clone());
+    (rt, plugins)
+}
+
+/// Adds the plugin's first subscription without its delivery thread.
+fn add_subscription_without_thread(rt: &PluginControlManager, plugins: &BTreeMap<String, LoadedPlugin>, plugin_id: &str) -> Arc<PluginControlEventSubscriptionRuntime> {
+    let sub = PluginControlEventSubscriptionRuntime::new(plugin_id, plugins[plugin_id].event_subscriptions[0].clone());
+    rt.ext.events.subscriptions.lock().insert(subscription_key(plugin_id, &sub.spec.id), sub.clone());
+    sub
+}
+
+/// The recovery scan reads the store at any moment, also right after a
+/// publication has stored its delivery and before it has queued it. The
+/// delivery still belongs to the publication: it counts as enqueued, runs
+/// once, and is pending before anything can acknowledge it.
+#[test]
+fn durable_publications_keep_their_deliveries_from_the_recovery_scan() {
+    const EVENTS: u64 = 200;
+    let db = open_test_db();
+    let (rt, plugins) = durable_subscriptions_runtime(&db, "durable_race", 1);
+    let _closer = Closer(rt.clone());
+    let sub = add_subscription_without_thread(&rt, &plugins, "durable_race");
+
+    // The delivery thread, but scanning the store all the time and
+    // acknowledging at once.
+    let done = Arc::new(AtomicBool::new(false));
+    let scanner = {
+        let (rt, db, sub, done) = (rt.clone(), db.clone(), sub.clone(), done.clone());
+        std::thread::spawn(move || {
+            let mut lowest = 0;
+            while !done.load(Ordering::SeqCst) {
+                enqueue_due_durable_plugin_events(Some(&db), &sub);
+                while let Some(event) = sub.try_recv() {
+                    rt.finish_durable_plugin_event_delivery(&sub, &event, None);
+                    lowest = lowest.min(sub.durable_pending.load(Ordering::SeqCst));
+                }
+            }
+            lowest
+        })
+    };
+    let mut wrong = Vec::new();
+    for value in 0..EVENTS {
+        let result = rt.publish_plugin_control_event(publication("plugin.durable_race.changed", "durable_race", "durable_race", 1, &format!(r#"{{"value":{value}}}"#)));
+        if result.persisted != 1 || result.enqueued != 1 || result.deferred != 0 {
+            wrong.push(result);
+        }
+        // Never a full queue, which defers for good reason.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sub.delivered.load(Ordering::SeqCst) <= value {
+            assert!(Instant::now() < deadline, "delivery {value} did not finish: {:?}", rt.plugin_event_bus_snapshot("durable_race"));
+            std::thread::yield_now();
+        }
+    }
+    done.store(true, Ordering::SeqCst);
+    let lowest = scanner.join().expect("recovery scanner");
+    let stats = rt.plugin_event_bus_snapshot("durable_race");
+    assert!(wrong.is_empty(), "{} of {EVENTS} publications lost their delivery to the scan, first {:?}; lowest pending {lowest}, stats = {stats:?}", wrong.len(), wrong[0]);
+    assert_eq!(lowest, 0, "pending deliveries fell below zero");
+    assert!(
+        stats.delivered == EVENTS && stats.enqueued == EVENTS && stats.errors == 0 && stats.durable_pending == 0,
+        "stats after {EVENTS} publications = {stats:?}"
+    );
+}
+
+/// A publication the store refuses leaves nothing claimed or pending.
+#[test]
+fn durable_publication_that_is_not_stored_leaves_nothing_pending() {
+    let db = open_test_db();
+    let (rt, plugins) = durable_subscriptions_runtime(&db, "durable_refused", 1);
+    let _closer = Closer(rt.clone());
+    let sub = add_subscription_without_thread(&rt, &plugins, "durable_refused");
+    db.close().unwrap();
+    let result = rt.publish_plugin_control_event(publication("plugin.durable_refused.changed", "durable_refused", "durable_refused", 1, "{}"));
+    assert!(result.matched == 1 && result.rejected == 1 && result.persisted == 0 && result.enqueued == 0 && result.deferred == 0, "refused publication = {result:?}");
+    assert!(sub.last_error().contains("persist durable event"), "last error = {:?}", sub.last_error());
+    assert_eq!(sub.durable_pending.load(Ordering::SeqCst), 0, "a refused delivery is not pending");
+    assert!(sub.durable_in_flight.lock().is_empty(), "a refused delivery is not in flight");
+}
+
+/// Publications go on while subscriptions start: what the store already
+/// holds and what is published meanwhile are each counted once.
+#[test]
+fn durable_subscription_start_counts_concurrent_publications_once() {
+    let db = open_test_db();
+    let (rt, plugins) = durable_subscriptions_runtime(&db, "durable_start", 8);
+    let _closer = Closer(rt.clone());
+    let in_store = |id: &str, status: &str| store::count_plugin_event_deliveries(Some(&*db), "durable_start", id, status).unwrap();
+    for round in 1..=10 {
+        let publisher = {
+            let rt = rt.clone();
+            std::thread::spawn(move || {
+                let mut published = 0;
+                while published < 3 {
+                    published += rt.publish_plugin_control_event(publication("plugin.durable_start.changed", "durable_start", "durable_start", 1, "{}")).matched.min(1);
+                }
+            })
+        };
+        reconcile_plugin_event_subscriptions(&rt, &plugins);
+        publisher.join().expect("publisher");
+        // The plugin has no files: the one attempt of every delivery fails.
+        for sub in rt.plugin_event_subscriptions("durable_start") {
+            wait_until("every delivery finished", Duration::from_secs(5), || sub.errors.load(Ordering::SeqCst) == 3);
+            let counted = (sub.durable_pending.load(Ordering::SeqCst), sub.dead_letters.load(Ordering::SeqCst));
+            assert_eq!(counted, (0, 3 * round), "pending and dead deliveries of {} after round {round}", sub.spec.id);
+            assert_eq!(counted, (in_store(&sub.spec.id, store::PLUGIN_EVENT_DELIVERY_PENDING), in_store(&sub.spec.id, store::PLUGIN_EVENT_DELIVERY_DEAD)));
+        }
+        reconcile_plugin_event_subscriptions(&rt, &BTreeMap::new());
+    }
+}
+
 /// Go TestPluginActionAndEventSchemaVersionsAreImmutable (the event half).
 #[test]
 fn event_schema_versions_are_immutable() {

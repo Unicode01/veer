@@ -2,7 +2,7 @@
   const app = window.VeerApp;
   if (!app) return;
 
-  app.refreshRuleInterfaceSelectors = function refreshRuleInterfaceSelectors() {
+  app.refreshRuleInterfaceSelectors = function refreshRuleInterfaceSelectors(inIP) {
     const el = app.el;
     app.populateInterfacePicker(el.inInterface, el.inInterfacePicker, el.inInterfaceOptions, {
       preserveSelected: true
@@ -10,7 +10,7 @@
     app.populateInterfacePicker(el.outInterface, el.outInterfacePicker, el.outInterfaceOptions, {
       preserveSelected: true
     });
-    app.populateIPSelect(el.inInterface, el.inIP, el.inIP.value);
+    app.populateIPSelect(el.inInterface, el.inIP, inIP || el.inIP.value);
     app.refreshRuleSourceIPOptions(el.ruleOutSourceIP.value);
   };
 
@@ -62,12 +62,11 @@
     app.$('ruleRemark').value = rule.remark || '';
     app.populateTagSelect(app.$('ruleTag'), rule.tag);
     el.inInterface.value = rule.in_interface || '';
-    el.inIP.value = rule.in_ip || '';
     app.$('inPort').value = rule.in_port;
     el.outInterface.value = rule.out_interface || '';
     el.ruleOutSourceIP.value = rule.out_source_ip || '';
     app.$('outIP').value = rule.out_ip;
-    app.refreshRuleInterfaceSelectors();
+    app.refreshRuleInterfaceSelectors(rule.in_ip);
     app.$('outPort').value = rule.out_port;
     app.$('protocol').value = rule.protocol;
     app.$('ruleTransparent').checked = !!rule.transparent;
@@ -84,12 +83,11 @@
     app.$('ruleRemark').value = rule.remark || '';
     app.populateTagSelect(app.$('ruleTag'), rule.tag);
     el.inInterface.value = rule.in_interface || '';
-    el.inIP.value = rule.in_ip || '';
     app.$('inPort').value = rule.in_port;
     el.outInterface.value = rule.out_interface || '';
     el.ruleOutSourceIP.value = rule.out_source_ip || '';
     app.$('outIP').value = rule.out_ip;
-    app.refreshRuleInterfaceSelectors();
+    app.refreshRuleInterfaceSelectors(rule.in_ip);
     app.$('outPort').value = rule.out_port;
     app.$('protocol').value = rule.protocol;
     app.$('ruleTransparent').checked = !!rule.transparent;
@@ -100,7 +98,10 @@
   app.exitRuleEditMode = function exitRuleEditMode() {
     app.setRuleFormAdd();
     app.el.ruleForm.reset();
-    app.refreshRuleInterfaceSelectors();
+    // A form reset leaves hidden inputs alone.
+    app.el.inInterface.value = '';
+    app.el.outInterface.value = '';
+    app.refreshRuleInterfaceSelectors('0.0.0.0');
     app.updateRuleTransparentWarning();
   };
 
@@ -143,12 +144,22 @@
   app.translateRuntimeReason = function translateRuntimeReason(reason) {
     const text = String(reason || '').trim();
     if (!text) return '';
+    // What a build without userspace forwarding says of a rule the kernel
+    // does not carry.
+    const notForwarded = /^not forwarded: (.+?)(?: \(this build of veer has no userspace forwarding\))?$/.exec(text);
+    if (notForwarded) {
+      return notForwarded[1] === 'this build of veer has no userspace forwarding'
+        ? app.t('runtimeReason.kernelOnly')
+        : app.t('runtimeReason.notForwarded', { reason: app.translateRuntimeReason(notForwarded[1]) });
+    }
     const xdpGenericDisabledReason = 'xdp dataplane generic/mixed attachment is disabled by xdp_generic=false';
     const xdpVethNATRedirectPrefix = 'xdp dataplane nat redirect over veth is disabled on ';
 
     const translated = {
       'kernel dataplane does not support mixed IPv4/IPv6 forwarding': app.t('runtimeReason.kernelMixedFamily'),
       'kernel dataplane currently does not support transparent IPv6 rules': app.t('runtimeReason.kernelTransparentIPv6'),
+      'kernel dataplane does not forward to an address of this host': app.t('runtimeReason.kernelLocalBackend'),
+      'the rule asks for the userspace engine': app.t('runtimeReason.asksUserspace'),
       'xdp dataplane generic/mixed attachment is disabled by xdp_generic=false': app.t('runtimeReason.xdpGenericDisabled')
     };
 
@@ -168,6 +179,7 @@
       ? app.translateRuntimeReason(rule.fallback_reason || rule.kernel_reason || '')
       : String(rule.fallback_reason || rule.kernel_reason || '').trim();
     let badgeClass = 'badge-userspace';
+    if (effective === 'none') badgeClass = rule.enabled === false ? 'badge-disabled' : 'badge-error';
     let badgeText = app.t('rule.engine.effective.' + effective);
     if (effective === 'kernel') {
       if (kernelEngine === 'xdp') {
@@ -185,7 +197,8 @@
       }
     }
     let hintKey = '';
-    if (rule.fallback_reason) hintKey = 'rule.engine.hint.fallback';
+    if (effective === 'none') hintKey = '';
+    else if (rule.fallback_reason) hintKey = 'rule.engine.hint.fallback';
     else if (effective === 'kernel') hintKey = 'rule.engine.hint.kernelActive';
     else if (!rule.kernel_eligible) hintKey = 'rule.engine.hint.userspaceOnly';
 
@@ -295,17 +308,17 @@
 
     if (app.el.rulesSelectionMeta) {
       app.el.rulesSelectionMeta.hidden = selectedCount === 0;
-      app.el.rulesSelectionMeta.textContent = selectedCount > 0
+      app.setText(app.el.rulesSelectionMeta, selectedCount > 0
         ? app.t('rule.selection.summary', { count: selectedCount })
-        : '';
+        : '');
     }
 
     if (app.el.batchDeleteRulesBtn) {
       app.el.batchDeleteRulesBtn.disabled = selectedCount === 0 || st.batchDeleting;
       app.el.batchDeleteRulesBtn.classList.toggle('is-busy', st.batchDeleting);
-      app.el.batchDeleteRulesBtn.textContent = st.batchDeleting
+      app.setText(app.el.batchDeleteRulesBtn, st.batchDeleting
         ? app.t('common.processing')
-        : app.t('rule.batch.delete');
+        : app.t('rule.batch.delete'));
     }
 
     app.syncRulesSelectionState(pageItems);
@@ -407,10 +420,16 @@
       'must be a specific non-loopback IPv4 address': app.t('validation.sourceIPSpecific'),
       'must be omitted when transparent mode is enabled': app.t('validation.sourceIPTransparent'),
       'must be between 1 and 65535': app.t('validation.portRange'),
+      'must be at most 100 characters': app.t('validation.textTooLong', { max: 100 }),
+      'must be at most 500 characters': app.t('validation.textTooLong', { max: 500 }),
       'must be tcp, udp, or tcp+udp': app.t('validation.protocol'),
       'must include one or more of tcp, udp, icmp': app.t('validation.egressNATProtocol'),
       'must be symmetric or full_cone': app.t('validation.egressNATNatType'),
       'must be auto, userspace, or kernel': app.t('validation.enginePreference'),
+      'must not be userspace: this build of veer has no userspace forwarding': app.t('validation.kernelOnlyEngine'),
+      'is required: this build of veer forwards in the kernel only': app.t('validation.kernelOnlyInterface'),
+      'must have the address family of in_ip: this build of veer forwards in the kernel only': app.t('validation.kernelOnlyFamily'),
+      'must not be an address of this host: this build of veer forwards in the kernel only': app.t('validation.kernelOnlyLocal'),
       'interface does not exist on this host': app.t('validation.interfaceMissing'),
       'must be assigned to the selected outbound interface': app.t('validation.sourceIPOutboundInterface'),
       'must be assigned to a local interface': app.t('validation.sourceIPLocal'),
@@ -436,6 +455,7 @@
       'egress nat not found': app.t('validation.egressNATNotFound'),
       'must be one of create, existing': app.t('validation.managedNetworkBridgeMode'),
       'bridge interface does not exist on this host': app.t('validation.managedNetworkBridgeMissing'),
+      'must be an interface name of at most 15 characters without spaces, slashes or colons': app.t('validation.managedNetworkBridgeName'),
       'bridge name is already used by a non-bridge interface': app.t('validation.managedNetworkBridgeNameConflict'),
       'bridge_mtu must be between 0 and 65535': app.t('validation.managedNetworkBridgeMTU'),
       'must stay inside managed network ipv4_cidr': app.t('validation.managedNetworkReservationIPv4InsideCIDR'),
@@ -569,7 +589,6 @@
     const list = pageInfo.items;
     const selection = app.getRuleSelection();
 
-    app.clearNode(el.rulesBody);
     app.updateSortIndicators('rulesTable', st);
     app.renderFilterMeta('rules', filteredList.length, st.data.length);
     app.renderRulesToolbar(filteredList, list);
@@ -582,6 +601,7 @@
         showAction: st.data.length === 0 && !app.hasActiveFilters(st),
         filtered: app.hasActiveFilters(st)
       });
+      app.renderRows('rules', el.rulesBody, []);
       app.toggleTableVisibility('rulesTable', false);
       app.renderOverview();
       return;
@@ -590,9 +610,9 @@
     app.hideEmptyState(el.noRules);
     app.toggleTableVisibility('rulesTable', true);
 
-    const fragment = document.createDocumentFragment();
-    list.forEach((rule) => {
+    const rows = list.map((rule) => {
       const tr = document.createElement('tr');
+      tr.patchKey = rule.id;
       const pending = app.isRowPending('rule', rule.id);
       const info = app.statusInfo(rule.status, rule.enabled);
       const engine = typeof app.getRuleEngineInfo === 'function'
@@ -604,7 +624,7 @@
           };
       const statusTitle = [
         app.t('common.status') + ': ' + info.text,
-        rule.runtime_error ? app.t('workers.runtimeError') + ': ' + rule.runtime_error : '',
+        rule.runtime_error ? app.t('workers.runtimeError') + ': ' + app.translateRuntimeReason(rule.runtime_error) : '',
         engine.title || ''
       ].filter(Boolean).join('\n');
       const toggleClass = rule.enabled ? 'btn-disable' : 'btn-enable';
@@ -667,15 +687,16 @@
         {
           className: 'btn-delete',
           text: app.t('common.delete'),
+          danger: true,
           dataset: { id: rule.id, type: 'rule' },
           disabled: pending
         }
       ], pending), 'cell-actions'));
 
-      fragment.appendChild(tr);
+      return tr;
     });
 
-    el.rulesBody.appendChild(fragment);
+    app.renderRows('rules', el.rulesBody, rows);
 
     app.renderOverview();
   };
@@ -683,12 +704,14 @@
   app.loadRules = async function loadRules() {
     try {
       app.state.rules.data = await app.apiCall('GET', '/api/rules');
+      app.noteListLoad(app.el.noRules);
       app.pruneRuleSelection();
       app.markDataFresh();
       app.renderRulesTable();
       if (typeof app.renderRuleStatsTable === 'function') app.renderRuleStatsTable();
     } catch (e) {
       if (e.message !== 'unauthorized') console.error('load rules:', e);
+      if (app.noteListLoad(app.el.noRules, e)) app.renderRulesTable();
     }
   };
 

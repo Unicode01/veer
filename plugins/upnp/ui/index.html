@@ -8,7 +8,6 @@
     /* UPnP */
     .upnp-form-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; align-items: end; }
     .upnp-form-grid > .upnp-wide { grid-column: span 2; }
-    .upnp-form-grid > .upnp-full { grid-column: 1 / -1; }
     .upnp-check { display: flex; align-items: center; min-height: 32px; }
     .upnp-check label { display: inline-flex; align-items: center; gap: 8px; color: var(--veer-text); font-size: var(--veer-fs-md); cursor: pointer; }
     .upnp-head-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
@@ -108,6 +107,7 @@
           'confirm.discardMessage': '重新加载会用已保存的设置替换表单里的修改。',
           'action.discard': '放弃并重新加载',
           'action.cancel': '取消',
+          'status.unread': '读不到服务状态：{{error}}',
           'notice.hostReadOnly': '宿主只读模式已开启：UPnP 后台服务已实时暂停局域网 SOAP 端口映射增删，查询保持可用。',
           'notice.soapReadOnly': '已开启 SOAP 只读模式：局域网客户端的端口映射增删请求将被拒绝。',
           'confirm.revokeTitle': '撤销端口映射',
@@ -191,6 +191,7 @@
           'confirm.discardMessage': 'Reloading replaces the changes in the form with the saved settings.',
           'action.discard': 'Discard and Reload',
           'action.cancel': 'Cancel',
+          'status.unread': 'The status of the service could not be read: {{error}}',
           'notice.hostReadOnly': 'Host read-only mode is active: the UPnP service thread has paused LAN SOAP mapping changes while queries remain available.',
           'notice.soapReadOnly': 'SOAP read-only mode is enabled: LAN client port mapping mutations are rejected.',
           'confirm.revokeTitle': 'Revoke Port Mapping',
@@ -365,6 +366,8 @@
 
       let busy = false;
       let statusInFlight = false;
+      // The last failed read of the status, until one works.
+      let statusError = null;
       // F.action() resolves to the API response; a query action's data is in
       // its `result`. Apply actions answer without one.
       async function query(name, payload) {
@@ -372,15 +375,24 @@
         return response && response.result && typeof response.result === 'object' ? response.result : null;
       }
 
+      // For what the poll draws: changes the nodes on the page in place, so a
+      // click under way, the focus and selected text outlive the tick. An
+      // older host has no F.patch: there the part is rebuilt.
+      function redraw(parent, nodes) {
+        if (F.patch) F.patch(parent, nodes);
+        else parent.replaceChildren.apply(parent, nodes);
+      }
+
       // F.table turns every cell into text; these rows hold pills and buttons.
       // roles[i] marks a column as 'status' or 'actions' for the stacked phone layout,
       // or 'wrap' for free text that wraps in its cell.
-      function nodeTable(headers, rows, roles) {
+      // keys[i] names a row, so a redraw finds it again.
+      function nodeTable(headers, rows, roles, keys) {
         roles = roles || [];
         return F.h('div', null, [F.h('table', { className: F.classes.table }, [
           F.h('thead', null, F.h('tr', null, headers.map(function (header) { return F.h('th', { text: header }); }))),
-          F.h('tbody', null, rows.map(function (row) {
-            return F.h('tr', null, row.map(function (value, index) {
+          F.h('tbody', null, rows.map(function (row, number) {
+            const line = F.h('tr', null, row.map(function (value, index) {
               const cell = F.h('td', null, [value instanceof Node ? value : (value == null || value === '' ? '—' : String(value))]);
               if (headers[index]) cell.setAttribute('data-label', headers[index]);
               if (roles[index] === 'status') cell.className = F.classes.cellStatus;
@@ -388,6 +400,8 @@
               if (roles[index] === 'wrap') cell.className = F.classes.cellWrap || 'veer-cell-wrap';
               return cell;
             }));
+            if (keys) line.patchKey = keys[number];
+            return line;
           }))
         ])]);
       }
@@ -417,7 +431,7 @@
       let dirtyEpoch = 0;
       const dirtyNote = F.h('div', { attrs: { hidden: true } });
       function renderDirtyNote() {
-        dirtyNote.replaceChildren.apply(dirtyNote, dirty ? [note(T('status.unsaved'), 'warn', 'unsaved:' + dirtyEpoch)] : []);
+        redraw(dirtyNote, dirty ? [note(T('status.unsaved'), 'warn', 'unsaved:' + dirtyEpoch)] : []);
         dirtyNote.hidden = !dirty;
       }
       function setDirty(value) {
@@ -435,32 +449,28 @@
       const refreshBtn = F.button('', loadStatus, true);
       const clearAllBtn = F.button('', clearAllMappings, true);
 
-      const kpiState = F.stat('', '—');
-      const kpiWan = F.stat('', '—');
-      const kpiMappings = F.stat('', '0');
-      const kpiReqs = F.stat('', '0 / 0');
-      const kpiStrip = F.h('div', { className: F.classes.grid || 'veer-stats' }, [kpiState, kpiWan, kpiMappings, kpiReqs]);
+      const kpiStrip = F.h('div', { className: F.classes.grid || 'veer-stats' });
 
       const warningsWrap = F.h('div', { className: 'upnp-notes' });
       const mappingsBody = F.h('div');
       const listenersBody = F.h('div');
 
       // Form inputs
-      const fEnabled = F.h('input', { attrs: { type: 'checkbox' } });
+      const fEnabled = F.h('input', { className: F.classes.input, attrs: { type: 'checkbox' } });
       const fWanId = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'text', placeholder: 'default' } });
       const fWanIface = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'text', placeholder: 'eth1' } });
       const fLanIfaces = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'text', placeholder: 'br-lan' } });
       const fHttpPort = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'number', min: 1024, max: 65535 } });
       const fFriendly = F.h('input', { className: F.classes.input, attrs: { type: 'text', maxlength: 64 } });
-      const fSecure = F.h('input', { attrs: { type: 'checkbox', checked: true } });
-      const fSoapRo = F.h('input', { attrs: { type: 'checkbox' } });
+      const fSecure = F.h('input', { className: F.classes.input, attrs: { type: 'checkbox', checked: true } });
+      const fSoapRo = F.h('input', { className: F.classes.input, attrs: { type: 'checkbox' } });
       const fCidrs = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'text', placeholder: '192.168.1.0/24' } });
       const fExtPorts = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'text', placeholder: '1024-65535' } });
       const fIntPorts = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'text', placeholder: '1024-65535' } });
       const fMaxMappings = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'number', min: 1, max: 256 } });
       const fDefaultLease = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'number', min: 60, max: 604800 } });
       const fMaxLease = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'number', min: 60, max: 604800 } });
-      const fAllowPerm = F.h('input', { attrs: { type: 'checkbox' } });
+      const fAllowPerm = F.h('input', { className: F.classes.input, attrs: { type: 'checkbox' } });
       const fNotify = F.h('input', { className: F.classes.input + ' veer-mono', attrs: { type: 'number', min: 60, max: 3600 } });
 
       function fillSettingsForm(data) {
@@ -580,18 +590,17 @@
         const stats = statusResponse.stats || st.stats || {};
         const mappings = statusResponse.mappings || [];
         const state = st.state || 'disabled';
+        // Never read: no figure, and no word on what there is.
+        const unknown = !!statusError && !st.state;
 
-        kpiState.firstChild.textContent = T('kpi.state');
-        kpiState.lastChild.textContent = T('state.' + state);
-        kpiWan.firstChild.textContent = T('kpi.wanIp');
-        kpiWan.lastChild.textContent = st.wan_ip || '—';
-        kpiMappings.firstChild.textContent = T('kpi.mappings');
-        kpiMappings.lastChild.textContent = String(mappings.length) + ' / ' + String(st.max_mappings || 64);
-        kpiReqs.firstChild.textContent = T('kpi.requests');
-        kpiReqs.lastChild.textContent = String(stats.soap_requests || 0) + ' / ' + String(stats.mappings_rejected || 0);
+        redraw(kpiStrip, [
+          F.stat(T('kpi.state'), unknown ? '—' : T('state.' + state)),
+          F.stat(T('kpi.wanIp'), st.wan_ip),
+          F.stat(T('kpi.mappings'), unknown ? '—' : String(mappings.length) + ' / ' + String(st.max_mappings || 64)),
+          F.stat(T('kpi.requests'), unknown ? '—' : String(stats.soap_requests || 0) + ' / ' + String(stats.mappings_rejected || 0))
+        ]);
 
         // Warnings
-        warningsWrap.textContent = '';
         const warnings = Array.isArray(st.warnings) ? st.warnings.slice() : [];
         if (st.ssdp_error) warnings.push('SSDP: ' + st.ssdp_error);
         if (st.host_read_only || readOnly()) {
@@ -599,14 +608,15 @@
         } else if (st.soap_read_only) {
           warnings.unshift(T('notice.soapReadOnly'));
         }
-        warnings.forEach(function (w) {
-          warningsWrap.appendChild(note(w, 'warn'));
-        });
+        // A failure that lasts stays on the page; the polls do not repeat it as toasts.
+        const unread = !statusError ? [] : [F.notice
+          ? F.notice(T('status.unread', { error: F.errorText(statusError) }), { tone: 'danger', className: 'upnp-note', dismissible: false })
+          : note(T('status.unread', { error: F.errorText(statusError) }), 'danger')];
+        redraw(warningsWrap, unread.concat(warnings.map(function (w) { return note(w, 'warn'); })));
 
         // Mappings table
-        mappingsBody.textContent = '';
         if (!mappings.length) {
-          mappingsBody.appendChild(F.h('p', { className: 'veer-empty', text: T('mappings.empty') }));
+          redraw(mappingsBody, unknown ? [] : [F.h('p', { className: 'veer-empty', text: T('mappings.empty') })]);
         } else {
           const rows = mappings.map(function (m) {
             const revokeBtn = F.button(T('action.revoke'), function () { revokeMapping(m); }, true);
@@ -625,18 +635,18 @@
               F.h('div', { className: 'upnp-row-actions' }, [revokeBtn])
             ];
           });
-          mappingsBody.appendChild(nodeTable(
+          redraw(mappingsBody, [nodeTable(
             [T('col.proto'), T('col.extPort'), T('col.target'), T('col.desc'), T('col.lease'), T('col.lan'), T('col.actions')],
             rows,
-            [null, null, null, 'wrap', null, null, 'actions']
-          ));
+            [null, null, null, 'wrap', null, null, 'actions'],
+            mappings.map(function (m) { return m.key; })
+          )]);
         }
 
         // Listeners table
-        listenersBody.textContent = '';
         const listeners = Array.isArray(st.listeners) ? st.listeners : [];
         if (!listeners.length && !st.ssdp_listening) {
-          listenersBody.appendChild(F.h('p', { className: 'veer-empty', text: T('listeners.empty') }));
+          redraw(listenersBody, [F.h('p', { className: 'veer-empty', text: unknown ? '—' : T('listeners.empty') })]);
         } else {
           const rows = [];
           if (st.ssdp_listening || st.ssdp_error) {
@@ -655,7 +665,7 @@
               l.error || ''
             ]);
           });
-          listenersBody.appendChild(nodeTable([T('col.interface'), T('col.address'), T('col.state'), T('col.error')], rows, [null, null, 'status', 'wrap']));
+          redraw(listenersBody, [nodeTable([T('col.interface'), T('col.address'), T('col.state'), T('col.error')], rows, [null, null, 'status', 'wrap'])]);
         }
 
         syncButtons();
@@ -675,9 +685,11 @@
         statusInFlight = true;
         try {
           statusResponse = (await query('status')) || statusResponse;
+          statusError = null;
           renderAll();
         } catch (err) {
-          notifyError(err);
+          statusError = err;
+          renderAll();
         } finally {
           statusInFlight = false;
         }
@@ -692,8 +704,11 @@
           const rec = settingsRes && settingsRes.records && settingsRes.records[0];
           fillSettingsForm(rec ? rec.data : SETTINGS_DEFAULTS);
           statusResponse = statusRes || { status: {}, mappings: [], stats: {} };
+          statusError = null;
           renderAll();
         } catch (err) {
+          statusError = err;
+          renderAll();
           notifyError(err);
         }
       }
@@ -722,9 +737,9 @@
           fieldBox('field.defaultLease', fDefaultLease),
           fieldBox('field.maxLease', fMaxLease),
           fieldBox('field.notifyInterval', fNotify),
-          checkBox(fSecure, 'field.secureMode', 'upnp-wide', 'help.secureMode'),
-          checkBox(fSoapRo, 'field.soapReadOnly', 'upnp-wide', 'help.soapReadOnly'),
-          checkBox(fAllowPerm, 'field.allowPermanent', 'upnp-full', 'help.allowPermanent')
+          checkBox(fSecure, 'field.secureMode', '', 'help.secureMode'),
+          checkBox(fSoapRo, 'field.soapReadOnly', '', 'help.soapReadOnly'),
+          checkBox(fAllowPerm, 'field.allowPermanent', '', 'help.allowPermanent')
         ])
       ]);
       settingsCard.querySelector('.upnp-form-grid').addEventListener('input', function () { setDirty(true); });
@@ -734,9 +749,9 @@
         listenersBody
       ]);
 
-      document.body.appendChild(F.h('main', { className: F.classes.page + ' upnp-page' }, [F.stack([intro, kpiStrip, mappingsCard, settingsCard, listenersCard])]));
+      document.body.appendChild(F.h('main', { className: F.classes.page + ' upnp-page' }, [F.stack([F.h('section', { className: 'veer-context' }, [F.h('div', { className: F.classes.toolbar }, [intro])]), kpiStrip, mappingsCard, settingsCard, listenersCard])]));
       if (typeof F.headerActions === 'function') {
-        F.headerActions([saveBtn, refreshBtn]);
+        F.headerActions([refreshBtn, saveBtn]);
       }
 
       F.onReadOnlyChange(function () { syncButtons(); renderAll(); });

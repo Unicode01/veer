@@ -10,6 +10,7 @@ use anyhow::Result;
 use veer_gocompat::log;
 use veer_gocompat::time::{GoDuration, GoTime};
 
+use crate::edition;
 use crate::procmgr::pending::userspace_worker_preserve_on_close;
 use crate::procmgr::{Latch, ProcessManager, WorkerInfo};
 use crate::procmgr_workers::{detach_worker_info, kill_worker_info, unique_worker_infos_by_process};
@@ -78,7 +79,9 @@ impl ProcessManager {
     /// 2 s per background loop).
     pub fn stop_all(&self) {
         self.begin_shutdown();
-        self.mark_plugin_package_probations_clean_shutdown();
+        if edition::PLUGIN_HOST {
+            self.mark_plugin_package_probations_clean_shutdown();
+        }
         self.stop_kernel_netlink_monitor();
         if self.device_table.as_ref().is_some_and(|table| table.enabled()) {
             // Before the kernel runtime closes: the counters are read from
@@ -122,6 +125,11 @@ impl ProcessManager {
         }
         if let Some(rt) = &self.kernel_runtime {
             log_shutdown_step("stop kernel runtime", || rt.close());
+        }
+        // A hot restart keeps the ports as they are: the successor finds
+        // them in the record.
+        if let Some(steering) = self.receive_steering.as_ref().filter(|steering| steering.enabled() && !userspace_worker_preserve_on_close()) {
+            steering.release();
         }
         self.cleanup_plugin_catalog_snapshot();
 

@@ -21,7 +21,11 @@ const PARSE_OBJECT_KEY: u8 = 0;
 const PARSE_OBJECT_VALUE: u8 = 1;
 const PARSE_ARRAY_VALUE: u8 = 2;
 
-const MAX_NESTING_DEPTH: usize = 10000;
+/// Go allows 10000 levels: its stacks grow. Here the decoder recurses on a
+/// thread's fixed stack, and a request nested about 6000 deep ended the
+/// process. serde_json, which the plugins read their data with, stops at the
+/// same depth.
+pub(crate) const MAX_NESTING_DEPTH: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {

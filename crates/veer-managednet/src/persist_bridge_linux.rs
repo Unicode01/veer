@@ -2,7 +2,7 @@
 //! bridge into /etc/network/interfaces.
 
 use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 
 use anyhow::{anyhow, Context, Result};
 use veer_gocompat::fmt::quote;

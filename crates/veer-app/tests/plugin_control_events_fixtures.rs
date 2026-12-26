@@ -244,7 +244,6 @@ fn test_config(plugins_dir: &str) -> Config {
         plugins_enabled_setting: Some(Box::new(true)),
         plugins_min_sandbox_level: "none".to_string(),
         plugins_require_signed: Some(Box::new(false)),
-        plugin_admin_token: "test-plugin-admin".to_string(),
         plugins_dir: plugins_dir.to_string(),
         ..Default::default()
     }
@@ -817,6 +816,7 @@ impl LogRow {
     }
 }
 
+#[cfg_attr(not(feature = "plugin-host"), ignore = "loads plugins from a directory")]
 #[test]
 fn plugin_control_events_match_go() {
     let cases: Vec<Case> = json::from_slice(CASES).unwrap();

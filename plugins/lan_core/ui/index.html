@@ -24,7 +24,7 @@
     .lan-field-label > span:first-child { min-width: 0; overflow-wrap: anywhere; }
     .lan-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 4px; min-width: 0; }
     .lan-title-row > :first-child { margin: 0; min-width: 0; overflow-wrap: anywhere; }
-    /* Settings applied on save: checkbox and label, then the "?" outside the label. */
+    /* Settings applied with the form: checkbox and label, then the "?" outside the label. */
     .lan-check-field, .lan-protocols { display: flex; align-items: center; min-height: 32px; }
     .lan-check-field { gap: 2px; min-width: 0; }
     .lan-check-field label, .lan-protocols label {
@@ -52,12 +52,19 @@
     .lan-dns-info { color: var(--veer-muted); font-size: var(--veer-fs-sm); line-height: 1.5; overflow-wrap: anywhere; }
     .lan-dns-local-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
     .lan-dns-local-row .lan-dns-info { flex: 1 1 240px; }
+    /* Fixed IPs: the list and the form that adds or changes one. */
+    .lan-card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+    .lan-reservation-editor { display: grid; gap: 16px; padding: 16px; border: 1px solid var(--veer-border); border-radius: var(--veer-radius); }
+    .lan-reservation-editor .lan-form-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .lan-reservation-editor .lan-section-title { margin: 0; overflow-wrap: anywhere; }
+    .lan-reservation-actions { justify-content: flex-end; }
+    .lan-row-actions { display: flex; gap: 8px; justify-content: flex-end; }
     @media (max-width: 960px) {
-      .lan-form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .lan-form-grid, .lan-reservation-editor .lan-form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .lan-output-grid { grid-template-columns: minmax(0, 1fr); }
     }
     @media (max-width: 620px) {
-      .lan-form-grid { grid-template-columns: minmax(0, 1fr); }
+      .lan-form-grid, .lan-reservation-editor .lan-form-grid { grid-template-columns: minmax(0, 1fr); }
       .lan-form-grid > :has(.veer-record-picker) { grid-column: auto; }
       .lan-effective-row { grid-template-columns: minmax(0, 1fr); gap: 4px; }
     }
@@ -78,17 +85,20 @@
         'zh-CN': {
           'status.idle': '空闲',
           'status.saving': '保存中',
-          'status.saved': '已保存',
-          'status.saveFailed': '保存失败',
+          'status.checking': '检查中',
           'status.applying': '应用中',
           'status.applied': '已应用',
+          'status.partial': '部分应用',
+          'status.addressMoved': '地址已更换',
           'status.applyFailed': '应用失败',
           'status.disabling': '禁用中',
           'status.disabled': '已禁用',
+          'status.disabledPartial': '已禁用，有残留',
+          'status.noAnswer': '没有收到结果',
           'status.disableFailed': '禁用失败',
           'title': 'LAN Core',
-          'desc': '管理 LAN 网桥、端口、出站 NAT 与 IPv6 前缀。',
-          'desc.more': '创建或管理 Linux bridge，记录托管 LAN 口，并将出站 NAT 与 WAN 下发的 IPv6 PD 接入核心运行时。',
+          'desc': '管理 LAN 网桥、端口、出向 NAT 与 IPv6 前缀。',
+          'desc.more': '创建或管理 Linux bridge，记录托管 LAN 口，并将出向 NAT 与 WAN 下发的 IPv6 PD 接入核心运行时。',
           'badge.netAdmin': 'net.admin',
           'badge.bridge': 'bridge',
           'stat.bridge': 'Bridge',
@@ -96,9 +106,9 @@
           'stat.ports': '端口',
           'stat.ports.value': '自动检测',
           'stat.ports.detail': '显示 Bridge 的全部实际成员；拆除时仍只移除本插件实际加入的端口。',
-          'stat.coreNat': '出站 NAT',
+          'stat.coreNat': '出向 NAT',
           'stat.coreNat.value': '核心接入',
-          'stat.coreNat.detail': '核心运行时消费生成的出站 NAT 配置，不改写已保存规则。',
+          'stat.coreNat.detail': '核心运行时消费生成的出向 NAT 配置，不改写已保存规则。',
           'profile.title': 'LAN 配置',
           'profile.new': '新建 LAN...',
           'profile.newPlaceholder': '输入新 LAN 名称',
@@ -106,6 +116,33 @@
           'services.title': '地址服务',
           'lastStatus.title': '最后状态',
           'plan.title': '生成的核心配置',
+          'reservations.title': '固定 IP',
+          'reservations.desc': '让一台设备每次都拿到同一个地址（DHCPv4 保留）。改动立即生效，不用点“应用网络”；设备在下次续租或重新连接时换到新地址。地址可以在地址池之外，但要在 LAN 网段内。',
+          'reservations.new': '添加固定 IP',
+          'reservations.edit': '修改 {{mac}} 的固定 IP',
+          'reservations.empty': '还没有固定 IP。也可以在“终端”页给在线设备一键固定。',
+          'reservations.dhcpOff': '这个 LAN 没有启用 DHCPv4，固定 IP 在启用后才会下发。',
+          'reservations.col.address': '地址',
+          'reservations.col.mac': 'MAC',
+          'reservations.col.remark': '备注',
+          'reservations.col.state': '状态',
+          'reservations.active': '生效',
+          'reservations.inactive': '未生效',
+          'reservations.outside': '不在网段内',
+          'reservations.outside.hint': '地址不在 LAN 现在的网段内，或被路由器自己占用，暂时不下发。改成网段内的地址，或把网段改回来即可。',
+          'reservations.remark.placeholder': '可选，例如：打印机',
+          'confirm.reservationTitle': '删除固定 IP',
+          'confirm.reservationMessage': '删除 {{name}} 的固定 IP {{address}}？之后它从地址池里拿地址。',
+          'error.macInvalid': '请输入一台设备的 MAC 地址，例如 02:00:00:00:00:0a。',
+          'error.reservationAddress': '请输入 IPv4 地址，例如 192.168.100.20。',
+          'error.reservationOutside': '{{address}} 不在 LAN 网段 {{cidr}} 内。',
+          'error.reservationTaken': '{{address}} 已经固定给 {{name}}。',
+          'toast.reservationSaved': '已把 {{address}} 固定给 {{name}}。',
+          'toast.reservationDeleted': '已删除 {{name}} 的固定 IP。',
+          'action.add': '添加',
+          'action.edit': '修改',
+          'action.delete': '删除',
+          'action.saveReservation': '保存',
           'traffic.title': 'LAN 流量',
           'traffic.desc': '合计是各成员口计数之和：上行为成员口收到的，下行为成员口发出的；LAN 内设备之间经 bridge 交换的流量在两个方向各计一次。成员口统计为各接口原始计数。',
           'traffic.unavailable': '当前没有可用的 LAN 接口流量统计。',
@@ -117,7 +154,7 @@
           'field.ports': 'LAN 端口',
           'field.addresses': '网关 CIDR',
           'field.mtu': 'MTU',
-          'field.autoNat': '自动接入出站 NAT',
+          'field.autoNat': '自动接入出向 NAT',
           'field.autoIPv6PD': '自动下放 IPv6 PD',
           'field.dhcpv4': '启用 DHCPv4',
           'field.dnsMode': 'DNS 下发',
@@ -137,7 +174,7 @@
           'hint.bridge': 'Veer Core 可见的 Linux bridge，例如 br-lan。',
           'hint.ports': '需要由插件加入 Bridge 的接口，逗号分隔。状态区会另外显示 Bridge 的全部实际成员。',
           'hint.addresses': '逗号分隔的 bridge 地址。',
-          'hint.autoNat': '只在 WAN 出口可解析时启用生成的出站 NAT 配置。',
+          'hint.autoNat': '只在 WAN 出口可解析时启用生成的出向 NAT 配置。',
           'hint.autoIPv6PD': 'WAN Core 发布 PD 后，自动选择一个 /64 配置到 LAN，并启动路由与 RA。',
           'hint.dhcpv4': '在现有 LAN bridge 上提供 DHCPv4；网关取第一个 IPv4 网关 CIDR。',
           'hint.dnsMode': '自动继承 WAN Core DNS、手动指定，或下发本机地址由 DNS 插件应答；禁用仅停止下发 DNS，不会关闭 DHCP。',
@@ -145,13 +182,12 @@
           'hint.pool': '可选。留空时根据 LAN IPv4 网段自动选择地址池。',
           'hint.ipv6SubnetID': '从 WAN 下发前缀中选择第几个 /64；单 LAN 通常保持 0。',
           'hint.natType': 'symmetric 是默认路由器 NAT；full_cone 会允许外部复用已建立映射回连。',
-          'hint.protocol': '选择需要由出站 NAT 处理的四层协议。',
+          'hint.protocol': '选择需要由出向 NAT 处理的四层协议。',
           'hint.preserveBridge': '启用后拆除 LAN 时保留 Bridge；vmbr* 默认受保护。',
           'hint.wanRef': '选择 wan_core 已发布的有效会话；只有特殊场景才手动输入。',
-          'hint.egress': '可选覆盖。留空时按 WAN Ref 从 wan_core 状态解析。',
+          'hint.egress': '可选覆盖。留空时按 WAN 会话从 wan_core 状态解析。',
           'hint.sourceIP': '可选源 IP 覆盖。留空可继承 wan_core IPv4 metadata。',
           'hint.redirect': '留空使用普通 TC。prepared_l2 只用于已验证的宿主命名空间 veth handoff peer。',
-          'action.save': '保存配置',
           'action.load': '加载配置',
           'action.apply': '应用网络',
           'action.update': '更新网络',
@@ -160,23 +196,40 @@
           'action.refresh': '刷新状态',
           'hint.noRuntime': '当前 LAN 尚未应用，无需拆除。',
           'hint.readOnly': '只读模式：需要修改时在主机上运行 veer readonly off',
+          'confirm.addressTitle': '更换 LAN {{lan}} 的地址？',
+          'confirm.addressMessage': '{{from}} 不再是这个 LAN 的地址，之后的地址是 {{to}}。LAN 里的设备重新连接、拿到新地址后才能继续上网。如果这个面板是用旧地址打开的，应用后它会断开，请改用新地址打开。',
+          'confirm.addressGoneMessage': '{{from}} 会被移除，这个 LAN 不再有地址，LAN 里的设备会失去网关。如果这个面板是用这个地址打开的，应用后就连不上了。',
           'confirm.teardownTitle': '确认拆除 LAN 网络',
-          'confirm.teardownMessage': '将停止 LAN {{lan}}（{{bridge}}）的地址服务，移除插件托管的端口和转发配置，是否继续？',
+          'confirm.teardownMessage': '将停止 LAN {{lan}}（{{bridge}}）的地址服务，移除插件托管的端口和转发配置。如果这个面板是用这个 LAN 的地址打开的，之后就连不上了。是否继续？',
           'empty.status': '还没有已应用的 LAN 状态。',
-          'empty.plan': '还没有生成出站 NAT 配置。',
+          'empty.plan': '还没有生成出向 NAT 配置。',
           'empty.wans': '没有发现 WAN 会话，可手动输入引用。',
+          'error.notLoaded': '没有读到当前配置，页面上显示的可能是默认值。重新加载成功之前不能保存。',
           'error.keyRequired': '请输入新 LAN 名称。',
           'error.protocolRequired': '至少选择一种协议。',
           'error.bridgeInvalid': 'Bridge 名称无效（1–15 个字符，不能包含空白、/、\\ 或 :）。',
           'error.mtuInvalid': 'MTU 必须是 576 到 65535 之间的整数。',
           'error.subnetIdInvalid': 'IPv6 子网编号必须是 0 到 65535 之间的整数。',
           'error.portEqualsBridge': '成员端口不能与 Bridge 同名。',
+          'error.dhcpRange': '地址池必须在 {{cidr}} 所在的网段内，并且不能包含这个地址。请修改地址池，或留空使用默认范围。',
           'error.manualDnsRequired': '手动 DNS 模式至少需要填写一个 DNS 服务器 IP。',
-          'toast.saved': 'LAN 配置已保存。',
           'toast.loaded': 'LAN 配置已加载。',
           'toast.applied': 'LAN bridge 已应用。',
+          'toast.partial': '已应用，但有问题：见“最后状态”。',
+          'toast.addressMoved': '没有收到应答：LAN 地址应该已经更换，请用 {{to}} 打开面板。',
+          'toast.addressGone': '没有收到应答：打开面板用的地址应该已经移除。',
           'toast.disabled': 'LAN 网络已禁用。',
+          'toast.disabledPartial': 'LAN 网络已禁用，但没有全部清理干净：见“最后状态”。',
+          'toast.teardownNoAnswer': '没有收到应答：LAN 网络应该已经禁用，打开面板用的地址可能也一起移除了。',
           'stat.phase': '阶段',
+          'phase.applied': '已应用',
+          'phase.applying': '应用中',
+          'phase.partial': '部分应用',
+          'phase.deleted': '已拆除',
+          'phase.delete_partial': '拆除不完整',
+          'phase.disabled': '已停用',
+          'phase.skipped': '已跳过',
+          'phase.error': '失败',
           'stat.statusBridge': 'Bridge',
           'stat.statusPorts': '实际成员',
           'stat.configuredPorts': '配置成员',
@@ -186,16 +239,15 @@
           'status.members': 'Bridge 成员',
           'status.addresses': '网关地址',
           'status.dns': '有效 DNS',
-          'stat.wanRef': 'WAN Ref',
+          'stat.wanRef': 'WAN 会话',
           'stat.statusMtu': 'MTU',
           'stat.updated': '更新时间',
-          'stat.enabled': '启用',
           'stat.parent': '父接口',
           'stat.out': '出口',
           'stat.source': '源 IP',
           'stat.protocol': '协议',
           'stat.natType': 'NAT 类型',
-          'stat.redirect': 'Redirect',
+          'stat.redirect': '重定向模式',
           'stat.pdParent': 'WAN PD',
           'stat.pdAssigned': 'LAN /64',
           'stat.pdGateway': 'LAN / RA 接口',
@@ -233,29 +285,41 @@
           'stat.dnsLocal': '本机 DNS',
           'status.dnsLocalAddresses': '下发的本机地址',
           'action.useLocalDNS': '改用本机 DNS',
-          'status.unsaved': '未保存',
-          'confirm.discardTitle': '放弃未保存的修改？',
-          'confirm.discardMessage': 'LAN {{lan}} 有未保存的修改，切换或重新加载会丢弃它们。',
+          'status.unsaved': '未应用',
+          'confirm.discardTitle': '放弃未应用的修改？',
+          'confirm.discardMessage': 'LAN {{lan}} 有还没应用的修改，切换或重新加载会丢弃它们。',
           'action.discard': '放弃修改',
           'action.keepEditing': '继续编辑',
           'note.missingPorts': '找不到这些端口：{{ports}}',
+          'note.plan.noAddress': '网桥没有 IPv4 地址，DHCPv4 没有启用。',
+          'note.plan.noDNS': 'WAN 还没有给出 DNS 服务器。',
+          'note.plan.wanDown': 'WAN 还没有连通，出向 NAT 等它连通后启用。',
+          'note.plan.noWAN': '还没有 WAN 出口接口，出向 NAT 没有启用。',
+          'note.plan.noPrefix': 'WAN 还没有拿到 IPv6 前缀。',
+          'note.plan.noSubnet': '委派到的前缀里分不出所选的 /64 子网。',
+          'note.wan.noStatus': 'WAN 状态记录不存在或已停用。',
+          'note.wan.disabled': 'WAN 已准备好，但它的状态是停用。',
+          'note.wan.noService': 'WAN 插件没有提供状态。',
           'ph.sourceIP': '可选，如 203.0.113.7',
           'ph.redirect': '留空 = 普通 TC'
         },
         'en-US': {
           'status.idle': 'Idle',
           'status.saving': 'Saving',
-          'status.saved': 'Saved',
-          'status.saveFailed': 'Save failed',
+          'status.checking': 'Checking',
           'status.applying': 'Applying',
           'status.applied': 'Applied',
+          'status.partial': 'Partly applied',
+          'status.addressMoved': 'Address changed',
           'status.applyFailed': 'Apply failed',
           'status.disabling': 'Disabling',
           'status.disabled': 'Disabled',
+          'status.disabledPartial': 'Disabled, with leftovers',
+          'status.noAnswer': 'No result arrived',
           'status.disableFailed': 'Disable failed',
           'title': 'LAN Core',
-          'desc': 'LAN bridge, ports, outbound NAT and IPv6 prefixes.',
-          'desc.more': 'Creates or manages a Linux bridge, tracks LAN ports, and connects outbound NAT plus WAN delegated IPv6 prefixes to the core runtime.',
+          'desc': 'LAN bridge, ports, egress NAT and IPv6 prefixes.',
+          'desc.more': 'Creates or manages a Linux bridge, tracks LAN ports, and connects egress NAT plus WAN delegated IPv6 prefixes to the core runtime.',
           'badge.netAdmin': 'net.admin',
           'badge.bridge': 'bridge',
           'stat.bridge': 'Bridge',
@@ -263,9 +327,9 @@
           'stat.ports': 'Ports',
           'stat.ports.value': 'detected',
           'stat.ports.detail': 'Shows every actual bridge member; teardown still detaches only ports attached by this plugin.',
-          'stat.coreNat': 'Outbound NAT',
+          'stat.coreNat': 'Egress NAT',
           'stat.coreNat.value': 'core handoff',
-          'stat.coreNat.detail': 'Core consumes the generated outbound NAT config at runtime without mutating saved rules.',
+          'stat.coreNat.detail': 'Core consumes the generated egress NAT config at runtime without mutating saved rules.',
           'profile.title': 'LAN Profile',
           'profile.new': 'New LAN...',
           'profile.newPlaceholder': 'Enter a new LAN name',
@@ -273,6 +337,33 @@
           'services.title': 'Address Services',
           'lastStatus.title': 'Last Status',
           'plan.title': 'Generated Core Plans',
+          'reservations.title': 'Fixed IPs',
+          'reservations.desc': 'Gives a device the same address every time (a DHCPv4 reservation). Changes apply at once, without Apply Network; the device moves to the new address when it renews or reconnects. The address may be outside the pool but must be in the LAN subnet.',
+          'reservations.new': 'New Fixed IP',
+          'reservations.edit': 'Fixed IP of {{mac}}',
+          'reservations.empty': 'No fixed IPs yet. The Devices page can also reserve the address a device has now.',
+          'reservations.dhcpOff': 'DHCPv4 is off on this LAN; fixed IPs are handed out once it is on.',
+          'reservations.col.address': 'Address',
+          'reservations.col.mac': 'MAC',
+          'reservations.col.remark': 'Remark',
+          'reservations.col.state': 'State',
+          'reservations.active': 'Active',
+          'reservations.inactive': 'Inactive',
+          'reservations.outside': 'Outside subnet',
+          'reservations.outside.hint': 'The address is outside the subnet the LAN has now, or the router itself uses it, so it is not handed out. Change the address, or the subnet back.',
+          'reservations.remark.placeholder': 'Optional, for example: printer',
+          'confirm.reservationTitle': 'Delete Fixed IP',
+          'confirm.reservationMessage': 'Delete the fixed IP {{address}} of {{name}}? It gets an address from the pool afterwards.',
+          'error.macInvalid': 'Enter the MAC address of one device, for example 02:00:00:00:00:0a.',
+          'error.reservationAddress': 'Enter an IPv4 address, for example 192.168.100.20.',
+          'error.reservationOutside': '{{address}} is outside the LAN subnet {{cidr}}.',
+          'error.reservationTaken': '{{address}} is already reserved for {{name}}.',
+          'toast.reservationSaved': 'Reserved {{address}} for {{name}}.',
+          'toast.reservationDeleted': 'Deleted the fixed IP of {{name}}.',
+          'action.add': 'Add',
+          'action.edit': 'Edit',
+          'action.delete': 'Delete',
+          'action.saveReservation': 'Save',
           'traffic.title': 'LAN Traffic',
           'traffic.desc': 'Totals add up the member ports: upload is what the ports received, download is what they sent. Traffic the bridge switches between two LAN devices counts once in each direction. Member counters are raw per-interface totals.',
           'traffic.unavailable': 'LAN interface traffic statistics are unavailable.',
@@ -284,7 +375,7 @@
           'field.ports': 'LAN Ports',
           'field.addresses': 'Gateway CIDRs',
           'field.mtu': 'MTU',
-          'field.autoNat': 'Auto Outbound NAT',
+          'field.autoNat': 'Auto Egress NAT',
           'field.autoIPv6PD': 'Auto IPv6 PD',
           'field.dhcpv4': 'Enable DHCPv4',
           'field.dnsMode': 'DNS Distribution',
@@ -304,7 +395,7 @@
           'hint.bridge': 'Linux bridge visible to Veer Core, e.g. br-lan.',
           'hint.ports': 'Comma-separated interfaces that this plugin should attach. Runtime status separately shows every actual bridge member.',
           'hint.addresses': 'Comma-separated bridge addresses.',
-          'hint.autoNat': 'Enable generated outbound NAT only when WAN egress is known.',
+          'hint.autoNat': 'Enable generated egress NAT only when WAN egress is known.',
           'hint.autoIPv6PD': 'When WAN Core publishes a delegated prefix, select a /64 for this LAN and enable routing plus RA.',
           'hint.dhcpv4': 'Serve DHCPv4 on the existing LAN bridge. The first IPv4 gateway CIDR supplies the server address.',
           'hint.dnsMode': 'Inherit WAN Core DNS automatically, specify it manually, hand out this router answered by the DNS plugin, or stop distributing DNS while keeping DHCP enabled.',
@@ -312,13 +403,12 @@
           'hint.pool': 'Optional. Leave blank to derive a pool from the LAN IPv4 subnet.',
           'hint.ipv6SubnetID': 'Select the /64 index inside the WAN delegated prefix. Keep 0 for a single LAN.',
           'hint.natType': 'symmetric is the default router NAT; full_cone allows external peers to reuse an established mapping.',
-          'hint.protocol': 'Select the L4 protocols handled by outbound NAT.',
+          'hint.protocol': 'Select the L4 protocols handled by egress NAT.',
           'hint.preserveBridge': 'Keep the bridge when tearing down this LAN. vmbr* bridges are protected by default.',
           'hint.wanRef': 'Select a session published by wan_core. Enter a key manually only for special cases.',
-          'hint.egress': 'Optional override. Leave blank to resolve from wan_core status by WAN Ref.',
+          'hint.egress': 'Optional override. Leave blank to resolve from wan_core status by WAN session.',
           'hint.sourceIP': 'Optional source IP override. Blank can inherit wan_core IPv4 metadata.',
           'hint.redirect': 'Leave blank for normal TC. Use prepared_l2 only for verified veth handoff peers in the host namespace.',
-          'action.save': 'Save Profile',
           'action.load': 'Load Profile',
           'action.apply': 'Apply Network',
           'action.update': 'Update Network',
@@ -327,23 +417,40 @@
           'action.refresh': 'Refresh Status',
           'hint.noRuntime': 'This LAN is not applied, so there is nothing to tear down.',
           'hint.readOnly': 'Read-only mode: run veer readonly off on the host to make changes',
+          'confirm.addressTitle': 'Change the address of LAN {{lan}}?',
+          'confirm.addressMessage': '{{from}} stops being an address of this LAN; from then on it is {{to}}. Devices on the LAN are back online once they reconnect and get a new address. If you opened this panel on the old address, it disconnects after the apply: open it on the new one.',
+          'confirm.addressGoneMessage': '{{from}} is removed and this LAN is left without an address, so its devices lose their gateway. If you opened this panel on that address, it is out of reach after the apply.',
           'confirm.teardownTitle': 'Teardown LAN network?',
-          'confirm.teardownMessage': 'This stops the address services of LAN {{lan}} ({{bridge}}) and removes its plugin-managed ports and forwarding configuration.',
+          'confirm.teardownMessage': 'This stops the address services of LAN {{lan}} ({{bridge}}) and removes its plugin-managed ports and forwarding configuration. If you opened this panel on an address of this LAN, it is out of reach afterwards.',
           'empty.status': 'No applied LAN status yet.',
-          'empty.plan': 'No generated outbound NAT config yet.',
+          'empty.plan': 'No generated egress NAT config yet.',
           'empty.wans': 'No WAN session discovered. A reference can be entered manually.',
+          'error.notLoaded': 'The current settings could not be read, so this page may show defaults. Nothing can be saved until it loads again.',
           'error.keyRequired': 'Enter a new LAN name.',
           'error.protocolRequired': 'Select at least one protocol.',
           'error.bridgeInvalid': 'Invalid bridge interface name (1–15 chars, no spaces, /, \\ or :).',
           'error.mtuInvalid': 'MTU must be an integer between 576 and 65535.',
           'error.subnetIdInvalid': 'IPv6 subnet ID must be an integer between 0 and 65535.',
           'error.portEqualsBridge': 'Member ports must not include the bridge itself.',
+          'error.dhcpRange': 'The address pool has to lie in the network of {{cidr}} and leave out that address. Change the pool, or leave it blank for the default range.',
           'error.manualDnsRequired': 'Manual DNS mode requires at least one DNS server IP.',
-          'toast.saved': 'LAN profile saved.',
           'toast.loaded': 'LAN profile loaded.',
           'toast.applied': 'LAN bridge applied.',
+          'toast.partial': 'Applied, but not without problems: see Last Status.',
+          'toast.addressMoved': 'No answer arrived: the LAN address has probably changed. Open the panel on {{to}}.',
+          'toast.addressGone': 'No answer arrived: the address this panel was open on has probably been removed.',
           'toast.disabled': 'LAN network disabled.',
+          'toast.disabledPartial': 'LAN network disabled, but not everything could be removed: see Last Status.',
+          'toast.teardownNoAnswer': 'No answer arrived: the LAN network has probably been disabled, perhaps along with the address this panel was open on.',
           'stat.phase': 'Phase',
+          'phase.applied': 'Applied',
+          'phase.applying': 'Applying',
+          'phase.partial': 'Partly applied',
+          'phase.deleted': 'Torn down',
+          'phase.delete_partial': 'Teardown incomplete',
+          'phase.disabled': 'Disabled',
+          'phase.skipped': 'Skipped',
+          'phase.error': 'Failed',
           'stat.statusBridge': 'Bridge',
           'stat.statusPorts': 'Actual Members',
           'stat.configuredPorts': 'Configured Members',
@@ -353,16 +460,15 @@
           'status.members': 'Bridge Members',
           'status.addresses': 'Gateway Addresses',
           'status.dns': 'Effective DNS',
-          'stat.wanRef': 'WAN Ref',
+          'stat.wanRef': 'WAN Session',
           'stat.statusMtu': 'MTU',
           'stat.updated': 'Updated',
-          'stat.enabled': 'Enabled',
           'stat.parent': 'Parent',
           'stat.out': 'Out',
           'stat.source': 'Source IP',
           'stat.protocol': 'Protocols',
           'stat.natType': 'NAT Type',
-          'stat.redirect': 'Redirect',
+          'stat.redirect': 'Redirect Mode',
           'stat.pdParent': 'WAN PD',
           'stat.pdAssigned': 'LAN /64',
           'stat.pdGateway': 'LAN / RA Interface',
@@ -400,12 +506,21 @@
           'stat.dnsLocal': 'Local DNS',
           'status.dnsLocalAddresses': 'Router addresses handed out',
           'action.useLocalDNS': 'Use this router as DNS',
-          'status.unsaved': 'Unsaved',
-          'confirm.discardTitle': 'Discard unsaved changes?',
-          'confirm.discardMessage': 'LAN {{lan}} has unsaved changes. Switching or reloading discards them.',
+          'status.unsaved': 'Not applied',
+          'confirm.discardTitle': 'Discard changes that are not applied?',
+          'confirm.discardMessage': 'LAN {{lan}} has changes that are not applied. Switching or reloading discards them.',
           'action.discard': 'Discard',
           'action.keepEditing': 'Keep Editing',
           'note.missingPorts': 'Ports not found: {{ports}}',
+          'note.plan.noAddress': 'The bridge has no IPv4 address, so DHCPv4 is off.',
+          'note.plan.noDNS': 'The WAN has not given any DNS servers yet.',
+          'note.plan.wanDown': 'The WAN is not up yet. Egress NAT starts with it.',
+          'note.plan.noWAN': 'There is no WAN interface yet, so Egress NAT is off.',
+          'note.plan.noPrefix': 'The WAN has no delegated IPv6 prefix yet.',
+          'note.plan.noSubnet': 'The delegated prefix has no room for the chosen /64.',
+          'note.wan.noStatus': 'The WAN status record is missing or disabled.',
+          'note.wan.disabled': 'The WAN is prepared, but its status is disabled.',
+          'note.wan.noService': 'The WAN plugin does not give its status.',
           'ph.sourceIP': 'Optional, e.g. 203.0.113.7',
           'ph.redirect': 'Empty = plain TC'
         }
@@ -423,7 +538,6 @@
       let trafficRequestSerial = 0;
       let pendingButton = null;
       let pendingLabel = '';
-      let saveButton = null;
       let loadButton = null;
       let applyButton = null;
       let teardownButton = null;
@@ -440,7 +554,9 @@
       // The stored profile's mode: a profile already in local mode keeps
       // the option selectable whatever DNS Core says now.
       let storedDNSMode = '';
-      // Edits not saved or applied yet: switching LAN or reloading asks first.
+      // Until the stored profiles have been read the form shows defaults.
+      let profilesRead = false;
+      // Edits not applied yet: switching LAN or reloading asks first.
       let formDirty = false;
       let dirtyPill = null;
       // The LAN the form shows, so a refused switch can put the picker back.
@@ -487,6 +603,7 @@
       function setStatus(key) {
         statusKey = key;
         status.textContent = T(key);
+        status.hidden = key === 'status.idle';
       }
 
       function refreshI18n() {
@@ -502,15 +619,28 @@
         syncDNSLocal();
         renderStatus();
         renderPlan();
+        renderReservations();
         renderTraffic();
         F.requestResize();
       }
 
       const status = F.status(T('status.idle'));
+      status.hidden = true;
       const stateBody = F.h('div', { className: F.classes.stack });
       const planBody = F.h('div', { className: F.classes.stack });
       const trafficBody = F.h('div', { className: F.classes.stack });
-      let records = { profiles: [], status: [], plans: [], ipv6Plans: [], dhcpv4Plans: [] };
+      const reservationsBody = F.h('div', { className: F.classes.stack });
+      const reservationErrorBody = F.h('div', { attrs: { hidden: true } });
+      // The fixed IP being added ({ mac: '' }) or changed, or null.
+      let reservationEditing = null;
+      let reservationError = '';
+      let reservationsCard = null;
+      let reservationEditor = null;
+      let reservationTitle = null;
+      let reservationAddButton = null;
+      let reservationSaveButton = null;
+      let reservationCancelButton = null;
+      let records = { profiles: [], status: [], plans: [], ipv6Plans: [], dhcpv4Plans: [], reservations: [] };
       let wanRecords = [];
       let lanProfileField = null;
       let wanReferenceField = null;
@@ -546,6 +676,10 @@
       const dnsServers = mono(input('', '223.5.5.5, 2400:3200::1'));
       const dhcpv4PoolStart = mono(input('', '192.168.100.100'));
       const dhcpv4PoolEnd = mono(input('', '192.168.100.200'));
+      const reservationMac = mono(input('', '02:00:00:00:00:0a'));
+      const reservationAddress = mono(input('', '192.168.100.20'));
+      const reservationRemark = bindAttr(input('', ''), 'placeholder', 'reservations.remark.placeholder');
+      reservationRemark.maxLength = 64;
       let dnsServersField = null;
       let dhcpv4PoolStartField = null;
       let dhcpv4PoolEndField = null;
@@ -563,7 +697,7 @@
         F.h('label', null, [protocolICMP, F.h('span', { text: 'ICMP' })])
       ]);
       F.onLocaleChange(refreshI18n);
-      if (F.onReadOnlyChange) F.onReadOnlyChange(syncActionButtons);
+      if (F.onReadOnlyChange) F.onReadOnlyChange(function () { syncActionButtons(); renderReservations(); });
 
       // Notices (F.notice) close with their own button and stay closed while their text is
       // the same; an older host shows the text.
@@ -571,6 +705,41 @@
         const className = 'lan-runtime-note' + (extraClass ? ' ' + extraClass : '');
         if (F.notice) return F.notice(text, { tone: 'warn', className });
         return F.h('p', { className, text });
+      }
+      // What a plan says about itself. Why it does nothing, or what it lacks, is worth a
+      // line; that it does its work, or is switched off, the figures above say already.
+      // The plugin puts the WAN's own error after its sentence: that part is shown as it is,
+      // unless it is one of the plugin's own sentences too.
+      const wanNotes = {
+        'WAN status record is unavailable or disabled': 'note.wan.noStatus',
+        'WAN handoff is prepared but the WAN status is disabled': 'note.wan.disabled',
+        'WAN adapter service does not expose status': 'note.wan.noService',
+        'WAN status does not publish an egress interface': ''
+      };
+      const planNotes = [
+        [/^(?:Serve DHCPv4 on|Route and advertise the selected|DHCPv4 is disabled for|Automatic IPv6 PD assignment is disabled|disabled(?: because| by|$))/, ''],
+        [/^Apply generated outbound NAT to core: .*?=WAN egress\.(?: ([^]+))?$/, ''],
+        [/^DHCPv4 requires an IPv4 gateway CIDR/, 'note.plan.noAddress'],
+        [/^WAN Core has not published usable DNS/, 'note.plan.noDNS'],
+        [/^WAN handoff exists but is not available; .*? active status\.(?: ([^]+))?$/, 'note.plan.wanDown'],
+        [/^WAN egress interface is not set yet; .*? publishes one\.(?: ([^]+))?$/, 'note.plan.noWAN'],
+        [/^WAN Core has not published both an egress interface and delegated IPv6 prefix yet\.(?: ([^]+))?$/, 'note.plan.noPrefix']
+      ];
+      function appendPlanNote(box, data) {
+        const text = String(data.note || '');
+        if (data.last_error) {
+          box.appendChild(runtimeNote((/^Delegated prefix cannot provide/.test(text) ? T('note.plan.noSubnet') + ' ' : '') + data.last_error));
+          return;
+        }
+        let words = text;
+        for (const item of planNotes) {
+          const found = item[0].exec(text);
+          if (!found) continue;
+          const own = wanNotes[found[1]];
+          words = [item[1] && T(item[1]), own === undefined ? found[1] : own && T(own)].filter(Boolean).join(' ');
+          break;
+        }
+        if (words) box.appendChild(F.h('p', { className: F.classes.description, text: words }));
       }
       function input(value, placeholder, type) {
         return F.h('input', {
@@ -706,13 +875,11 @@
         const phase = String(lastStatusData && lastStatusData.phase || '').toLowerCase();
         const applied = phase === 'applied';
         const removable = !!lastStatusData && phase !== 'deleted';
-        [saveButton, loadButton, refreshButton].forEach(function (button) {
-          const writes = button === saveButton;
+        [loadButton, refreshButton].forEach(function (button) {
           F.setButtonState(button, {
-            label: button === pendingButton ? pendingLabel : T(button === saveButton ? 'action.save' : (button === loadButton ? 'action.load' : 'action.refresh')),
+            label: button === pendingButton ? pendingLabel : T(button === loadButton ? 'action.load' : 'action.refresh'),
             busy: button === pendingButton,
-            disabled: (writes && readOnly()) || (!!pendingButton && button !== pendingButton),
-            title: writes && readOnly() ? T('hint.readOnly') : ''
+            disabled: !!pendingButton && button !== pendingButton
           });
         });
         F.setButtonState(applyButton, {
@@ -727,6 +894,16 @@
           disabled: readOnly() || !removable || (!!pendingButton && teardownButton !== pendingButton),
           tone: 'danger',
           title: readOnly() ? T('hint.readOnly') : (removable ? '' : T('hint.noRuntime'))
+        });
+        [reservationAddButton, reservationSaveButton].forEach(function (button) {
+          if (!button) return;
+          const waiting = button === pendingButton;
+          F.setButtonState(button, {
+            label: waiting ? pendingLabel : T(button === reservationSaveButton ? 'action.saveReservation' : 'action.add'),
+            busy: waiting,
+            disabled: readOnly() || (!!pendingButton && !waiting),
+            title: readOnly() ? T('hint.readOnly') : ''
+          });
         });
         if (dnsLocalButton) {
           const problem = lastStatusData ? dnsLocalProblem(lastStatusData.bridge) : null;
@@ -787,7 +964,6 @@
           throw new Error(T('error.subnetIdInvalid'));
         }
         const addrList = csv(addresses.value);
-        const firstV4 = addrList.find(function (a) { return !a.includes(':'); }) || '';
         const mode = dnsMode.value || 'auto';
         const dnsList = csv(dnsServers.value);
         if (mode === 'manual' && !dnsList.length) throw new Error(T('error.manualDnsRequired'));
@@ -807,7 +983,6 @@
           auto_egress_nat: autoNAT.checked,
           auto_ipv6_pd: autoIPv6PD.checked,
           dhcpv4_enabled: dhcpv4Enabled.checked,
-          dhcpv4_cidr: firstV4,
           dhcpv4_pool_start: dhcpv4PoolStart.value.trim(),
           dhcpv4_pool_end: dhcpv4PoolEnd.value.trim(),
           dns_mode: mode,
@@ -957,9 +1132,11 @@
           listResource('status'),
           listResource('egress_nat_plans'),
           listResource('ipv6_assignment_plans'),
-          listResource('dhcpv4_plans')
+          listResource('dhcpv4_plans'),
+          listResource('reservations')
         ]);
-        records = { profiles: values[0], status: values[1], plans: values[2], ipv6Plans: values[3], dhcpv4Plans: values[4] };
+        records = { profiles: values[0], status: values[1], plans: values[2], ipv6Plans: values[3], dhcpv4Plans: values[4], reservations: values[5] };
+        profilesRead = true;
         const keys = [];
         values.forEach(function (items) {
           items.forEach(function (record) { if (record && record.key && !keys.includes(record.key)) keys.push(record.key); });
@@ -968,27 +1145,6 @@
         lanPicker.setKeys(keys, selected || 'default', keys.length === 0);
         updateProfilePickerVisibility();
         return lanPicker.value();
-      }
-
-      async function saveProfile(options) {
-        if (readOnly()) return;
-        options = options || {};
-        setStatus('status.saving');
-        try {
-          const p = payload();
-          await F.data.upsert('profiles', p.lan_id, p, { enabled: true });
-          await refreshRecords(p.lan_id);
-          fillForm(p.lan_id);
-          setStatus('status.saved');
-          if (!options.silent) notify(T('toast.saved'));
-          return p;
-        } catch (e) {
-          setStatus('status.saveFailed');
-          if (!options.silent) notifyError(e);
-          throw e;
-        } finally {
-          F.requestResize();
-        }
       }
 
       async function loadProfile(options) {
@@ -1001,6 +1157,7 @@
           if (lanPicker.isNew()) resetForm(); else fillForm(selected);
           renderStatus();
           renderPlan();
+          renderReservations();
           await loadTraffic({ key: selected, silent: true });
           if (!options.silent) notify(T('toast.loaded'));
         } catch (e) {
@@ -1011,25 +1168,107 @@
         }
       }
 
+      // The address of a CIDR, an IPv6 one in its one short form.
+      function hostPart(cidr) {
+        const address = String(cidr).split('/')[0].trim().toLowerCase();
+        if (!address.includes(':')) return address;
+        try { return new URL('http://[' + address + ']').hostname.slice(1, -1); } catch (e) { return address; }
+      }
+
+      // What the plugin says applying a form comes to; it refuses what cannot work.
+      async function checkNetwork(p) {
+        const response = await F.action('check_network', p);
+        return (response && response.result ? response.result : response) || {};
+      }
+
+      // Nothing answered: neither the daemon nor a refusal of the panel.
+      function answerLost(e) { return !!e && !e.payload && (!e.status || e.status === 504); }
+
+      // Applying is what stores the form: the plugin applies every stored
+      // profile again on its own (its repair timer, a link event), so a
+      // profile that is only saved would take effect minutes later. Answers
+      // whether the form is stored.
       async function apply(button) {
         if (readOnly() || pendingButton) return;
-        setBusy(button, true, T('status.applying'));
-        setStatus('status.applying');
+        if (!profilesRead) {
+          setStatus('status.applyFailed');
+          notifyError(new Error(T('error.notLoaded')));
+          return false;
+        }
+        let p;
+        let check;
+        setBusy(button, true, T('status.checking'));
         try {
-          const p = payload();
-          await F.action('apply_network', p);
-          await loadProfile({ key: p.lan_id, silent: true });
-          setStatus('status.applied');
-          notify(T('toast.applied'));
-          return true;
+          p = payload();
+          check = await checkNetwork(p);
+        } catch (e) {
+          setStatus('status.applyFailed');
+          const range = /DHCPv4 range has to lie in the network of (\S+)/.exec(String((e && e.message) || ''));
+          notifyError(range ? new Error(T('error.dhcpRange', { cidr: range[1] })) : e);
+          return false;
+        } finally {
+          setBusy(button, false);
+        }
+        // The key the plugin stores the form under: a typed one may be written otherwise.
+        const lanId = check.lan_id || p.lan_id;
+        // The panel may be open on an address that leaves, and it is the
+        // gateway of the LAN's devices.
+        const leaving = check.leaving_addresses || [];
+        const to = p.addresses.map(hostPart).join(', ');
+        try {
+          if (leaving.length && !await F.confirm({
+            title: T('confirm.addressTitle', { lan: lanId }),
+            message: T(to ? 'confirm.addressMessage' : 'confirm.addressGoneMessage', { from: leaving.join(', '), to: to }),
+            confirmText: T('action.apply'),
+            cancelText: T('action.cancel'),
+            danger: true
+          })) return false;
         } catch (e) {
           setStatus('status.applyFailed');
           notifyError(e);
           return false;
+        }
+        if (readOnly() || pendingButton) return false;
+        setBusy(button, true, T('status.applying'));
+        setStatus('status.applying');
+        try {
+          await F.action('apply_network', p);
+          await loadProfile({ key: lanId, silent: true });
+          const partial = !!lastStatusData && lastStatusData.phase === 'partial';
+          setStatus(partial ? 'status.partial' : 'status.applied');
+          if (partial) notify(T('toast.partial'), 4200, 'warning');
+          else notify(T('toast.applied'));
+          return true;
+        } catch (e) {
+          if (leaving.length && answerLost(e)) {
+            setDirty(false);
+            setStatus('status.addressMoved');
+            notify(T(to ? 'toast.addressMoved' : 'toast.addressGone', { to: to }), 10000, 'warning');
+            return true;
+          }
+          setStatus('status.applyFailed');
+          notifyError(e);
+          return !answerLost(e) && await showFailedApply(p, lanId);
         } finally {
           setBusy(button, false, T('action.apply'));
           F.requestResize();
         }
+      }
+
+      // An apply that fails halfway leaves the form stored, for the plugin's
+      // own repair to try again, and the LAN in another state than before.
+      async function showFailedApply(p, lanId) {
+        let stored = false;
+        try {
+          stored = (await checkNetwork(p)).stored === true;
+          if (stored) {
+            await refreshRecords(lanId);
+            storedDNSMode = p.dns_mode === 'local' ? 'local' : '';
+            formShown();
+          }
+          await loadStatus();
+        } catch (e) { /* the failure itself has been told */ }
+        return stored;
       }
 
       async function teardown(button) {
@@ -1054,11 +1293,18 @@
         try {
           await F.action('teardown', { key: lanKey, lan_id: lanKey });
           await loadProfile({ key: lanKey, silent: true });
-          setStatus('status.disabled');
-          notify(T('toast.disabled'));
+          const partial = !!lastStatusData && lastStatusData.phase === 'delete_partial';
+          setStatus(partial ? 'status.disabledPartial' : 'status.disabled');
+          if (partial) notify(T('toast.disabledPartial'), 4200, 'warning');
+          else notify(T('toast.disabled'));
         } catch (e) {
-          setStatus('status.disableFailed');
-          notifyError(e);
+          if (answerLost(e)) {
+            setStatus('status.noAnswer');
+            notify(T('toast.teardownNoAnswer'), 10000, 'warning');
+          } else {
+            setStatus('status.disableFailed');
+            notifyError(e);
+          }
         } finally {
           setBusy(button, false, T('action.teardown'));
           F.requestResize();
@@ -1074,83 +1320,104 @@
         ]);
       }
 
+      // Builds a part into a detached box and hands its nodes to F.patch, which
+      // changes the part on the page in place: text selected in it and a click
+      // under way outlive a refresh. Handlers go on on… properties (F.button
+      // does). An older host rebuilds the part.
+      function redrawWith(parent, build) {
+        const box = document.createElement(parent.tagName);
+        build(box);
+        const nodes = Array.prototype.slice.call(box.childNodes);
+        if (F.patch) F.patch(parent, nodes);
+        else parent.replaceChildren.apply(parent, nodes);
+      }
+
+      // The plugin's word for a phase, or its code when the page has no word for it.
+      function phaseText(phase) {
+        const key = 'phase.' + phase;
+        const text = T(key);
+        return !phase ? '—' : text === key ? String(phase) : text;
+      }
+
       function renderStatus() {
-        stateBody.replaceChildren();
-        syncOverviewBridge();
-        if (!lastStatusData) {
-          stateBody.appendChild(F.h('p', {
-            className: F.classes.description,
-            text: T('empty.status')
-          }));
-          syncActionButtons();
-          return;
-        }
-        const data = lastStatusData;
-        const bridgeMembers = Array.isArray(data.bridge_members) ? data.bridge_members : (Array.isArray(data.ports) ? data.ports : []);
-        const configuredPorts = Array.isArray(data.configured_ports) ? data.configured_ports : (Array.isArray(data.ports) ? data.ports : []);
-        const memberGRO = data.member_gro || null;
-        stateBody.appendChild(F.h('div', { className: F.classes.grid }, [
-          F.stat(T('stat.phase'), data.phase || '—'),
-          F.stat(T('stat.statusBridge'), data.bridge || '—'),
-          F.stat(T('stat.statusPorts'), bridgeMembers.length),
-          F.stat(T('stat.configuredPorts'), configuredPorts.length),
-          F.stat(T('stat.addresses'), Array.isArray(data.bridge_addresses) ? data.bridge_addresses.length : 0),
-          F.stat(T('stat.managedPorts'), Array.isArray(data.managed_ports) ? data.managed_ports.length : 0),
-          F.stat(T('stat.groCompat'), memberGRO ? (memberGRO.required ? T('value.groMembers', { count: Array.isArray(memberGRO.members) ? memberGRO.members.length : 0 }) : T('value.notRequired')) : '—'),
-          F.stat(T('stat.wanRef'), data.wan_ref || '—'),
-          F.stat(T('stat.dnsMode'), dnsModeLabel(data.dns && data.dns.mode)),
-          F.stat(T('stat.dnsServers'), data.dns && Array.isArray(data.dns.servers) ? data.dns.servers.length : 0),
-          data.dns && data.dns.mode === 'local' && data.dns.local ? dnsLocalStat(data.dns.local.state) : null,
-          F.stat(T('stat.statusMtu'), data.bridge_mtu || data.mtu || '—'),
-          timeStat(T('stat.updated'), data.updated_at)
-        ].filter(Boolean)));
-        const addressesList = Array.isArray(data.bridge_addresses) ? data.bridge_addresses : [];
-        appendEffectiveRow(stateBody, 'status.members', bridgeMembers, memberBadge);
-        appendEffectiveRow(stateBody, 'status.addresses', addressesList);
-        const effectiveDNS = data.dns && Array.isArray(data.dns.servers) ? data.dns.servers : [];
-        appendEffectiveRow(stateBody, 'status.dns', effectiveDNS);
-        renderDNSLocalStatus(data);
-        if (data.bridge_members_error) stateBody.appendChild(runtimeNote(data.bridge_members_error));
-        if (Array.isArray(data.missing_ports) && data.missing_ports.length) {
-          stateBody.appendChild(runtimeNote(T('note.missingPorts', { ports: data.missing_ports.join(', ') })));
-        }
-        if (Array.isArray(data.failed_ports) && data.failed_ports.length) {
-          stateBody.appendChild(runtimeNote(data.failed_ports.map(function (fp) { return (fp.name || '?') + ': ' + (fp.error || ''); }).join('; ')));
-        }
-        if (Array.isArray(data.cleanup_errors) && data.cleanup_errors.length) {
-          stateBody.appendChild(runtimeNote(data.cleanup_errors.join('; ')));
-        }
-        if (data.bridge_delete_skip_reason) {
-          stateBody.appendChild(runtimeNote(data.bridge_delete_skip_reason));
-        }
-        if (memberGRO && Array.isArray(memberGRO.errors) && memberGRO.errors.length) {
-          stateBody.appendChild(runtimeNote(memberGRO.errors.join('; ')));
-        }
-        if (data.last_error) stateBody.appendChild(runtimeNote(data.last_error));
+        redrawWith(stateBody, function (box) {
+          syncOverviewBridge();
+          if (!lastStatusData) {
+            box.appendChild(F.h('p', {
+              className: F.classes.description,
+              text: T('empty.status')
+            }));
+            return;
+          }
+          const data = lastStatusData;
+          const bridgeMembers = Array.isArray(data.bridge_members) ? data.bridge_members : (Array.isArray(data.ports) ? data.ports : []);
+          const configuredPorts = Array.isArray(data.configured_ports) ? data.configured_ports : (Array.isArray(data.ports) ? data.ports : []);
+          const memberGRO = data.member_gro || null;
+          box.appendChild(F.h('div', { className: F.classes.grid }, [
+            F.stat(T('stat.phase'), phaseText(data.phase)),
+            F.stat(T('stat.statusBridge'), data.bridge || '—'),
+            F.stat(T('stat.statusPorts'), bridgeMembers.length),
+            F.stat(T('stat.configuredPorts'), configuredPorts.length),
+            F.stat(T('stat.addresses'), Array.isArray(data.bridge_addresses) ? data.bridge_addresses.length : 0),
+            F.stat(T('stat.managedPorts'), Array.isArray(data.managed_ports) ? data.managed_ports.length : 0),
+            F.stat(T('stat.groCompat'), memberGRO ? (memberGRO.required ? T('value.groMembers', { count: Array.isArray(memberGRO.members) ? memberGRO.members.length : 0 }) : T('value.notRequired')) : '—'),
+            F.stat(T('stat.wanRef'), data.wan_ref || '—'),
+            F.stat(T('stat.dnsMode'), dnsModeLabel(data.dns && data.dns.mode)),
+            F.stat(T('stat.dnsServers'), data.dns && Array.isArray(data.dns.servers) ? data.dns.servers.length : 0),
+            data.dns && data.dns.mode === 'local' && data.dns.local ? dnsLocalStat(data.dns.local.state) : null,
+            F.stat(T('stat.statusMtu'), data.bridge_mtu || data.mtu || '—'),
+            timeStat(T('stat.updated'), data.updated_at)
+          ].filter(Boolean)));
+          const addressesList = Array.isArray(data.bridge_addresses) ? data.bridge_addresses : [];
+          appendEffectiveRow(box, 'status.members', bridgeMembers, memberBadge);
+          appendEffectiveRow(box, 'status.addresses', addressesList);
+          const effectiveDNS = data.dns && Array.isArray(data.dns.servers) ? data.dns.servers : [];
+          appendEffectiveRow(box, 'status.dns', effectiveDNS);
+          renderDNSLocalStatus(data, box);
+          if (data.bridge_members_error) box.appendChild(runtimeNote(data.bridge_members_error));
+          if (Array.isArray(data.missing_ports) && data.missing_ports.length) {
+            box.appendChild(runtimeNote(T('note.missingPorts', { ports: data.missing_ports.join(', ') })));
+          }
+          if (Array.isArray(data.failed_ports) && data.failed_ports.length) {
+            box.appendChild(runtimeNote(data.failed_ports.map(function (fp) { return (fp.name || '?') + ': ' + (fp.error || ''); }).join('; ')));
+          }
+          if (Array.isArray(data.cleanup_errors) && data.cleanup_errors.length) {
+            box.appendChild(runtimeNote(data.cleanup_errors.join('; ')));
+          }
+          if (data.bridge_delete_skip_reason) {
+            box.appendChild(runtimeNote(data.bridge_delete_skip_reason));
+          }
+          if (memberGRO && Array.isArray(memberGRO.errors) && memberGRO.errors.length) {
+            box.appendChild(runtimeNote(memberGRO.errors.join('; ')));
+          }
+          if (data.last_error) box.appendChild(runtimeNote(data.last_error));
+        });
+        // The button on the page (kept by the patch, or new).
+        dnsLocalButton = stateBody.querySelector('.lan-dns-local-button');
         syncActionButtons();
       }
 
       // The status card's local DNS part: in local mode what is handed out
       // and why; otherwise the button that switches this LAN to it.
-      function renderDNSLocalStatus(data) {
+      // The button is built with the rest of the card; renderStatus keeps the
+      // one on the page in dnsLocalButton.
+      function renderDNSLocalStatus(data, parent) {
         const dns = data.dns || {};
         if (dns.mode === 'local') {
           const local = dns.local || {};
-          appendEffectiveRow(stateBody, 'status.dnsLocalAddresses', [].concat(local.ipv4 || [], local.ipv6 || []));
+          appendEffectiveRow(parent, 'status.dnsLocalAddresses', [].concat(local.ipv4 || [], local.ipv6 || []));
           if (local.state === 'pending' || local.state === 'fallback') {
             const text = dnsLocalStateLabel(local.state) + ': ' + dnsLocalHint({ code: local.code || '', reason: local.reason || '' }, data.bridge);
-            stateBody.appendChild(runtimeNote(text, 'lan-dns-local-state'));
+            parent.appendChild(runtimeNote(text, 'lan-dns-local-state'));
           }
           return;
         }
         if (!dns.mode) return;
-        if (!dnsLocalButton) {
-          dnsLocalButton = F.button(T('action.useLocalDNS'), useLocalDNS, true);
-          dnsLocalButton.classList.add('lan-dns-local-button');
-        }
+        const button = F.button(T('action.useLocalDNS'), useLocalDNS, true);
+        button.classList.add('lan-dns-local-button');
         const problem = dnsLocalProblem(data.bridge);
-        stateBody.appendChild(F.h('div', { className: 'lan-dns-local-row' }, [
-          dnsLocalButton,
+        parent.appendChild(F.h('div', { className: 'lan-dns-local-row' }, [
+          button,
           problem ? F.h('span', { className: 'lan-dns-info', text: dnsLocalHint(problem, data.bridge) }) : null
         ].filter(Boolean)));
       }
@@ -1234,7 +1501,7 @@
         if (local) {
           children.push(F.h('p', { className: 'lan-dns-info', text: T('hint.dnsLocal') + (dnsLocalBackup.checked ? ' ' + T('hint.dnsLocalBackup') : '') }));
         }
-        dnsLocalNote.replaceChildren.apply(dnsLocalNote, children);
+        redraw(dnsLocalNote, children);
         dnsLocalNote.hidden = !children.length;
         syncActionButtons();
         F.requestResize();
@@ -1245,8 +1512,7 @@
         const previousMode = dnsMode.value;
         dnsMode.value = 'local';
         syncAddressServiceFields();
-        const ok = await apply(dnsLocalButton);
-        if (!ok) {
+        if (!await apply(dnsLocalButton)) {
           dnsMode.value = previousMode;
           syncAddressServiceFields();
         }
@@ -1281,55 +1547,52 @@
       }
 
       function renderPlan() {
-        planBody.replaceChildren();
-        if (!lastPlanData && !lastIPv6PlanData && !lastDHCPv4PlanData) {
-          planBody.appendChild(F.h('p', {
-            className: F.classes.description,
-            text: T('empty.plan')
-          }));
-          return;
-        }
-        if (lastDHCPv4PlanData) {
-          const data = lastDHCPv4PlanData;
-          const pool = [data.pool_start, data.pool_end].filter(Boolean).join(' - ') || T('value.auto');
-          const dns = Array.isArray(data.dns_servers) && data.dns_servers.length ? data.dns_servers.join(', ') : '—';
-          planBody.appendChild(F.h('div', { className: F.classes.grid }, [
-            F.stat(T('stat.dhcpv4'), data.enabled ? T('value.yes') : T('value.no')),
-            F.stat(T('stat.dnsMode'), dnsModeLabel(data.dns_mode)),
-            F.stat(T('stat.dnsServers'), dns),
-            F.stat(T('stat.pool'), pool)
-          ]));
-          if (data.note || data.last_error) {
-            planBody.appendChild(runtimeNote(data.last_error || data.note));
+        redrawWith(planBody, function (box) {
+          if (!lastPlanData && !lastIPv6PlanData && !lastDHCPv4PlanData) {
+            box.appendChild(F.h('p', {
+              className: F.classes.description,
+              text: T('empty.plan')
+            }));
+            return;
           }
-        }
-        if (lastPlanData) {
-          const data = lastPlanData;
-          planBody.appendChild(F.h('div', { className: F.classes.grid }, [
-            F.stat(T('stat.enabled'), data.enabled ? T('value.yes') : T('value.no')),
-            F.stat(T('stat.parent'), data.parent_interface || '—'),
-            F.stat(T('stat.out'), data.out_interface || '—'),
-            F.stat(T('stat.source'), data.out_source_ip || '—'),
-            F.stat(T('stat.protocol'), data.protocol || '—'),
-            F.stat(T('stat.natType'), data.nat_type || '—'),
-            F.stat(T('stat.redirect'), data.redirect_mode || '—')
-          ]));
-          if (data.note || data.last_error) {
-            planBody.appendChild(runtimeNote(data.last_error || data.note));
+          if (lastDHCPv4PlanData) {
+            const data = lastDHCPv4PlanData;
+            const pool = [data.pool_start, data.pool_end].filter(Boolean).join(' - ') || T('value.auto');
+            const dns = Array.isArray(data.dns_servers) && data.dns_servers.length ? data.dns_servers.join(', ') : '—';
+            box.appendChild(F.h('div', { className: F.classes.grid }, [
+              F.stat(T('stat.dhcpv4'), data.enabled ? T('value.yes') : T('value.no')),
+              F.stat(T('stat.dnsMode'), dnsModeLabel(data.dns_mode)),
+              F.stat(T('stat.dnsServers'), dns),
+              F.stat(T('stat.pool'), pool)
+            ]));
+            appendPlanNote(box, data);
           }
-        }
-        if (lastIPv6PlanData) {
-          const data = lastIPv6PlanData;
-          planBody.appendChild(F.h('div', { className: F.classes.grid }, [
-            F.stat(T('stat.pdParent'), data.parent_prefix || '—'),
-            F.stat(T('stat.pdAssigned'), data.assigned_prefix || '—'),
-            F.stat(T('stat.pdGateway'), data.target_interface || '—'),
-            F.stat(T('stat.enabled'), data.enabled ? T('value.yes') : T('value.no'))
-          ]));
-          if (data.note || data.last_error) {
-            planBody.appendChild(runtimeNote(data.last_error || data.note));
+          if (lastPlanData) {
+            const data = lastPlanData;
+            box.appendChild(F.h('div', { className: F.classes.grid }, [
+              F.stat(T('stat.coreNat'), data.enabled ? T('value.yes') : T('value.no')),
+              F.stat(T('stat.parent'), data.parent_interface || '—'),
+              F.stat(T('stat.out'), data.out_interface || '—'),
+              F.stat(T('stat.source'), data.out_source_ip || '—'),
+              F.stat(T('stat.protocol'), data.protocol || '—'),
+              F.stat(T('stat.natType'), data.nat_type ? T({ symmetric: 'value.symmetric', full_cone: 'value.fullCone' }[data.nat_type] || String(data.nat_type)) : '—'),
+              F.stat(T('stat.redirect'), data.redirect_mode || '—')
+            ]));
+            // Switched off by the user, it waits for nothing.
+            const profile = recordData('profiles', data.lan_id);
+            if (!profile || profile.auto_egress_nat !== false) appendPlanNote(box, data);
           }
-        }
+          if (lastIPv6PlanData) {
+            const data = lastIPv6PlanData;
+            box.appendChild(F.h('div', { className: F.classes.grid }, [
+              F.stat(T('stat.pdParent'), data.parent_prefix || '—'),
+              F.stat(T('stat.pdAssigned'), data.assigned_prefix || '—'),
+              F.stat(T('stat.pdGateway'), data.target_interface || '—'),
+              F.stat('IPv6 PD', data.enabled ? T('value.yes') : T('value.no'))
+            ]));
+            appendPlanNote(box, data);
+          }
+        });
       }
 
       function updateTraffic(data) {
@@ -1402,27 +1665,34 @@
         return view;
       }
 
+      // For what the poll draws: changes the nodes on the page in place, so a
+      // click under way, the focus and selected text outlive the tick. An
+      // older host has no F.patch: there the part is rebuilt.
+      function redraw(parent, nodes) {
+        if (F.patch) F.patch(parent, nodes);
+        else parent.replaceChildren.apply(parent, nodes);
+      }
+
       function renderTraffic() {
-        trafficBody.replaceChildren();
         if (!trafficView || trafficView.available !== true || !trafficView.total || !trafficView.total.statistics) {
-          trafficBody.appendChild(F.h('p', {
+          redraw(trafficBody, [F.h('p', {
             className: F.classes.description,
             text: T('traffic.unavailable'),
             title: trafficView && trafficView.reason || ''
-          }));
+          })]);
           return;
         }
         const totalStats = trafficView.total;
-        trafficBody.appendChild(F.h('div', { className: F.classes.grid }, [
+        const parts = [F.h('div', { className: F.classes.grid }, [
           F.stat(T('stat.rxRate'), totalStats.rx_rate == null ? '—' : formatRate(totalStats.rx_rate)),
           F.stat(T('stat.txRate'), totalStats.tx_rate == null ? '—' : formatRate(totalStats.tx_rate)),
           F.stat(T('stat.rxTotal'), formatBytes(totalStats.rx_bytes), T('traffic.packets', { count: formatCount(totalStats.rx_packets) })),
           F.stat(T('stat.txTotal'), formatBytes(totalStats.tx_bytes), T('traffic.packets', { count: formatCount(totalStats.tx_packets) }))
-        ]));
+        ])];
         const portsWithStats = (trafficView.ports || []).filter(function (link) { return link && link.statistics; });
         if (portsWithStats.length) {
-          trafficBody.appendChild(F.h('h3', { className: 'lan-section-title', text: T('traffic.portStats') }));
-          trafficBody.appendChild(F.h('div', { className: 'lan-traffic-table' }, [F.table(
+          parts.push(F.h('h3', { className: 'lan-section-title', text: T('traffic.portStats') }));
+          parts.push(F.h('div', { className: 'lan-traffic-table' }, [F.table(
             [T('traffic.interface'), T('stat.rxRate'), T('stat.txRate'), T('stat.rxTotal'), T('stat.txTotal')],
             portsWithStats.map(function (link) {
               return [
@@ -1435,6 +1705,7 @@
             })
           )]));
         }
+        redraw(trafficBody, parts);
       }
 
       function formatBytes(value) {
@@ -1473,11 +1744,12 @@
 
       async function loadStatus() {
         try {
-          const values = await Promise.all([listResource('status'), listResource('egress_nat_plans'), listResource('ipv6_assignment_plans'), listResource('dhcpv4_plans')]);
+          const values = await Promise.all([listResource('status'), listResource('egress_nat_plans'), listResource('ipv6_assignment_plans'), listResource('dhcpv4_plans'), listResource('reservations')]);
           records.status = values[0];
           records.plans = values[1];
           records.ipv6Plans = values[2];
           records.dhcpv4Plans = values[3];
+          records.reservations = values[4];
           const current = key();
           lastStatusData = recordData('status', current);
           lastPlanData = recordData('plans', current);
@@ -1485,6 +1757,7 @@
           lastDHCPv4PlanData = recordData('dhcpv4Plans', current);
           renderStatus();
           renderPlan();
+          renderReservations();
           scheduleDNSLocalCheck(true);
           await loadTraffic({ key: current, silent: true });
         } catch (e) {
@@ -1493,6 +1766,192 @@
         } finally {
           F.requestResize();
         }
+      }
+
+      // ---- fixed IPs ----------------------------------------------------
+
+      // The lower-case colon form of one device's MAC, or ''.
+      function unicastMac(text) {
+        const hex = String(text || '').trim().replace(/[:.\-]/g, '').toLowerCase();
+        if (!/^[0-9a-f]{12}$/.test(hex) || /^0{12}$/.test(hex) || parseInt(hex.slice(0, 2), 16) % 2) return '';
+        return hex.match(/../g).join(':');
+      }
+
+      // An IPv4 address as a number, or -1.
+      function ipv4Number(text) {
+        const parts = String(text || '').trim().split('.');
+        if (parts.length !== 4 || !parts.every(function (part) { return /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) < 256; })) return -1;
+        return parts.reduce(function (value, part) { return value * 256 + Number(part); }, 0);
+      }
+
+      function ipv4InCidr(address, cidr) {
+        const parts = String(cidr || '').split('/');
+        const size = Math.pow(2, 32 - Number(parts[1]));
+        const base = ipv4Number(parts[0]);
+        const value = ipv4Number(address);
+        return base >= 0 && value >= 0 && Number.isFinite(size) && Math.floor(base / size) === Math.floor(value / size);
+      }
+
+      function reservationItems() {
+        const data = lanPicker.isNew() ? null : recordData('reservations', lanPicker.value());
+        return data && Array.isArray(data.items) ? data.items : [];
+      }
+
+      function reservationName(item) { return item.remark || item.mac_address; }
+
+      // The stored LAN's subnet: the actions work on what is stored, not on
+      // edits in the form above.
+      function storedCidr() {
+        const data = recordData('profiles', lanPicker.value()) || {};
+        const list = Array.isArray(data.addresses) ? data.addresses : [];
+        return String(data.dhcpv4_cidr || list.find(function (item) { return !String(item).includes(':'); }) || '');
+      }
+
+      function renderReservations() {
+        if (!reservationsCard) return;
+        // A LAN that is not saved yet has nothing to keep them with.
+        reservationsCard.hidden = lanPicker.isNew() || !recordData('profiles', lanPicker.value());
+        redrawWith(reservationsBody, function (box) {
+          const items = reservationItems();
+          const serving = !!(lastDHCPv4PlanData && lastDHCPv4PlanData.enabled === true);
+          if (items.length && !serving) box.appendChild(F.h('p', { className: F.classes.description, text: T('reservations.dhcpOff') }));
+          if (!items.length) {
+            box.appendChild(F.h('p', { className: F.classes.description, text: T('reservations.empty') }));
+            F.requestResize();
+            return;
+          }
+          // What the DHCPv4 plan carries is handed out.
+          const planned = new Set((serving && Array.isArray(lastDHCPv4PlanData.reservations) ? lastDHCPv4PlanData.reservations : []).map(function (item) { return item.mac_address; }));
+          const headers = [T('reservations.col.address'), T('reservations.col.remark'), T('reservations.col.mac'), T('reservations.col.state'), ''];
+          const roles = [F.classes.mono, F.classes.cellWrap || 'veer-cell-wrap', F.classes.mono, F.classes.cellStatus, F.classes.cellActions];
+          box.appendChild(F.h('div', { className: 'lan-reservation-table' }, [F.h('table', { className: F.classes.table }, [
+            F.h('thead', null, F.h('tr', null, headers.map(function (header) { return F.h('th', { text: header }); }))),
+            F.h('tbody', null, items.map(function (item) {
+              const active = planned.has(item.mac_address);
+              const key = active ? 'reservations.active' : (serving ? 'reservations.outside' : 'reservations.inactive');
+              const state = F.h('span', {
+                className: F.classes.status, text: T(key), title: active || !serving ? '' : T('reservations.outside.hint'),
+                attrs: { 'data-tone': active ? 'live' : (serving ? 'warn' : 'off') }
+              });
+              const cells = [item.ipv4_address, item.remark || '—', item.mac_address, state, F.h('div', { className: 'lan-row-actions' }, [
+                reservationButton('action.edit', function () { openReservationEditor(item); }),
+                reservationButton('action.delete', function () { deleteReservation(item); }, true)
+              ])];
+              const row = F.h('tr');
+              row.patchKey = 'reservation:' + item.mac_address;
+              cells.forEach(function (value, index) {
+                const cell = F.h('td', null, [value instanceof Node ? value : String(value)]);
+                if (headers[index]) cell.setAttribute('data-label', headers[index]);
+                if (roles[index]) cell.className = roles[index];
+                row.appendChild(cell);
+              });
+              return row;
+            }))
+          ])]));
+          F.requestResize();
+        });
+      }
+
+      function reservationButton(labelKey, handler, danger) {
+        const button = F.button(T(labelKey), function () { if (!readOnly() && !pendingButton) handler(); }, true);
+        F.setButtonState(button, { label: T(labelKey), disabled: readOnly(), title: readOnly() ? T('hint.readOnly') : '', tone: danger ? 'danger' : '' });
+        return button;
+      }
+
+      function openReservationEditor(item) {
+        reservationEditing = { mac: item ? item.mac_address : '' };
+        reservationError = '';
+        reservationMac.value = item ? item.mac_address : '';
+        // The reservation belongs to the device: another MAC is another one.
+        reservationMac.readOnly = !!item;
+        reservationAddress.value = item ? item.ipv4_address : '';
+        reservationRemark.value = item ? item.remark || '' : '';
+        renderReservationEditor();
+        (item ? reservationAddress : reservationMac).focus();
+      }
+
+      function closeReservationEditor() {
+        reservationEditing = null;
+        reservationError = '';
+        renderReservationEditor();
+      }
+
+      function renderReservationEditor() {
+        if (!reservationEditor) return;
+        reservationEditor.hidden = !reservationEditing;
+        reservationTitle.textContent = !reservationEditing ? '' : (reservationEditing.mac ? T('reservations.edit', { mac: reservationEditing.mac }) : T('reservations.new'));
+        redraw(reservationErrorBody, reservationError ? [runtimeNote(reservationError)] : []);
+        reservationErrorBody.hidden = !reservationError;
+        F.requestResize();
+      }
+
+      // What the form is wrong about, or ''. The plugin checks again.
+      function reservationProblem(mac, address) {
+        if (!mac) return T('error.macInvalid');
+        if (ipv4Number(address) < 0) return T('error.reservationAddress');
+        const cidr = storedCidr();
+        if (cidr && !ipv4InCidr(address, cidr)) return T('error.reservationOutside', { address, cidr });
+        const other = reservationItems().find(function (item) { return item.ipv4_address === address && item.mac_address !== mac; });
+        return other ? T('error.reservationTaken', { address, name: reservationName(other) }) : '';
+      }
+
+      async function saveReservation() {
+        if (readOnly() || !reservationEditing || pendingButton) return;
+        const mac = unicastMac(reservationMac.value);
+        const address = reservationAddress.value.trim();
+        const remark = reservationRemark.value.trim();
+        const lan = lanPicker.value();
+        reservationError = reservationProblem(mac, address);
+        if (reservationError) {
+          renderReservationEditor();
+          return;
+        }
+        setBusy(reservationSaveButton, true, T('status.saving'));
+        try {
+          await F.action('set_reservation', { lan_id: lan, mac_address: mac, ipv4_address: address, remark });
+          reservationEditing = null;
+          notify(T('toast.reservationSaved', { address, name: remark || mac }));
+        } catch (e) {
+          reservationError = F.errorText(e);
+        } finally {
+          setBusy(reservationSaveButton, false);
+        }
+        renderReservationEditor();
+        await reloadReservations();
+      }
+
+      async function deleteReservation(item) {
+        const lan = lanPicker.value();
+        const name = reservationName(item);
+        try {
+          const confirmed = await F.confirm({
+            title: T('confirm.reservationTitle'),
+            message: T('confirm.reservationMessage', { name, address: item.ipv4_address }),
+            confirmText: T('action.delete'),
+            cancelText: T('action.cancel'),
+            danger: true
+          });
+          if (!confirmed || readOnly()) return;
+          await F.action('delete_reservation', { lan_id: lan, mac_address: item.mac_address });
+          if (reservationEditing && reservationEditing.mac === item.mac_address) closeReservationEditor();
+          notify(T('toast.reservationDeleted', { name }));
+        } catch (e) {
+          notifyError(e);
+        }
+        await reloadReservations();
+      }
+
+      async function reloadReservations() {
+        try {
+          const values = await Promise.all([listResource('reservations'), listResource('dhcpv4_plans')]);
+          records.reservations = values[0];
+          records.dhcpv4Plans = values[1];
+          lastDHCPv4PlanData = recordData('dhcpv4Plans', lanPicker.value());
+        } catch (e) {
+          notifyError(e);
+        }
+        renderReservations();
+        renderPlan();
       }
 
       lanPicker.onChange(async function (selection) {
@@ -1510,8 +1969,10 @@
           selection = target;
         }
         if (selection.isNew) resetForm(); else fillForm(selection.key);
+        closeReservationEditor();
         renderStatus();
         renderPlan();
+        renderReservations();
         if (selection.isNew) updateTraffic({ available: false });
         else loadTraffic({ key: selection.key, silent: true });
         setStatus('status.idle');
@@ -1541,9 +2002,6 @@
         control.addEventListener('change', function () { setDirty(true); });
       });
 
-      saveButton = i18nButton('action.save', function () {
-        runButtonTask(saveButton, T('status.saving'), function () { return saveProfile(); }).catch(function () {});
-      }, true);
       loadButton = i18nButton('action.load', async function () {
         if (pendingButton || !(await discardOk())) return;
         runButtonTask(loadButton, T('action.load'), function () { return loadProfile({ silent: false }); }).catch(function () {});
@@ -1553,6 +2011,36 @@
       refreshButton = i18nButton('action.refresh', function () {
         runButtonTask(refreshButton, T('action.refresh'), function () { return loadStatus(); }).catch(function () {});
       }, true);
+      reservationAddButton = i18nButton('action.add', function () { openReservationEditor(null); }, true);
+      reservationSaveButton = i18nButton('action.saveReservation', saveReservation);
+      reservationCancelButton = i18nButton('action.cancel', closeReservationEditor, true);
+      reservationTitle = F.h('h3', { className: 'lan-section-title' });
+      reservationEditor = F.h('div', { className: 'lan-reservation-editor', attrs: { hidden: true } }, [
+        reservationTitle,
+        F.h('div', { className: 'lan-form-grid' }, [
+          field('reservations.col.mac', reservationMac),
+          field('reservations.col.address', reservationAddress),
+          field('reservations.col.remark', reservationRemark)
+        ]),
+        reservationErrorBody,
+        F.h('div', { className: F.classes.toolbar + ' lan-reservation-actions' }, [reservationCancelButton, reservationSaveButton])
+      ]);
+      reservationEditor.addEventListener('keydown', function (event) {
+        if (event.key === 'Enter' && event.target.matches('input')) { event.preventDefault(); saveReservation(); }
+        if (event.key === 'Escape' && !pendingButton) closeReservationEditor();
+      });
+      reservationsCard = F.card([
+        F.h('div', { className: 'lan-card-head' }, [
+          F.h('div', { className: 'lan-title-row' }, [
+            textNode('h2', { className: F.classes.title }, 'reservations.title'),
+            tip('reservations.desc')
+          ]),
+          reservationAddButton
+        ]),
+        reservationEditor,
+        reservationsBody
+      ], { className: 'lan-reservations-card' });
+      reservationsCard.hidden = true;
       syncActionButtons();
       lanProfileField = field('field.lanID', lanPicker.element);
       lanProfileField.hidden = true;
@@ -1617,13 +2105,13 @@
               ], 'lan-service-section')
             ]),
             actions([
-              saveButton,
               loadButton,
               applyButton,
               teardownButton,
               refreshButton
             ])
           ], { className: 'lan-config-card' }),
+          reservationsCard,
           F.h('div', { className: 'lan-output-grid' }, [
             F.card([
               textNode('h2', { className: F.classes.title }, 'lastStatus.title'),
@@ -1645,7 +2133,7 @@
       ]);
 
       document.body.replaceChildren(page);
-      if (F.headerActions) F.headerActions([saveButton, applyButton]);
+      if (F.headerActions) F.headerActions([applyButton]);
       syncAddressServiceFields();
       loadProfile({ silent: true }).catch(function (e) { notifyError(e); }).finally(F.requestResize);
       const trafficTimer = window.setInterval(function () {

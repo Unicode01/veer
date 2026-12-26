@@ -2,16 +2,17 @@
   "api_version": "v1",
   "id": "router_wizard",
   "name": "Router Wizard",
-  "version": "0.6.4",
+  "version": "0.6.9",
   "kind": "control",
   "stability": "lab",
-  "description": "Single WAN/LAN router configuration page. It owns no dataplane program and only calls explicitly granted plugin resources/actions.",
+  "description": "Single WAN/LAN router configuration page. It owns no dataplane program, reads which interfaces the host has and otherwise only calls explicitly granted plugin resources/actions.",
   "compatibility": {
     "runtime": ">=1.0.0 <2.0.0",
     "control_api_abi": 1,
     "features": [
       "control.durable_operations.v1",
       "control.native.v1",
+      "control.net_admin",
       "control.plugin_interop",
       "control.read_only.v1",
       "control.typed_services.v1",
@@ -57,6 +58,7 @@
     },
     "worker": "shared",
     "permissions": [
+      "net.admin",
       "operation",
       "plugin.register",
       "plugin.resource",
@@ -64,6 +66,16 @@
       "resource",
       "timer",
       "ui"
+    ],
+    "net_access": [
+      {
+        "interfaces": [
+          "*"
+        ],
+        "operations": [
+          "link.read"
+        ]
+      }
     ],
     "resource_access": [
       {
@@ -174,6 +186,28 @@
           ]
         },
         {
+          "id": "runs",
+          "description": "Configurations the wizard keeps for itself: the one in force, the one the PPPoE session was dialed with and, while an apply runs, the one it puts in force.",
+          "methods": [
+            "list",
+            "get"
+          ],
+          "control_methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "manual",
+          "max_records": 3,
+          "max_record_bytes": 32768,
+          "secret_fields": [
+            "password",
+            "pppoe_password"
+          ]
+        },
+        {
           "id": "status",
           "description": "Last orchestration result and compact downstream plugin status snapshot.",
           "methods": [
@@ -206,10 +240,22 @@
           "max_payload_bytes": 32768
         },
         {
+          "id": "check_router",
+          "description": "What applying a WAN/LAN config comes to, without applying it: refused like apply_router, or whether PPPoE dials again, which addresses the LAN loses and whether the config is in force already.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 32768
+        },
+        {
           "id": "refresh_status",
           "description": "Refresh the wizard status snapshot without applying network changes.",
           "runtime_update": "runtime_apply",
           "read_only": "plugin",
+          "max_payload_bytes": 8192
+        },
+        {
+          "id": "read_status",
+          "description": "The same snapshot as an answer, stored nowhere: for a page in read-only mode.",
+          "runtime_update": "runtime_query",
           "max_payload_bytes": 8192
         }
       ],
@@ -252,8 +298,10 @@
         ],
         "actions": [
           "apply_router",
+          "check_router",
           "teardown_router",
-          "refresh_status"
+          "refresh_status",
+          "read_status"
         ]
       }
     }

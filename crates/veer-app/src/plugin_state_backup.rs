@@ -182,7 +182,7 @@ pub fn plugin_state_backup_live_fingerprint(plugins_root: &str, key_path: &str) 
 /// is this port's own: every entry's relative path, type, mode and size,
 /// file contents up to 16 MiB (modification time above), symlink targets;
 /// the first error fails it as in Go.
-fn plugin_state_directory_fingerprint(root: &str, skip: Option<fn(&str, bool) -> bool>) -> Result<String> {
+pub(crate) fn plugin_state_directory_fingerprint(root: &str, skip: Option<fn(&str, bool) -> bool>) -> Result<String> {
     const CONTENT_HASH_MAX_BYTES: u64 = 16 << 20;
     let mut hash = Sha256::new();
     hash.update(b"root=.\n");
@@ -289,47 +289,57 @@ pub fn collect_plugin_state_backup_sources(database_snapshot: &str, key_snapshot
         add_plugin_state_backup_file(&mut sources, key_snapshot, &format!("database/forward.db{PLUGIN_SECRET_KEY_FILE_SUFFIX}"))?;
     }
     for (disk, name) in [(plugins_root.to_string(), "plugins"), (format!("{plugins_root}{}", pending::PLUGIN_PACKAGE_STATE_SUFFIX), "state")] {
-        let info = match std::fs::symlink_metadata(&disk) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(anyhow!("{}", veer_gocompat::os::path_error("lstat", &disk, &err))),
-            Ok(info) => info,
-        };
-        if info.file_type().is_symlink() || !info.is_dir() {
-            return Err(anyhow!("backup root {disk} must be a regular directory"));
-        }
-        let mut failure: Option<anyhow::Error> = None;
-        fsx::walk_dir(&disk, &mut |rel, entry| {
-            let entry = match entry {
-                Err(err) => {
-                    failure = Some(err);
-                    return fsx::Walk::Stop;
-                }
-                Ok(entry) => entry,
-            };
-            if name == "state" && plugin_state_backup_skip_volatile(rel, entry.is_dir) {
-                return fsx::Walk::Skip;
-            }
-            if entry.metadata.file_type().is_symlink() {
-                failure = Some(anyhow!("backup source contains symbolic link {}", entry.path));
-                return fsx::Walk::Stop;
-            }
-            if entry.is_dir {
-                return fsx::Walk::Continue;
-            }
-            if !entry.metadata.is_file() {
-                failure = Some(anyhow!("backup source contains unsupported file {}", entry.path));
-                return fsx::Walk::Stop;
-            }
-            if let Err(err) = add_plugin_state_backup_file(&mut sources, &entry.path, &format!("{name}/{rel}")) {
+        let skip = (name == "state").then_some(plugin_state_backup_skip_volatile as fn(&str, bool) -> bool);
+        add_backup_directory(&mut sources, &disk, name, skip)?;
+    }
+    finish_backup_sources(sources)
+}
+
+/// Adds every regular file under `disk` (nothing when it is missing) as
+/// `name/...`; a symlink or special file is an error.
+pub(crate) fn add_backup_directory(sources: &mut Vec<PluginStateBackupSource>, disk: &str, name: &str, skip: Option<fn(&str, bool) -> bool>) -> Result<()> {
+    let info = match std::fs::symlink_metadata(disk) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(anyhow!("{}", veer_gocompat::os::path_error("lstat", disk, &err))),
+        Ok(info) => info,
+    };
+    if info.file_type().is_symlink() || !info.is_dir() {
+        return Err(anyhow!("backup root {disk} must be a regular directory"));
+    }
+    let mut failure: Option<anyhow::Error> = None;
+    fsx::walk_dir(disk, &mut |rel, entry| {
+        let entry = match entry {
+            Err(err) => {
                 failure = Some(err);
                 return fsx::Walk::Stop;
             }
-            fsx::Walk::Continue
-        });
-        if let Some(err) = failure {
-            return Err(err);
+            Ok(entry) => entry,
+        };
+        if skip.is_some_and(|skip| skip(rel, entry.is_dir)) {
+            return fsx::Walk::Skip;
         }
-    }
+        if entry.metadata.file_type().is_symlink() {
+            failure = Some(anyhow!("backup source contains symbolic link {}", entry.path));
+            return fsx::Walk::Stop;
+        }
+        if entry.is_dir {
+            return fsx::Walk::Continue;
+        }
+        if !entry.metadata.is_file() {
+            failure = Some(anyhow!("backup source contains unsupported file {}", entry.path));
+            return fsx::Walk::Stop;
+        }
+        if let Err(err) = add_plugin_state_backup_file(sources, &entry.path, &format!("{name}/{rel}")) {
+            failure = Some(err);
+            return fsx::Walk::Stop;
+        }
+        fsx::Walk::Continue
+    });
+    failure.map_or(Ok(()), Err)
+}
+
+/// `sources` sorted by archive path, within the entry and size limits.
+pub(crate) fn finish_backup_sources(mut sources: Vec<PluginStateBackupSource>) -> Result<Vec<PluginStateBackupSource>> {
     if sources.len() > PLUGIN_STATE_BACKUP_MAX_ENTRIES {
         return Err(anyhow!("plugin backup contains more than {PLUGIN_STATE_BACKUP_MAX_ENTRIES} files"));
     }
@@ -362,20 +372,26 @@ pub fn plugin_state_backup_skip_volatile(rel: &str, _is_dir: bool) -> bool {
         || rel.starts_with(&format!("{work}/"))
 }
 
+/// Whether an archive may hold a file under `name`: a relative path with no
+/// part to be left out, each part a name Linux takes. Plugin packages are
+/// held to names Windows takes too (normalize_plugin_package_entry_name),
+/// but a plugin may call a blob or a file aux.srs, and one such name must
+/// not keep the whole router from being backed up.
+pub(crate) fn valid_backup_entry_name(name: &str) -> bool {
+    !name.contains(['\0', '\\']) && name.split('/').all(|part| !matches!(part, "" | "." | "..") && part.len() <= 255)
+}
+
 /// Go `addPluginStateBackupFile`.
 pub fn add_plugin_state_backup_file(sources: &mut Vec<PluginStateBackupSource>, disk_path: &str, archive_path: &str) -> Result<()> {
-    let archive_path = match pending::normalize_plugin_package_entry_name(archive_path) {
-        Ok(name) if !name.is_empty() => name,
-        Ok(name) => return Err(anyhow!("invalid backup path {}", veer_gocompat::fmt::quote(&name))),
-        // Go quotes the value its failing call returned: "".
-        Err(_) => return Err(anyhow!("invalid backup path {}", veer_gocompat::fmt::quote(""))),
-    };
+    if !valid_backup_entry_name(archive_path) {
+        return Err(anyhow!("invalid backup path {}", veer_gocompat::fmt::quote(archive_path)));
+    }
     let info = fsx::lstat(disk_path)?;
     if info.file_type().is_symlink() || !info.is_file() || info.len() as i64 > PLUGIN_STATE_BACKUP_MAX_FILE_BYTES {
         return Err(anyhow!("backup file {disk_path} is invalid or exceeds {PLUGIN_STATE_BACKUP_MAX_FILE_BYTES} bytes"));
     }
     let digest = crate::plugin_object::sha256_file(disk_path)?;
-    sources.push(PluginStateBackupSource { disk_path: disk_path.to_string(), archive_path, size: info.len() as i64, digest });
+    sources.push(PluginStateBackupSource { disk_path: disk_path.to_string(), archive_path: archive_path.to_string(), size: info.len() as i64, digest });
     Ok(())
 }
 
@@ -392,7 +408,13 @@ pub fn write_plugin_state_backup_archive(destination: &str, sources: &[PluginSta
             .map(|source| PluginStateBackupFile { path: source.archive_path.clone(), sha256: source.digest.clone(), bytes: source.size })
             .collect::<Vec<_>>()
             .into(),
+        host: None,
     };
+    write_backup_archive(destination, sources, manifest)
+}
+
+/// The archive of `manifest` (whose files are `sources`).
+pub(crate) fn write_backup_archive(destination: &str, sources: &[PluginStateBackupSource], manifest: PluginStateBackupManifest) -> Result<PluginStateBackupManifest> {
     let mut manifest_data = json::marshal_indent(&manifest, "", "  ").map_err(|err| anyhow!("{err}"))?;
     manifest_data.push(b'\n');
     let file = fsx::create_new(destination)?;

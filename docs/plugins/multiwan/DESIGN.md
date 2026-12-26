@@ -1,5 +1,7 @@
 # Multi-WAN Plugin Design (`plugins/multiwan`)
 
+English | [简体中文](DESIGN.zh-CN.md)
+
 ## 1. Overview & Goals
 
 `plugins/multiwan` implements Roadmap items **3b–3c** (Multi-WAN load balancing, health probing with automatic failover/recovery, and IPv4 + IPv6 policy routing) as a built-in native Rust + TC eBPF plugin aligned with Veer SDK **contract v34**.
@@ -29,19 +31,21 @@ Key design guarantees:
 
 ### 2.2 Bridge Member Port Expansion
 
-When a steered LAN interface is a Linux bridge with member ports, `multiwan` binds `mwan-steer` to each member port and populates `mwan_ports[port_ifindex] = bridge_router_mac`. The BPF program checks `eth->h_dest == router_mac` on bridge ports so intra-LAN L2 frames switched by the bridge are never intercepted.
+When a steered LAN interface is a Linux bridge with member ports, `multiwan` binds `mwan-steer` to each member port and populates `mwan_ports[port_ifindex] = bridge_router_mac`. The BPF program checks `eth->h_dest == router_mac` on bridge ports so intra-LAN L2 frames switched by the bridge are never intercepted. Frames of a VLAN (a tag with an ID other than 0) are left alone as well: they belong to the VLAN's own interface, which has to be steered itself.
 
 ### 2.3 BPF Maps & Binary Layout (Little-Endian)
 
 | Map | Type | Key | Value | Purpose |
 | --- | --- | --- | --- | --- |
 | `mwan_config` | `ARRAY(1)` | `u32` (`0`) | `mwan_config_v1` (24B: `u64 generation`, `u32 flags`, `u32 sticky_mode`, `u32 sticky_seed`, `u32 default_pool_id`) | Runtime config + self-healing map sentinel |
-| `mwan_ports` | `HASH(64)` | `u32 ifindex` | `mwan_port_v1` (8B: `u8 router_mac[6]`, `u16 pad`) | Bridge member port router-MAC filter |
+| `mwan_ports` | `HASH(1024)` | `u32 ifindex` | `mwan_port_v1` (8B: `u8 router_mac[6]`, `u16 pad`) | Bridge member port router-MAC filter |
 | `mwan_rings` | `ARRAY(4096)` | `u32 ((pool_id << 8) \| slot)` | `u32 egress_id` | 16 pools × 256 slots (`pool 0` = global active-tier ring; `1..=15` = custom policy rule pools) |
 | `mwan_dst_v4` / `mwan_dst_v6` | `LPM_TRIE(128)` | `mwan_lpm_v4_key` (8B) / `mwan_lpm_v6_key` (20B) | `mwan_choice_v1` (8B: `u32 egress_id`, `u16 mode`, `u16 pool_id`) | Destination IPv4/IPv6 CIDR policy rules |
 | `mwan_macs` | `HASH(128)` | `mwan_mac_key_v1` (8B) | `mwan_choice_v1` (8B) | Source client MAC policy rules (applies to IPv4 & IPv6) |
 | `mwan_src_v4` / `mwan_src_v6` | `LPM_TRIE(128)` | `mwan_lpm_v4_key` (8B) / `mwan_lpm_v6_key` (20B) | `mwan_choice_v1` (8B) | Source IPv4/IPv6 CIDR policy rules |
-| `mwan_ifaces` | `HASH(64)` | `u32 ifindex` | `mwan_choice_v1` (8B) | Ingress LAN interface policy rules (applies to IPv4 & IPv6) |
+| `mwan_ifaces` | `HASH(1024)` | `u32 ifindex` | `mwan_choice_v1` (8B) | Ingress LAN interface policy rules (applies to IPv4 & IPv6) |
+
+All of them are declared in `state_maps` with `preserve` (`0.1.8`): a hot restart keeps their contents until the plugin has started again and synced, so new connections go by the rules meanwhile.
 
 ### 2.4 Lookup Precedence & Stickiness Hashing (IPv4 & IPv6)
 
@@ -71,12 +75,14 @@ When a pool is selected (`MWAN_CHOICE_POOL` or default), a zero-loop, zero-divis
 
 ### 3.2 Health Probing (`net.icmp.ping`, `tcp`, `http`, `link`)
 
-- **Worker model**: `"worker": "shared"` (no custom sockets or background threads). Probes dispatch via `worker.dispatch("probe_<wan>", "onProbeRun", ...)` scheduled by a single earliest-due one-shot timer (`mwan_probe_tick`).
+- **Worker model**: `"worker": "shared"` (no custom sockets or background threads). Probes dispatch via `worker.dispatch("probe_<slot>", "onProbeRun", ...)` scheduled by a single earliest-due one-shot timer (`mwan_probe_tick`). Intervals and deadlines do not depend on the wall clock being right: setting it back does not stop the probes. A probe gets at most 15 seconds over all its targets; one that never reports counts as a failure.
+- **What is stored**: a probe hands its result over in the payload of a one-shot timer, and the counts and round-trip times live in the plugin's memory (an update passes them on). Only a line that goes up or down, a manual override and a reset are written, so a healthy router's probes write nothing to disk. The `status` record therefore holds the state of each line; the current probe numbers come from the `status` action.
 - **`ping`**: calls host `net.icmp.ping` (`control.net_icmp.v1`, `net.icmp` permission, dedicated `net_access` `operations: ["icmp"]` entry without `remote_ports`). Executes locally in the Linux worker (`crates/veer-icmp`), passing `local_ip` only when matching the target's address family.
 - **`tcp`**: resolves hostnames via `net.dns.lookup`, opens and immediately closes a connection via `net.socket.open` / `net.socket.close`.
-- **`http`**: calls `net.http.request` (`response_body: "text"`, `max_response_bytes: 4096`) bound to the WAN interface and optional `source_ip`/`resolver_ip`.
-- **`link`**: checks `net.link.get` `up` state only.
+- **`http`**: calls `net.http.request` (`response_body: "hex"`, `max_response_bytes: 65536`) bound to the WAN interface and optional `source_ip`/`resolver_ip`.
+- **`link`**: checks only that the interface is switched on and has a carrier (`up` and `oper_state` of `net.link.get`). The other probes require that too, so a pulled cable takes a line out at once, without waiting for `fall` failures. For a line of WAN Core that leaves by a virtual interface (PPPoE) the port below it counts as well. When the carrier is back, a line with one of the other probes is probed at once, then every 15 seconds if its own interval is longer, and carries traffic again only after a probe has passed: a modem that restarts has its carrier long before its uplink.
 - Up to 4 targets per WAN with ANY-pass semantics, configurable `rise` / `fall` hysteresis, EWMA RTT, manual `force_state` (`auto`/`up`/`down`), and automatic `dataplane.flows.evict` on IPv4 failover/recovery.
+- Next to the probes, the WAN table shows how long the clients' own TCP connections took to open over each line, when the host times them (config `tcp_latency`, `dataplane.latency.read`, host contract 46). It is shown only; choosing a line does not use it.
 
 ---
 

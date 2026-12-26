@@ -49,6 +49,10 @@ pub const KERNEL_NETLINK_RESUBSCRIBE_MIN: Duration = Duration::from_secs(1);
 /// Go `kernelNetlinkResubscribeMax`.
 pub const KERNEL_NETLINK_RESUBSCRIBE_MAX: Duration = Duration::from_secs(30);
 
+/// How long a change of the IPv6 routes waits for the others of its burst
+/// before the terminal table's local networks are read again.
+const DEVICE_NETS_SETTLE: Duration = Duration::from_millis(500);
+
 /// One subscription's updates; dropping it closes the subscription.
 pub struct KernelNetlinkFeed<T> {
     pub rx: mpsc::Receiver<T>,
@@ -229,6 +233,10 @@ impl ProcessManager {
         let mut lost: BTreeSet<&'static str> = BTreeSet::new();
         let mut backoff = KERNEL_NETLINK_RESUBSCRIBE_MIN;
         let mut retry: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+        // The terminal table's local networks: read again once at the end of
+        // the wait, beside this loop, since a reconcile can hold that up.
+        let mut device_nets: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+        let mut device_nets_task: Option<tokio::task::JoinHandle<()>> = None;
 
         macro_rules! ended {
             ($kind:expr) => {{
@@ -247,6 +255,14 @@ impl ProcessManager {
         loop {
             tokio::select! {
                 _ = stop.wait() => return,
+                _ = async { device_nets.as_mut().expect("refresh armed").await }, if device_nets.is_some() => {
+                    device_nets = None;
+                    if device_nets_task.as_ref().is_some_and(|task| !task.is_finished()) {
+                        device_nets = Some(Box::pin(tokio::time::sleep(DEVICE_NETS_SETTLE)));
+                    } else if let Some(runtime) = self.kernel_runtime.clone() {
+                        device_nets_task = Some(tokio::task::spawn_blocking(move || runtime.refresh_device_nets_v6()));
+                    }
+                }
                 _ = async { retry.as_mut().expect("retry armed").await }, if retry.is_some() => {
                     retry = None;
                     let mut restored = false;
@@ -344,6 +360,9 @@ impl ProcessManager {
                     }
                     Some(update) => {
                         if update.ty == RTM_NEWROUTE || update.ty == RTM_DELROUTE {
+                            if device_nets.is_none() && self.enabled_device_table().is_some() && crate::kernel_device_v6_linux::device_nets_v6_route_change(&update) {
+                                device_nets = Some(Box::pin(tokio::time::sleep(DEVICE_NETS_SETTLE)));
+                            }
                             let pm = self.clone();
                             let _ = tokio::task::spawn_blocking(move || {
                                 if route_update_concerns_egress_targets_v6(&update) {
@@ -361,9 +380,10 @@ impl ProcessManager {
                         ended!("qdisc");
                     }
                     Some(update) => {
-                        // Only a root qdisc can matter (to a bridge); the
-                        // check reads no kernel state.
-                        if update.is_root() {
+                        // Only a root qdisc, a filter on a qdisc or fq (the
+                        // queues of mq) can matter; the check reads no
+                        // kernel state.
+                        if update.is_root() || update.is_filter() || update.qdisc.kind == "fq" {
                             let pm = self.clone();
                             let _ = tokio::task::spawn_blocking(move || pm.handle_kernel_netlink_qdisc_event(update)).await;
                         }
@@ -386,6 +406,10 @@ impl ProcessManager {
             let bridge_or_vlan = matches!(update.link.kind, netlink::LinkKind::Bridge(_) | netlink::LinkKind::Vlan(_));
             runtime.note_bridge_link(update.ifinfomsg.index, update.header.ty == RTM_DELLINK, update.link.attrs.master_index, bridge_or_vlan);
         }
+        // A port that joined or left a LAN bridge, or an interface that came
+        // or went, can change which rate limits are paced.
+        self.refresh_device_pacing();
+        self.note_receive_steering_link(update.ifinfomsg.index, update.link.attrs.master_index, update.header.ty == RTM_DELLINK);
         if !self.should_handle_kernel_netlink_link_update(&update) {
             return;
         }
@@ -395,11 +419,20 @@ impl ProcessManager {
 
     /// A qdisc event, not in Go: the bridge port mirror makes a whole pass
     /// when a root qdisc came or went on a bridge it knows (3.5 of
-    /// docs/plugins/qos/DESIGN.md). It blocks for that pass, never for a
+    /// docs/plugins/qos/DESIGN.md), the LAN sender marks follow the shapers
+    /// that read them (5.2 there), and the device table's rate limits
+    /// follow fq (3.6 of docs/DEVICES.md). It blocks for that, never for a
     /// reconcile.
     fn handle_kernel_netlink_qdisc_event(&self, update: QdiscUpdate) {
-        if let Some(runtime) = self.kernel_runtime.as_deref() {
-            runtime.note_bridge_qdisc(update.qdisc.ifindex, update.qdisc.parent);
+        if let Some(runtime) = self.kernel_runtime.as_deref().filter(|_| update.is_root() || update.is_filter()) {
+            if update.is_root() {
+                runtime.note_bridge_qdisc(update.qdisc.ifindex, update.qdisc.parent);
+            }
+            runtime.note_shaper_classifiers();
+        }
+        // fq coming or going decides which rate limits are paced.
+        if update.is_root() || update.qdisc.kind == "fq" {
+            self.refresh_device_pacing();
         }
     }
 
@@ -449,6 +482,15 @@ impl ProcessManager {
             }
         }
         let master_index = update.link.attrs.master_index as i64;
+        if crate::edition::MANAGED_NET && !deleted && master_index > 0 {
+            // Not left to the reload: the guest asks for its gateway as soon
+            // as it is connected.
+            for bridge in related_names.iter().filter(|related| **related != name) {
+                if let Err(err) = veer_netservice::note_guest_port(&name, bridge) {
+                    log::printf!("managed network: firewall bridge behind {name}: {err:#}");
+                }
+            }
+        }
         if self.note_managed_runtime_link_lifecycle(&name, update.ifinfomsg.index as i64, master_index, deleted) {
             // The interface appeared, went away or moved to another master:
             // the suppression after a reload only hides echoes of its own

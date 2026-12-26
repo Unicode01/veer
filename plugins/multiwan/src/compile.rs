@@ -2,7 +2,7 @@
 //! rules into eBPF maps (`multiwan_steer`), `egress_target_plans` (including
 //! v33 `route` and v34 `nptv6`), and `hook_bindings`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use veer_plugin::js::{self, get as g};
 use veer_plugin::{json, Value};
@@ -25,6 +25,9 @@ pub const POLICY_MAPS: [&str; 7] = [
     "mwan_src_v6",
     "mwan_ifaces",
 ];
+
+/// Entries of `mwan_ports` and `mwan_ifaces`: what one bridge can have.
+pub const PORT_CAPACITY: usize = 1024;
 
 pub const FLAG_ENABLED: u32 = 1;
 pub const STICKY_SRC_IP: u32 = 0;
@@ -64,19 +67,12 @@ pub struct LanLink {
 }
 
 impl LanLink {
-    pub fn bound_names(&self, name: &str) -> Vec<String> {
+    /// Where the program goes: the ports of a bridge, else the link itself.
+    pub fn bound(&self, name: &str) -> Vec<(String, u32)> {
         if self.ports.is_empty() {
-            vec![name.to_string()]
+            vec![(name.to_string(), self.ifindex)]
         } else {
-            self.ports.iter().map(|(n, _)| n.clone()).collect()
-        }
-    }
-
-    pub fn bound_ifindexes(&self) -> Vec<u32> {
-        if self.ports.is_empty() {
-            vec![self.ifindex]
-        } else {
-            self.ports.iter().map(|(_, idx)| *idx).collect()
+            self.ports.clone()
         }
     }
 }
@@ -368,7 +364,7 @@ pub fn compile(
                         ipv6_notes.insert(w.key.clone(), note.clone());
                         warnings.push(note);
                     } else if w.ipv6_prefix.is_empty() {
-                        let note = format!("WAN {}: NPTv6 waiting for wan_core pd_prefix", w.key);
+                        let note = format!("WAN {}: NPTv6 waiting for the prefix the ISP delegates", w.key);
                         ipv6_notes.insert(w.key.clone(), note.clone());
                         warnings.push(note);
                     } else {
@@ -412,7 +408,7 @@ pub fn compile(
     rings.insert(0, pool0);
 
     let mut policy_entries: BTreeMap<(String, String), String> = BTreeMap::new();
-    let mut steer_set: BTreeSet<String> = BTreeSet::new();
+    let mut steer_ports: BTreeMap<String, u32> = BTreeMap::new();
     let mut missing_interfaces: Vec<String> = Vec::new();
     let mut lan_cache: BTreeMap<String, Option<LanLink>> = BTreeMap::new();
 
@@ -452,9 +448,7 @@ pub fn compile(
         }
         match resolve_lan(&name) {
             Some(link) => {
-                for bound in link.bound_names(&name) {
-                    steer_set.insert(bound);
-                }
+                steer_ports.extend(link.bound(&name));
                 if let Some(mac) = link.mac {
                     for (_, port_idx) in &link.ports {
                         policy_entries.insert(("mwan_ports".to_string(), u32_le_hex(*port_idx)), encode_port_v1(mac));
@@ -589,9 +583,7 @@ pub fn compile(
             }
             "interface" => {
                 if let Some(link) = resolve_lan(match_val) {
-                    for bound in link.bound_names(match_val) {
-                        steer_set.insert(bound);
-                    }
+                    let bound = link.bound(match_val);
                     if let Some(mac) = link.mac {
                         for (_, port_idx) in &link.ports {
                             policy_entries
@@ -599,11 +591,12 @@ pub fn compile(
                                 .or_insert_with(|| encode_port_v1(mac));
                         }
                     }
-                    for idx in link.bound_ifindexes() {
+                    for (_, idx) in &bound {
                         policy_entries
-                            .entry(("mwan_ifaces".to_string(), u32_le_hex(idx)))
+                            .entry(("mwan_ifaces".to_string(), u32_le_hex(*idx)))
                             .or_insert_with(|| choice.clone());
                     }
+                    steer_ports.extend(bound);
                 } else if !missing_interfaces.contains(&match_val.to_string()) {
                     missing_interfaces.push(match_val.to_string());
                 }
@@ -612,7 +605,20 @@ pub fn compile(
         }
     }
 
-    let steer_interfaces: Vec<String> = steer_set.into_iter().collect();
+    // A port without its entries would have switched frames steered too.
+    let left_out: Vec<String> = steer_ports.keys().skip(PORT_CAPACITY).cloned().collect();
+    if !left_out.is_empty() {
+        warnings.push(format!(
+            "Multi-WAN steers at most {PORT_CAPACITY} LAN ports: {} more are left out, and what is behind them uses the main routing table",
+            left_out.len()
+        ));
+    }
+    for (_, idx) in left_out.iter().filter_map(|name| steer_ports.remove_entry(name)) {
+        for map in ["mwan_ports", "mwan_ifaces"] {
+            policy_entries.remove(&(map.to_string(), u32_le_hex(idx)));
+        }
+    }
+    let steer_interfaces: Vec<String> = steer_ports.into_keys().collect();
     let active = enabled && !steer_interfaces.is_empty();
 
     Compiled {

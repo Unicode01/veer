@@ -189,6 +189,7 @@ fn go_file_mode_strings() {
 }
 
 /// Go TestPluginCatalogSnapshotPreservesContentFingerprint.
+#[cfg_attr(feature = "linked-plugins", ignore = "counts the plugins of the directory alone")]
 #[test]
 fn snapshot_preserves_content_fingerprint() {
     let dir = TempDir::new();
@@ -308,6 +309,7 @@ fn direct_child_rejects_escapes() {
 
 /// The selection merge (Go mergeSelectedPluginCatalogUpdates): only the
 /// selected plugins change in the merged snapshot.
+#[cfg_attr(feature = "linked-plugins", ignore = "counts the plugins of the directory alone")]
 #[test]
 fn merge_selected_updates_leaves_the_others() {
     let applied_src = TempDir::new();
@@ -353,6 +355,7 @@ fn validation_error_lists_broken_plugins() {
 
 /// Go TestPluginCatalogDriftWaitsForManualApply (detection; the apply is
 /// 3c-10's reconcile).
+#[cfg_attr(feature = "linked-plugins", ignore = "counts the plugins of the directory alone")]
 #[test]
 fn drift_waits_for_manual_apply() {
     let dir = TempDir::new();

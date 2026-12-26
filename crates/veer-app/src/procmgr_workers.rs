@@ -31,6 +31,7 @@ use veer_gocompat::time::{GoDuration, GoTime};
 use crate::config::go_trim_space;
 use crate::controlplane_reconcile::worker_generation_applied;
 use crate::dataplane::RULE_ENGINE_KERNEL;
+use crate::edition;
 use crate::gosync::{Mutex, RwLock};
 use crate::model::{IPCMessage, UserspaceWorkerHandoffRecord};
 use crate::procmgr::{
@@ -371,6 +372,9 @@ impl ProcessManager {
     }
 
     fn start_worker_slot(&self, slot: Slot) -> Result<()> {
+        if !edition::USERSPACE_FORWARD {
+            return Ok(());
+        }
         let id = {
             let mut st = self.state.lock();
             st.reap_exited_workers_locked();
@@ -441,6 +445,9 @@ impl ProcessManager {
     /// Go `startSharedProxy`: starts the shared proxy process unless it is
     /// starting or has a process or connection. Errors are logged.
     pub fn start_shared_proxy(&self) {
+        if !edition::SITES {
+            return;
+        }
         let id = {
             let mut st = self.state.lock();
             st.reap_exited_workers_locked();
@@ -585,5 +592,5 @@ pub fn unique_worker_infos_by_process(items: Vec<WorkerInfo>) -> Vec<WorkerInfo>
 #[cfg(test)]
 mod tests;
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", feature = "userspace-forward", feature = "sites"))]
 pub(crate) mod live_tests;

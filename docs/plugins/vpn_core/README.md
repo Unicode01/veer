@@ -1,248 +1,279 @@
-# VPN 插件
+# VPN Plugin
 
-显式安装的 `lab` 插件，不默认打包。目录和插件 ID 为 `vpn_core`，WebUI 页面为 VPN。核心按管理员操作安装，不在启动时自动下载；已有 WG 的 WAN ID 和接口名保持不变。
+English | [简体中文](README.zh-CN.md)
 
-WebUI 默认显示出口卡片，新建或编辑时按类型显示表单。支持多 Peer WireGuard 配置、粘贴导入 wg.conf、Mihomo / sing-box 分享链接导入和外部 TUN；密钥与核心配置只写入加密存储，不会回填。代理普通表单只需上联接口、分享内容和节点选择，自动生成完整核心配置；分流、DNS 和原生 JSON 收在可折叠的高级栏。核心安装、默认版本与回滚位于独立的“核心管理”页签。页面文字跟随 WebUI 语言（简体中文 / English）切换，正在编辑的内容保持不变；健康检测结果按原因代码本地化，插件运行时直接抛出的错误仍为中文。远程订阅下载、共享节点目录和运行时无重启切换仍是后续方案，见 [WebUI 配置流程研究](WEBUI-DESIGN.md)。
+A `lab` plugin that is installed explicitly and not packaged by default. The directory and the plugin ID are `vpn_core`, and the WebUI page is called VPN. Cores are installed when an administrator asks for it and never downloaded automatically at the start; the WAN IDs and interface names of existing WG exits stay as they are.
 
-| 表单类型 | 普通配置 | 高级配置 |
+The WebUI shows exit cards by default, and creating or editing one shows a form for its type. It supports WireGuard configurations with several peers, importing a pasted wg.conf, importing Mihomo / sing-box sharing links, and external TUNs; keys and core configurations are only written into encrypted storage and never shown again. The ordinary proxy form needs only the uplink, the shared content and the choice of a node, and generates the complete core configuration; routing, DNS and native JSON are in a collapsible advanced section. Installing cores, the default version and rolling back are on the separate "Cores" tab. The texts of the page follow the language of the WebUI (Simplified Chinese / English), and what is being edited stays as it is when the language changes; results of health checks are localized by their reason codes, while some of the errors that the plugin raises without a reason code are still in Chinese. Downloading remote subscriptions, a shared node directory and switching at run time without a restart are still later plans, see the [study of the WebUI configuration flow](WEBUI-DESIGN.md).
+
+| Type of form | Ordinary settings | Advanced settings |
 | --- | --- | --- |
-| WireGuard | 配置文件导入，或本机 Address/PrivateKey 与远端 Peer | 监听端口、宿主访问远端内网的路由、MTU、出口位置 |
-| Mihomo / sing-box | 实际出站接口（可选另一个已应用的 VPN 出口）、分享链接或 Base64 内容、节点选择、可选前置节点（链式代理） | 直连网段/域名、DNS、原生 JSON；内部 WAN 地址覆盖、MTU、出口位置 |
-| 外部 TUN | 已有 TUN 接口名、匹配的接口 alias | 内部 WAN 地址覆盖、MTU、出口位置 |
+| WireGuard | Import of a configuration file, or the local Address/PrivateKey and the remote peers | Listening port, routes of the host to remote networks, MTU, outlet slot |
+| Mihomo / sing-box | The outbound interface (optionally another applied VPN exit), sharing links or Base64 content, the node, optional front nodes (a proxy chain) | Networks/domains that go direct, DNS, native JSON; override of the internal WAN address, MTU, outlet slot |
+| External TUN | The name of an existing TUN interface and the matching interface alias | Override of the internal WAN address, MTU, outlet slot |
 
-WireGuard 地址须来自实际连接配置，页面不虚构默认地址。代理和外部 TUN 的内部 WAN 地址不属于节点参数，留空在首次应用时自动分配；核心自己的 TUN 地址由插件管理，外部 TUN 地址则由外部程序管理。
+A WireGuard address has to come from the real connection settings; the page does not invent a default address. The internal WAN address of proxies and external TUNs is not a parameter of the node, and left empty it is assigned automatically on the first apply; the core's own TUN address is managed by the plugin, and the address of an external TUN by the external program.
 
-0.8.3 的 sing-box 表单在实际上联旁提供可选“出站 IP”（`upstream_ip`），支持所选接口上的 IPv4 / IPv6，填写时不带前缀；应用前校验地址归属。节点出站、直连出站及直连 DNS 同时写入 `bind_interface` 和对应的 `inet4_bind_address` / `inet6_bind_address`，代理链由最后一跳绑定。只约束所填地址族，另一地址族继续自动选择；留空沿用核心配置。Mihomo 没有原生源 IP 绑定参数，此项不提供给 Mihomo，不额外创建系统路由或 NAT 规则。
+The sing-box form of 0.8.3 has an optional "Outbound IP" (`upstream_ip`) next to the uplink, for an IPv4 / IPv6 address on the chosen interface, entered without a prefix; before applying it is checked that the address belongs to the interface. Node outbounds, direct outbounds and direct DNS write both `bind_interface` and the matching `inet4_bind_address` / `inet6_bind_address`, and in a proxy chain the last hop is the one that is bound. Only the address family you entered is constrained, and the other goes on choosing automatically; left empty, the core's configuration applies. Mihomo has no parameter of its own to bind a source IP, so this is not offered for Mihomo, and no extra system routes or NAT rules are created.
 
-“拆除”保留草稿和凭据，供以后重新应用；“删除”通过 `delete_profile` 动作先拆除自有出口，再移除其 VPN / WAN 记录、专用凭据和健康检测设置。清理失败时保留草稿供重试；其他出口引用的凭据、外部 TUN 提供者以及安装的核心版本均保留。删除前应先调整引用该出口的 LAN / 出向 NAT。0.8.4 要求 `wan_core >=1.5.5`，拆除记录在重启后继续保留；兼容旧版误写成“已禁用”的完整撤回状态，核验归属与接口确实不存在后允许重新应用或切换代理核心。
+"Tear down" keeps the draft and the credentials for a later apply; "Delete" uses the `delete_profile` action, which first tears down the plugin's own exit and then removes its VPN / WAN records, dedicated credentials and health check settings. When the clean-up fails, the draft is kept for a retry; credentials that other exits use, the provider of an external TUN and installed core versions all stay. Change the LANs / egress NATs that use the exit before deleting it. 0.8.4 needs `wan_core >=1.5.5`, and the record of a teardown survives a restart; for compatibility with a completely withdrawn state that older versions wrote as "disabled" by mistake, applying again or switching the proxy core is allowed after checking that the ownership matches and the interfaces really do not exist.
 
-0.8.2 的出口巡检同时核对 TC 双向转接映射；即使接口和核心代际不变，丢失或不匹配的映射也会自动恢复，不重新应用 WAN、不重启核心或清理 flow。WG 每 5 秒巡检，TUN / 代理核心每秒巡检。0.10.0 起每次巡检只检查核心进程和隧道接口，WAN 边界和 TC 映射约每 5 秒核对一次；在 8 个外部 TUN 出口、无流量的测试中，veer 空闲 CPU 从单核的 5.8% 降到 5.0%，其中 vpn_core 巡检部分约从 1.2% 降到 0.4%。0.12.0 起不再定时巡检：任一网络接口的链路事件，或本插件托管的核心进程状态变化（宿主提供 `control.process_events.v1` 时），会在约 250 ms 后核对全部出口的核心、隧道、WAN 边界和 TC 映射，并修复不一致的部分。核对在第一个事件时设定，后续事件（包括宿主在事件可能丢失时发出的 `resync`）不会把它往后推。TUN 仍在协商 offload 的出口每秒再查一次，修复失败的出口按各自的退避（2 秒到 60 秒）重试，另有每 5 分钟一次的完整核对兜底丢失的事件。TC 映射本身没有事件，所以每 5 秒只读核对每个出口的两个映射条目（不读接口和记录），不一致时写回上次检查或安装时的内容；这是唯一保留的固定间隔检查，保证映射被外部删改后 8 秒内恢复，没有活动出口时不设。0.13.1 起定时健康检测不再轮询：插件按最早到期的出口设一次性定时器，后台检测完成时唤醒主控制面收取结果，没有出口开启定时检测时不设定时器。WAN Core 1.7.0 同样改为按事件修复，详见插件开发文档的 WAN 自愈说明。
+The repair check of exits in 0.8.2 also verifies the two-way TC map: even when interface and core generations have not changed, a missing or wrong map entry is restored automatically, without applying the WAN again, restarting the core or clearing flows. WG was checked every 5 seconds, TUN / proxy cores every second. Since 0.10.0 every check looked only at the core process and the tunnel interface, and the WAN boundary and the TC map were verified about every 5 seconds; in a test with 8 external TUN exits without traffic the idle CPU of veer went from 5.8% of one core to 5.0%, with the part of vpn_core's checks from about 1.2% to 0.4%. Since 0.12.0 there are no periodic checks any more: a link event of any network interface or a state change of a core process managed by this plugin (when the host offers `control.process_events.v1`) makes it verify the cores, tunnels, WAN boundaries and TC maps of all exits about 250 ms later and repair what does not match. The check is arranged by the first event, and later events (including the `resync` the host sends when events may have been lost) do not push it back. Exits whose TUN is still negotiating offloads are looked at again every second, exits whose repair failed are retried with a backoff of their own (2 to 60 seconds), and a complete check every 5 minutes is the safety net for lost events. The TC map itself has no events, so the two map entries of every exit are verified read only every 5 seconds (without reading interfaces or records), and when they do not match, the contents of the last check or install are written back; this is the only check that still has a fixed interval. It guarantees that a map changed or deleted from outside is restored within 8 seconds, and it is not set without active exits. Since 0.13.1 periodic health checks do not poll any more: the plugin sets a one-shot timer for the exit that is due first, and a finished background check wakes the main control plane to collect the result; when no exit has periodic checks, no timer is set. WAN Core 1.7.0 repairs by events in the same way, see the description of WAN self-healing in the plugin development guide.
 
-0.8.5 修复 WG 清理失败后、隧道已不存在时的重试异常；保留 journal 继续完成清理，不影响其他出口。多出口接口故障隔离还需要配合包含对应 TC 挂载与回滚、源地址恢复重试及 veth 双端所有权清理修复的 Veer 主程序。
+0.8.5 fixes a failing retry when the tunnel no longer exists after a failed WG clean-up; the journal is kept so that the clean-up can finish, and other exits are not affected. Isolating interface faults between several exits also needs a Veer main program with the corresponding fixes of TC attachment and rollback, of retries when a source address comes back, and of the clean-up of ownership at both ends of a veth.
 
-0.9.1 把各驱动共用的 TC 适配器从 WireGuard 时期的名字改为中性名称：对象文件 `tunnel_adapter*.o`、map `tunnel_links`、hook `tunnel-links` / `tunnel-direct-out`、巡检定时器 `tunnel_repair`。升级后照常读取旧出口记录里的隧道 ifindex，并删除旧 hook 的绑定记录；首次 reconcile 按原接口重新填充映射和绑定，不因改名重建出口。WireGuard 驱动自己的 WAN ID（`wg_<key>`）和接口名（`vwg*`、`veerwg*`）不变，出向 NAT 无需调整。
+0.9.1 renames the TC adapter shared by the drivers from its names of the WireGuard period to neutral ones: the object files `tunnel_adapter*.o`, the map `tunnel_links`, the hooks `tunnel-links` / `tunnel-direct-out`, the repair timer `tunnel_repair`. After an upgrade the tunnel ifindex in old exit records is still read, and the binding records of the old hooks are deleted; the first reconcile fills the map and the bindings again by the existing interfaces, and the new names do not cause exits to be rebuilt. The WAN IDs (`wg_<key>`) and interface names (`vwg*`, `veerwg*`) of the WireGuard driver itself do not change, and egress NAT needs no adjustment.
 
-0.10.0 起插件报错带稳定的原因码，例如 `[ownership_missing] Recorded ownership is missing; leftover: veerwg1`。WebUI 按原因码显示中英文说明和处理办法，原始英文信息作为补充显示；未知错误照常显示原文。出错时 `status` 记录保留 `error_code`、驱动、接口、WAN ID 和首次失败时间 `failed_at`，巡检重复失败不刷新这个时间。残留的接口或 WAN 记录会逐个列出名字；`ip` 命令失败时附带其第一行报错，形似密钥的内容替换为 `[redacted]`，`wg` 和 `nft` 的报错可能引用密钥，仍不显示。代理核心重启次数用完时 `status` 为 `failed`、`error_code` 为 `core_exited`，附带退出码和启动次数；核心输出仍只在“核心日志”中查看。
+Since 0.10.0 the plugin's errors carry stable reason codes, for example `[ownership_missing] Recorded ownership is missing; leftover: veerwg1`. The WebUI shows an explanation and what to do in Chinese or English by the reason code, with the original English message in addition; unknown errors are shown as they are. On an error the `status` record keeps `error_code`, the driver, the interface, the WAN ID and the time of the first failure, `failed_at`; repeated failures of the repair check do not change this time. Leftover interfaces or WAN records are listed by name; when an `ip` command fails, the first line of its error is included, with anything that looks like a key replaced by `[redacted]`; errors of `wg` and `nft` may quote keys and are still not shown. When the restarts of a proxy core are used up, `status` is `failed` and `error_code` is `core_exited`, with the exit code and the number of starts; the output of the core is still only under "Core logs".
 
-出口卡片显示运行信息：WireGuard 显示对端和最近握手，代理出口显示节点和核心运行时长（有策略组且开了控制 API 时显示主策略组当前实际选用的节点及经过的策略组，如“香港 01 · trojan · 策略组 Proxy → Auto”，控制 API 面板切换节点后立即更新；没有策略组时显示上次应用的节点），所有出口显示隧道收发字节和数据路径（是否保留 GSO、veth 或单口边界、eBPF 或内核扩展）。页面打开时每 15 秒读取一次 `inspect`，只原地更新这些数值，不重建卡片。“详情”列出各对端的 endpoint、最近握手和收发字节；`inspect` 返回结构化的 `peers`、`traffic`、`process`、`node`，不再返回 `wg show` 的原始文本，也从不执行会输出私钥的 `wg show dump`。应用时记录资源修订号 `profile_revision`，草稿保存后尚未应用的出口在卡片上提示“有未应用的修改”并提供“应用”；拆除、删除和核心日志收在“更多”中。
+Exit cards show runtime information: WireGuard shows the peer and the latest handshake, and proxy exits show the node and how long the core has been running (with strategy groups and the control API on, the node the primary strategy group really uses at present and the groups on the way, such as "HK 01 · trojan · strategy group Proxy → Auto", updated at once after the node is switched in the control API panel; without strategy groups, the node of the last apply). All exits show the bytes sent and received through the tunnel and the data path (whether GSO is kept, a veth or a single-interface boundary, eBPF or the kernel extension). While the page is open, `inspect` is read every 15 seconds and only these values are updated in place, without rebuilding the cards. "Details" lists the endpoint, the latest handshake and the bytes of every peer; `inspect` returns the structured fields `peers`, `traffic`, `process` and `node`, no longer returns the raw text of `wg show`, and never runs `wg show dump`, which would print private keys. An apply records the revision of the resource as `profile_revision`; an exit whose draft was saved but not applied yet shows "Saved changes are not applied yet" on its card with "Apply"; tearing down, deleting and the core logs are under "More".
 
-页面使用宿主的公共组件：顶部 KPI 条显示出口总数、就绪数、需处理数和隧道总流量，状态用宿主状态胶囊，接口和地址用等宽字体。代理出口的“实际出站接口”会列出本机接口作为候选（`upstream_interfaces` 查询，不含环回、VPN 隧道与边界、dummy 和虚拟机网卡），其后列出已应用出口的 WAN 边界（见下文“出口串联”，不列出正在编辑的出口自己），sing-box 的出站 IP 按所选接口给出地址候选；两者仍可手动填写，应用时照常校验。应用成功后提示应在出向 NAT 中选择的出口接口和源地址，“详情”中也列出这两项；插件页面目前不能直接跳转到出向 NAT 页面。
+The page uses the host's shared components: the KPI bar at the top shows the number of exits, how many are ready, how many need attention and the total tunnel traffic; states use the host's status pills, and interfaces and addresses a monospace font. "Outbound interface" of a proxy exit offers the machine's interfaces (the `upstream_interfaces` query, without loopback, VPN tunnels and boundaries, dummies and interfaces of virtual machines), followed by the WAN boundaries of applied exits (see "Chaining exits" below; the exit being edited itself is not listed), and the outbound IP of sing-box offers the addresses of the chosen interface; both can still be typed by hand and are checked as before when applying. After a successful apply a notice names the exit interface and the source address to choose in egress NAT, and "Details" lists them too; plugin pages cannot jump directly to the egress NAT page at present.
 
-## 分流、入站与服务端（0.15.0）
+## Steering, inbounds and servers (0.15.0)
 
-0.15.0 起插件不只是出口适配器，设计与分期见 [VPN 插件 2.0](DESIGN-V2.md)。需要 Veer 提供 `dataplane.policy.v1`、`dataplane.egress_targets.v1`、`dataplane.flow_evict.v1` 和 `dataplane.accounting.v1`。
+Since 0.15.0 the plugin is more than an adapter for exits; for the design and its phases see [VPN plugin 2.0](DESIGN-V2.md). It needs Veer to offer `dataplane.policy.v1`, `dataplane.egress_targets.v1`, `dataplane.flow_evict.v1` and `dataplane.accounting.v1`.
 
-- **原生分流**：每个已应用的出口自动声明为 Veer 的出口目标（`egress_id` = 64000 + slot）。“分流”页签按入口接口、源 MAC 或源 IPv4/IPv6 地址把设备拉进某个出口，也可以设为 direct 排除；目的地址绕过名单走原来的出口。规则只改变命中出向 NAT 的 IPv4 包的出口，所以设备仍需要一条普通出向 NAT（例如 LAN 网桥 → 物理 WAN），不必再为每个出口另建出向 NAT。改规则时插件按 MAC / IP / 入口接口驱逐受影响的 flow，已建立的长连接立即换出口。有成员口的 LAN 网桥在成员口上分流（Veer 在成员口上做网桥的出向 NAT），只处理发往路由器的帧，网桥内设备之间的互访不受影响；页面上“分流接口”显示的就是这些成员口。
-- **fail-closed**：规则指向的出口未应用或已删除时包被丢弃（黑洞目标 64999），出口暂停、边界消失或核心崩溃时同样丢包，从不回落到默认 WAN。被拉进出口的设备默认阻断公网 IPv6（2000::/3，绕过名单除外），可按规则改为放行；IPv6 包按 MAC、IPv6 源前缀和接口匹配，只写 IPv4 源地址规则的设备，IPv6 不受影响。
-- **统计**：每条规则（设备）有去程 / 回程字节与包数，每个出口目标有收发字节和活跃 flow。计数随 Veer 重启归零。启用分流的入口接口不再走 flow cache（宿主规则），没有启用的规则时 Hook 不挂载，数据路径不变。
-- **角色**：profile 的 `role` 为 `exit`（默认，原有出口）、`service`（只运行 Mihomo / sing-box / Xray 核心和入站监听，不占 slot，可选上联接口）或 `server`（WireGuard 服务端）。
-- **入站监听**：socks、http、mixed、shadowsocks、vmess、vless、trojan、anytls、hysteria2、tuic、wireguard，按核心支持情况校验；入站凭据只存加密 Secret，不回填。没有用户的 socks / http / mixed 只能监听私网或环回地址。
-- **完整核心配置**：表单（分享链接 + 叠加配置）或原生模式（sing-box / Xray 为 JSON，Mihomo 为 JSON 或 YAML），dns、rules、providers、route 等原样生效，只有 TUN、出站接口和控制 API 由 Veer 覆盖。“检查配置”用已安装的核心执行它自己的检查。
-- **控制 API**：Mihomo / sing-box 的控制 API 只监听 127.0.0.1（39090..39121），secret 每次应用轮换、只存 Secret；页面经 vpn_core 的鉴权动作访问白名单路径，只读模式下只允许读取和测速。Xray 第一期不开放控制 API。
-- **WireGuard 服务端**：接口 `vwg<标识>`，多 Peer，插件生成客户端密钥并分配地址，客户端配置可复制或在页面生成二维码（本地生成，不经网络）；可选 masquerade 由插件自己的 nftables 表 `inet veer_vpn_<标识>` 完成。宿主防火墙需放行监听的 UDP 端口。
-- **Xray**：官方 Release（zip，需要 Veer 声明 `control.process_binaries.zip.v1`；启动需要 `control.process.config_json.v1`，同属 SDK 契约 23）安装、校验、切换与回滚，支持出口、服务和入站；分享链接支持 vless / vmess / trojan / shadowsocks（tcp / ws / grpc，tls / reality）。Xray 出口需要带 TUN 入站的版本（v26 起）。包内的 geoip / geosite 数据不安装。经 Xray 的 VLESS / VMess / Trojan / Shadowsocks / WireGuard 入站进来的连接，Xray 默认不允许访问私网和保留地址（它自己的安全策略）；需要远程访问局域网时，在原生配置里为 direct 出站加允许规则。
+- **Steering in the kernel**: every applied exit is declared automatically as an exit target of Veer (`egress_id` = 64000 + slot). The "Steering" tab sends devices to an exit by ingress interface, source MAC or source IPv4/IPv6 address, and they can also be excluded with direct; a rule for a port of a bridge goes before the one for the bridge; destinations on the bypass list use the original exit. The rules only change the exit of IPv4 packets that match an egress NAT, so the devices still need an ordinary egress NAT (for example LAN bridge → physical WAN), but no further egress NAT for every exit. When rules change, the plugin evicts the affected flows by MAC / IP / ingress interface, and established long connections change their exit at once. A LAN bridge with member ports is steered at the member ports (Veer does the bridge's egress NAT at the member ports), only frames sent to the router are handled, and traffic between devices inside the bridge is not affected; the interfaces shown on the page as those being steered are these member ports.
+- **Fail-closed**: when the exit a rule points to is not applied or has been deleted, packets are dropped (the blackhole target 64999), and also when the exit is paused, its boundary has disappeared or the core has crashed; they never fall back to the default WAN. Devices sent to an exit have public IPv6 (2000::/3, except the bypass list) blocked by default, which can be changed to allow per rule; IPv6 packets are matched by MAC, IPv6 source prefix and interface, and a device with only a rule for its IPv4 source address is not affected in IPv6.
+- **Statistics**: every rule (device) has bytes and packets of the forward / reply direction, and every exit target has the bytes sent and received and the active flows. The counters start from zero when Veer restarts. Ingress interfaces with steering enabled no longer use the flow cache (a rule of the host); without enabled rules the hook is not attached and the data path does not change.
+- **Roles**: the `role` of a profile is `exit` (the default, the original kind of exit), `service` (only runs a Mihomo / sing-box / Xray core with inbound listeners, takes no slot, with an optional uplink) or `server` (a WireGuard server).
+- **Inbound listeners**: socks, http, mixed, shadowsocks, vmess, vless, trojan, anytls, hysteria2, tuic and wireguard, checked against what the core supports; inbound credentials are stored only in the encrypted Secret and not shown again. socks / http / mixed without users can listen only on private or loopback addresses.
+- **The complete core configuration**: by form (sharing links plus configuration merged on top) or in native mode (JSON for sing-box / Xray, JSON or YAML for Mihomo); dns, rules, providers, route and so on take effect as they are, and only the TUN, the outbound interface and the control API are overridden by Veer. "Check configuration" runs the check of the installed core itself.
+- **Control API**: the control API of Mihomo / sing-box listens only on 127.0.0.1 (39090..39121), its secret changes on every apply and is stored only as a Secret; the page reaches an allowlist of paths through the authenticated actions of vpn_core, and in read-only mode only reading and latency tests are allowed. Xray's control API is not opened in the first phase.
+- **TCP in the kernel** (0.23.0): an option of Mihomo and sing-box exits, off by default. The kernel's TCP takes the IPv4 TCP connections of the LAN and gives them to a TPROXY listener of the core on 127.0.0.1 (39122..39129) instead of sending every packet through the TUN, which makes downloads faster and cheaper; UDP, IPv6 and DNS still use the TUN. It needs Linux 5.7 and a host firewall that lets these connections in, see [4.14 of the design](DESIGN-V2.md).
+- **WireGuard server**: the interface `vwg<id>` with several peers; the plugin generates client keys and assigns addresses, and a client configuration can be copied or turned into a QR code on the page (generated locally, without the network); the optional masquerade is done in the plugin's own nftables table `inet veer_vpn_<id>`. The host's firewall has to allow the UDP port it listens on.
+- **Xray**: installing, checking, switching and rolling back official releases (zip, which needs `control.process_binaries.zip.v1` from Veer; starting needs `control.process.config_json.v1`, both of SDK contract 23), for exits, services and inbounds; sharing links of vless / vmess / trojan / shadowsocks (tcp / ws / grpc, tls / reality). An Xray exit needs a version with a TUN inbound (from v26 on). The geoip / geosite data in the package is not installed. Connections that come in through VLESS / VMess / Trojan / Shadowsocks / WireGuard inbounds of Xray may not reach private and reserved addresses by default (its own security policy); for remote access to the LAN, add a rule that allows it for the direct outbound in the native configuration.
 
-所有新写操作（分流应用、服务端 Peer 增删、核心配置与控制 API 写调用）都遵守只读模式。
+All new writes (applying steering, adding and removing peers of a server, core configurations and writes through the control API) follow read-only mode.
 
-## 链路健康检测（0.8.0）
+## Link health checks (0.8.0)
 
-出口卡片提供一个“健康检测”按钮，点击后直接在卡片上显示检测中、结果、请求耗时、检测时间及失败原因，不打开独立面板。默认仅手动检测；内网目标、预期状态、DNS 及可选定时检测通过下方 API 设置，不重新应用出口。
+Exit cards have a "Health check" button; a click shows directly on the card that the check is running, its result, the duration of the request, the time of the check and the reason of a failure, without a separate panel. By default checks are only manual; a target in an internal network, the expected status, DNS and optional periodic checks are set through the API below, without applying the exit again.
 
-请求绑定已应用的 WAN 本机边界及其源 IPv4，经过 WAN 边界、TC 适配器和实际 WG / 代理核心；域名通过同一出口访问指定 DNS。无需额外代理监听端口、curl 或宿主策略路由。后台 worker 只执行请求，主控制面管理有界任务并核验出口代际；重新应用、拆除、接口替换或核心重启后，旧结果不能成为新出口的健康证明。失败只更新检测状态，不触发重启、故障切换、撤销 WAN 或清理 flow。
+The request is bound to the local boundary of the applied WAN and its source IPv4, and passes the WAN boundary, the TC adapter and the real WG / proxy core; names are resolved by the given DNS through the same exit. No additional proxy listener, curl or policy route of the host is needed. The background worker only executes the request, while the main control plane manages bounded tasks and verifies the generation of the exit; after applying again, a teardown, a replaced interface or a restart of the core, an old result cannot serve as proof of health for the new exit. A failure only updates the state of the check and triggers no restart, failover, withdrawal of the WAN or clearing of flows.
 
-| 检测设置 | 默认值 / 范围 |
+| Setting | Default / range |
 | --- | --- |
-| `enabled` | `false`，手动检测始终可用 |
-| `url` | `https://www.gstatic.com/generate_204`；HTTP / HTTPS，不含用户凭据或片段 |
-| `expected_status` | `204`；100–599，`0` 接受任意 2xx；不跟随重定向 |
-| `resolver_ip` | `1.1.1.1`，IPv4 DNS；目标为数值 IP 时不解析 |
-| `resolvers` | 默认 `resolver_ip` 加 `8.8.8.8`、`9.9.9.9`；1–4 个互不相同的 IPv4 DNS，按顺序尝试（0.18.1） |
-| `interval_seconds` | `60`；15–3600 秒 |
-| `timeout_ms` | `5000`；500–10000 毫秒，响应体最多 4 KiB |
+| `enabled` | `false`; manual checks are always available |
+| `url` | `https://www.gstatic.com/generate_204`; HTTP / HTTPS, without user credentials or a fragment |
+| `expected_status` | `204`; 100–599, `0` accepts any 2xx; redirects are not followed |
+| `resolver_ip` | `1.1.1.1`, an IPv4 DNS; not used when the target is a numeric IP |
+| `resolvers` | By default `resolver_ip` plus `8.8.8.8` and `9.9.9.9`; 1–4 different IPv4 DNS servers, tried in order (0.18.1) |
+| `interval_seconds` | `60`; 15–3600 seconds |
+| `timeout_ms` | `5000`; 500–10000 milliseconds, with a response body of at most 4 KiB |
 
-检测地址可改为 WG 对端内网服务，并配合实际返回状态码。代理请求遵循核心自身的分流规则；要验证代理节点，请选择不命中直连例外的目标。成功只代表当前出口到该目标的 HTTP 请求可用，不覆盖全部目的地、UDP、每个 WG peer 或下游 LAN / NAT 规则。耗时包含连接、TLS、响应及必要的 DNS 解析，不是 ICMP RTT；超过 `max(120 秒, 2 × 检测间隔)` 的结果标为需重新检测。
+The address can be changed to a service in the internal network of a WG peer, with the status code it really returns. A request through a proxy follows the core's own routing rules; to verify the proxy node, choose a target that matches no direct exception. A success only means that HTTP requests from the present exit to this target work; it does not cover all destinations, UDP, every WG peer or the LAN / NAT rules downstream. The duration includes the connection, TLS, the response and any DNS resolution, and is not an ICMP RTT; a result older than `max(120 seconds, 2 × the check interval)` is marked as needing a new check.
 
-API：`health_settings` 接收 `{key, settings}`，`health_check` 接收 `{key}` 并立即排队返回，`health_status` 返回 `{items:[{key,settings,state,result}]}`。`state` 为 `unknown` / `checking` / `healthy` / `unhealthy` / `unavailable` / `stale`。同出口并发点击合并，每个出口复用一个持久任务；所有网络等待均在独立 worker 中进行。宿主需支持 `control.http_client.v1`、`control.durable_operations.v1` 和 `control.workers`。
+API: `health_settings` takes `{key, settings}`, `health_check` takes `{key}`, queues the check and returns at once, and `health_status` returns `{items:[{key,settings,state,result}]}`. `state` is `unknown` / `checking` / `healthy` / `unhealthy` / `unavailable` / `stale`. Concurrent clicks for one exit are merged, and every exit reuses one persistent task; all waiting for the network happens in a separate worker. The host has to support `control.http_client.v1`, `control.durable_operations.v1` and `control.workers`.
 
-Linux 集成测试通过实际插件 API 验证 WG、Mihomo、sing-box 探测及后端观察到的源地址，覆盖错误 HTTP 状态、超时、错误节点认证、重新应用时的旧任务隔离、定时检测，以及探测期间普通 TC 和选中出口的 TCP / UDP 转发。
+The Linux integration tests verify through the real plugin API the probes of WG, Mihomo and sing-box and the source addresses seen by the backend. They cover wrong HTTP status codes, timeouts, wrong node credentials, keeping old tasks apart when applying again, periodic checks, and TCP / UDP forwarding of ordinary TC and of the chosen exit during a probe.
 
-## 从 wireguard_mesh 迁移
+## Migrating from wireguard_mesh
 
-0.6.0 将旧插件 ID `wireguard_mesh` 改为 `vpn_core`。当前 Veer 不再携带这项一次性迁移；仍在使用旧 ID 的安装先用 Veer v0.1.0 的 `veer plugin migrate-vpn` 完成迁移（步骤见 v0.1.0 中的本文档），再升级到更新版本。不能只改目录或直接修改数据库中的 ID：密钥密文的认证信息绑定了原 ID。
+0.6.0 changed the old plugin ID `wireguard_mesh` to `vpn_core`. The present Veer no longer carries this one-time migration; installations that still use the old ID first do the migration with `veer plugin migrate-vpn` of Veer v0.1.0 (for the steps see this document in v0.1.0) and then upgrade to a newer version. It is not enough to rename the directory or to change the ID in the database: the authentication data of the encrypted secrets is bound to the original ID.
 
-| driver | 数据处理 | 依赖 |
+| driver | Data processing | Needs |
 | --- | --- | --- |
-| `wireguard`（旧配置默认值） | 内核 WireGuard | wireguard-tools |
-| `mihomo` | Mihomo TUN / gVisor 与代理协议 | 页面安装或本机预装 Mihomo |
-| `sing_box` | sing-box TUN / gVisor 与代理协议 | 页面安装或本机预装 sing-box，带 gVisor |
-| `tun` | 外部 TUN 提供者 | 提供者自行运行 |
+| `wireguard` (the default of old configurations) | Kernel WireGuard | wireguard-tools |
+| `mihomo` | Mihomo's TUN / gVisor and proxy protocols | Mihomo, installed on the page or beforehand on the machine |
+| `sing_box` | sing-box's TUN / gVisor and proxy protocols | sing-box with gVisor, installed on the page or beforehand on the machine |
+| `tun` | An external TUN provider | The provider runs by itself |
 
-各驱动共用 WAN Core 和双向 TC L2/L3 适配，控制面不逐包转发，无需关闭 Veer 快速 NAT。
+The drivers share WAN Core and the two-way TC L2/L3 adaptation; the control plane does not forward single packets, and Veer's fast NAT need not be turned off.
 
-0.9.0 配合 `wan_core >=1.5.6` 自动选择两种数据路径。宿主编译了可选 helper、实际加载的模块提供 `dataplane.kfuncs.handoff_ingress.v1`，且插件含 `tunnel_adapter-direct.o` 时，本机 WAN 使用单个 dummy 边界，TC egress 送入隧道，helper 将回包送回该边界的 ingress；每个出口只有本机边界和实际隧道两个接口。未满足这些条件时使用 veth 兼容路径，旧 helper 继续使用原有交接能力。
+0.9.0 with `wan_core >=1.5.6` chooses between two data paths automatically. When the host has the optional helper built, the loaded module offers `dataplane.kfuncs.handoff_ingress.v1` and the plugin contains `tunnel_adapter-direct.o`, the local WAN uses a single dummy boundary: TC egress sends packets into the tunnel, and the helper hands reply packets to the ingress of this boundary, so every exit has only two interfaces, the local boundary and the real tunnel. When these conditions are not met, the compatible veth path is used, and old helpers go on using the handover they have.
 
-两种路径使用相同 WAN ID 和源地址。能力变化后，正常恢复或重新应用会迁移自有边界；迁移会中断该出口的现有连接。普通接口列表、IPv6 / 托管网络表单和出口选择隐藏 WAN Core 核验归属的内部 veth peer，保留可选 WAN 边界；诊断 API 可通过 `include_internal=true` 查看完整接口，不按名称前缀隐藏管理员自己的接口。
+Both paths use the same WAN ID and source address. After a change of capabilities, a normal recovery or applying again migrates the plugin's own boundary; the migration interrupts the existing connections of this exit. The ordinary interface list, the IPv6 / managed network forms and the choice of exits hide the internal veth peer whose ownership WAN Core has verified and keep the WAN boundary that can be chosen; the diagnostics API shows all interfaces with `include_internal=true`, and an administrator's own interfaces are never hidden by a name prefix.
 
-TC 适配器要求显式动态接口绑定，只在已应用出口的自有隧道、兼容路径的 pipeline ingress 或直接路径的 WAN egress 上执行。首次启用且未应用出口时不挂载适配器，不影响普通 TC 出口；自有接口映射缺失时仍丢包，避免断链流量回退到普通上游。插件要求宿主提供 `dataplane.hook_bindings.v1`，旧宿主会拒绝加载。
+The TC adapter needs explicit dynamic interface bindings and runs only on the plugin's own tunnels of applied exits, on the pipeline ingress of the compatible path or on the WAN egress of the direct path. When the plugin has just been enabled and no exit is applied, the adapter is not attached and ordinary TC exits are not affected; when the mapping of its own interface is missing, packets are still dropped, so that traffic does not fall back to the ordinary uplink while the link is down. The plugin requires `dataplane.hook_bindings.v1` from the host, and older hosts refuse to load it.
 
-出向 NAT 的出口接口或源地址暂时不可用时，Veer 保留对应下游与协议匹配条件并丢包，状态显示异常，避免流量绕到宿主机默认出口。普通 NAT 和插件提交的 NAT 均受此保护，不依赖插件转发标记。出口恢复后自动恢复正常转发；停用或删除出向 NAT 才会移除这些匹配条件。
+When the exit interface or the source address of an egress NAT is temporarily unavailable, Veer keeps the match conditions for its downstream and protocols and drops the packets, with an abnormal state shown, so that traffic does not go around to the host's default exit. Both ordinary NATs and those submitted by plugins are protected in this way, independently of any forwarding mark of a plugin. Normal forwarding resumes automatically when the exit recovers; only disabling or deleting the egress NAT removes these match conditions.
 
 ## Mihomo / sing-box
 
 ```text
-新 helper：
-下游 → Veer TC 分流/NAT → veervpnN → TC/helper ↔ vtun<标识> ↔ 代理核心 → 原有上游
+With the new helper:
+downstream → Veer TC steering/NAT → veervpnN → TC/helper ↔ vtun<id> ↔ proxy core → original uplink
 
-兼容路径：
-下游 → Veer TC 分流/NAT → veervpnN ↔ veervpnpN → TC ↔ vtun<标识> ↔ 代理核心 → 原有上游
+The compatible path:
+downstream → Veer TC steering/NAT → veervpnN ↔ veervpnpN → TC ↔ vtun<id> ↔ proxy core → original uplink
 ```
 
-按下方安装步骤安装插件和 `wan_core`，保持远程插件安装关闭。在 VPN 页面的“核心管理”中选择 Mihomo 或 sing-box，点击“安装 / 更新”；版本留空时获取官方最新稳定版，也可指定发布版本。后台下载显示进度，不占用插件控制 VM；从 GitHub 官方 release 元数据读取资产 SHA256，校验压缩包、ELF 架构及版本命令后才原子切换默认版本。旧发布缺少摘要时需在“指定校验值”中填写核实过的 SHA256。amd64 使用兼容指令集构建，ARM 使用保守构建，缺少对应架构资产时明确失败。
+Install the plugin and `wan_core` on the host by the steps below. On the VPN page choose Mihomo or sing-box under "Cores" and click "Install / update"; with an empty version the latest official stable version is fetched, and a release can also be given. The background download shows its progress and does not occupy the plugin's control VM; the SHA256 of the asset is read from the metadata of the official GitHub release, and the default version is switched atomically only after the archive, the ELF architecture and the version command have been checked. When an old release has no digest, enter a SHA256 you have verified under "Specify checksum". amd64 uses the build for a compatible instruction set and ARM a conservative build; when there is no asset for the architecture, it fails with a clear message.
 
-核心统一持久保存到 `<plugins_dir>.veer-state/cores/vpn_core/<driver>/<os>-<arch>/<version>/`，与插件代码包和临时运行配置分开。每种核心最多保留 4 个版本，每插件核心文件合计上限 1 GiB；压缩包和解压出的可执行文件各最多 256 MiB。安装失败保留原默认版本并清理临时文件；Veer 崩溃遗留的下载目录在后续启动核心管理时按进程所有者清理。备份包含已安装核心及默认版本，不包含下载临时目录。
+All cores are stored persistently under `<plugins_dir>.veer-state/cores/vpn_core/<driver>/<os>-<arch>/<version>/`, apart from the plugin's code package and temporary runtime configurations. At most 4 versions of every core are kept, with an upper limit of 1 GiB for all core files of a plugin; the archive and the extracted executable may each have at most 256 MiB. When an installation fails, the previous default version stays and temporary files are cleaned up; download directories left behind by a crash of Veer are cleaned up by process owner at a later start of the core manager. A backup contains the installed cores and the default version, but not the temporary download directories.
 
-“设为默认”选择已安装版本，“回滚上一版本”切回上次默认版本，“删除所选版本”清理不用的版本；默认版本及仍被受管理进程引用的文件禁止删除。安装、更新、选择和回滚均不重启正在运行的出口。确认版本后，重新应用需要切换的出口；其恢复配置固定到应用时的核心路径，不会因后来切换默认版本而自行升级。重新应用会中断该出口的代理连接。版本命令通过只表示核心可运行，不等于节点或出口健康。
+"Set as default" chooses an installed version, "Roll back to previous version" switches back to the previous default version, and "Delete version" removes versions that are not needed; the default version and files still used by a managed process cannot be deleted. Installing, updating, choosing and rolling back never restart running exits. After deciding on a version, apply the exits that should switch to it again; their recovery configuration is fixed to the core path at the time of the apply and does not upgrade by itself when the default version changes later. Applying again interrupts the proxy connections of that exit. A version command that succeeds only means that the core can run, not that a node or an exit is healthy.
 
-Veer 热重启（部署更新）时，运行中的 Mihomo / sing-box 核心交给新进程继续运行，不重启，经代理的连接保持不断；出口恢复时按核心启动时间确认是同一个核心。交接由旧实例完成，因此从不支持交接的版本升级上来的那一次热重启仍会重启核心。普通重启、停止服务或 Veer 崩溃时核心照常停止。
+In a hot restart of Veer (deploying an update) running Mihomo / sing-box cores are handed to the new process and go on running without a restart, and connections through the proxy are kept; when exits are restored, the start time of the core confirms that it is the same core. The old instance does the handover, so the one hot restart that upgrades from a version without this support still restarts the cores. In an ordinary restart, when the service is stopped or when Veer crashes, the cores stop as usual.
 
-未填写 `core_path` 的出口优先使用此处安装的默认核心；没有受管理版本时仍使用 `/usr/local/bin/mihomo` 或 `/usr/local/bin/sing-box`。也可用 `core_path` 指定本机其他绝对路径，文件名必须对应核心；指定的文件不参与插件版本管理。插件不运行 shell。WireGuard 工具和外部 TUN 提供者仍由本机管理员安装维护。
+Exits without `core_path` use the default core installed here first; without a managed version `/usr/local/bin/mihomo` or `/usr/local/bin/sing-box` is still used. `core_path` can also give another absolute path on the machine, whose file name has to match the core; such a file takes no part in the plugin's version management. The plugin runs no shell. The WireGuard tools and the providers of external TUNs are still installed and maintained by the administrator of the machine.
 
-### 经出口下载、上传本地核心（0.17.0）
+### Downloading through an exit, uploading a local core (0.17.0)
 
-本机直连 GitHub 不稳定时，在“核心管理”的“下载线路”里选一个已应用的出口：GitHub API 请求和下载都从该出口的隧道发出（宿主需支持 `control.process_binaries.interface.v1`，仅 Linux），校验方式不变。只有已应用、有本地接口的出口可选，服务和 WireGuard 服务端不行。
+When the machine's direct connection to GitHub is unreliable, choose an applied exit under "Download route" in "Cores": the GitHub API requests and the download then both leave through the tunnel of this exit (the host has to support `control.process_binaries.interface.v1`, Linux only), with the same checks. Only applied exits with a local interface can be chosen, not services or WireGuard servers.
 
-也可以展开“上传本地核心”，选择官方发布的可执行文件或 `.gz` / `.tar.gz` / `.zip` 包。文件直接流式上传到插件的 `cores` 文件区（单个最多 256 MiB），不经过 JSON 或 Base64；上传时检查是 ELF、gzip 或 zip，安装前宿主再解包并确认是本机架构的 Linux 可执行文件、运行版本命令，通过后作为新版本保存（版本号留空时为 `local-` 加文件摘要前 12 位）。“包内路径”留空时在压缩包任意目录下找名为 `mihomo`、`sing-box` 或 `xray` 的文件。无论安装成败，上传的文件随后都会删除，已安装版本的管理与在线安装的版本相同。
+You can also open "Upload a local core" and choose an official executable or a `.gz` / `.tar.gz` / `.zip` package. The file is streamed directly into the plugin's `cores` file area (at most 256 MiB each), without JSON or Base64; during the upload it is checked to be ELF, gzip or zip, and before the installation the host unpacks it, confirms that it is a Linux executable for the machine's architecture and runs the version command, then stores it as a new version (with an empty version number it is `local-` plus the first 12 digits of the file's digest). With an empty "Path in package" a file called `mihomo`, `sing-box` or `xray` is looked for in any directory of the archive. Whether or not the installation succeeds, the uploaded file is deleted afterwards, and installed versions are managed in the same way as those installed online.
 
-### 规则集（0.17.0）
+The checks tell whether the file can run here, not whether it can be trusted: the host runs it as root, first for its version and later as the core. The same goes for the configuration of a core. Whoever may use this page (the API Key or a session of the panel) can therefore act as root on the host; see the [trust model](../../README.md#trust-model).
 
-“规则集”页上传和管理 Mihomo（`.mrs` `.yaml` `.yml` `.txt` `.list`）、sing-box（`.srs` `.json`）规则集，以及 `GeoSite.dat`、`GeoIP.dat`、`Country.mmdb`、`GeoLite2-ASN.mmdb`。文件流式写入插件的 `rulesets` 文件区（单个最多 128 MiB，共 128 个），上传时按扩展名检查内容（如 `.mrs` 的 zstd 头、`.srs` 的 `SRS` 头、文本必须是 UTF-8），不符时说明原因并保留原文件。文本格式可以在线编辑或新建；正在被出口使用的文件不能删除。每个文件的“如何引用”给出核心看到的路径和可直接合并的配置片段。
+### Rule sets (0.17.0)
 
-用分享链接导入的 Mihomo / sing-box 出口，在“分流与高级配置 → 规则集分流”里按行选择规则集和去向（代理、直连、拒绝，有策略组时还可选策略组和节点）；地理数据填分类或国家代码，Mihomo 文本 / YAML 规则集可选内容类型（domain / ipcidr / classical）。规则排在直连网段和域名之后、默认代理之前，插件生成 rule-providers / `route.rule_set` 和对应规则，并在需要时打开嗅探，不用手写路径或叠加 JSON。原生配置用 `./veer-rulesets/<文件名>`（Mihomo）或 `veer-rulesets/<文件名>`（sing-box）引用上传的文件；Mihomo 的地理数据用 `GEOSITE` / `GEOIP` / `IP-ASN` 规则即可。
+The "Rule sets" page uploads and manages rule sets of Mihomo (`.mrs` `.yaml` `.yml` `.txt` `.list`) and sing-box (`.srs` `.json`) as well as `GeoSite.dat`, `GeoIP.dat`, `Country.mmdb` and `GeoLite2-ASN.mmdb`. Files are streamed into the plugin's `rulesets` file area (at most 128 MiB each, 128 files in total) and checked by their extension during the upload (such as the zstd header of `.mrs`, the `SRS` header of `.srs`, and that texts are UTF-8); when the check fails, the reason is given and the previous file stays. Text formats can be edited or created on the page; files used by an exit cannot be deleted. "How to use" of every file gives the path the core sees and a piece of configuration that can be merged directly.
 
-核心启动前，配置用到的文件（最多 32 个）复制进核心的持久工作目录：规则集在 `veer-rulesets/` 下，Mihomo 地理数据在工作目录根下。配置引用了 `veer-rulesets/` 下没有上传的文件时，应用失败并说明缺哪个。替换文件后重新应用出口生效。需要宿主支持 `control.files.v1` 和持久工作目录；Xray 不支持规则集分流。
+For a Mihomo / sing-box exit imported from sharing links, "Routing and advanced settings → Rule-set routing" chooses row by row a rule set and where it goes (proxy, direct, reject, and with strategy groups also a group or a node); for geodata enter the category or the country code, and for Mihomo's text / YAML rule sets the type of content (domain / ipcidr / classical) can be chosen. The rules come after the direct networks and domains and before the default proxy; the plugin generates rule-providers / `route.rule_set` and the matching rules and turns on sniffing when needed, so no paths have to be written and no JSON merged by hand. Native configurations refer to uploaded files with `./veer-rulesets/<file name>` (Mihomo) or `veer-rulesets/<file name>` (sing-box); for Mihomo's geodata the rules `GEOSITE` / `GEOIP` / `IP-ASN` are enough.
 
-### 配置检查带上规则集、策略组时的节点（0.18.2）
+Before a core starts, the files its configuration uses (at most 32) are copied into the core's persistent work directory: rule sets under `veer-rulesets/`, Mihomo's geodata in the root of the work directory. When a configuration refers to a file under `veer-rulesets/` that was not uploaded, the apply fails and says which one is missing. After replacing a file by hand, apply the exit again for it to take effect; remote updates are given to running exits automatically, see the next sections. The host has to support `control.files.v1` and persistent work directories; Xray has no rule-set routing.
 
-“检查配置”现在和启动核心一样，把配置引用的已上传规则集（`veer-rulesets/` 下的文件，Mihomo 还有地理数据）交给检查：宿主为这次检查新建私有目录、复制文件，sing-box 用 `-D`、Mihomo 用 `-d` 指向它，检查结束后整个目录删除。以前引用了规则集的配置检查会报 `open /veer-rulesets/...: no such file or directory`，而应用正常。需要宿主支持 `control.exec.work_dir.v1`（SDK 契约 37）；旧宿主上引用了规则集的配置提示“当前 Veer 版本无法把规则集文件交给配置检查”，不再给出误导的错误，没有规则集的配置照常检查。Xray 不读上传的规则集，检查方式不变。
+### Direct rule sets in the kernel (0.20.0)
 
-出口用了策略组（订阅的“策略组模式”不是“单节点”）时，编辑页不再显示“使用节点”和链式代理：生成的配置从主策略组开始，单个节点和链式代理都不用。这里改为说明“节点由主策略组「Proxy」选择”，运行中的节点在出口的“控制 API”里切换；在订阅里把策略组模式改为“单节点”并重新应用后，编辑页恢复显示这两项。
+"Direct rule sets" on the "Steering" page: choose an uploaded or remotely updated rule set, and devices that use an exit reach the addresses in it without the exit, directly through the default WAN, forwarded in the kernel without sing-box / Mihomo and their TUN. The most common use is geoip cn: addresses in China go direct, everything else uses the exit.
 
-### 规则集远端更新（0.18.0）
+- Usable files: address lists (`.txt`, `.list`, `.yaml`, one address or CIDR per line, or `IP-CIDR` rules), `.json` and `.srs` of sing-box, `.mrs` of Mihomo with the type ipcidr, and `GeoIP.dat` (with a country code such as `cn`). Only rules that can be decided by the destination address alone are taken; rules with conditions such as domains or ports are ignored, and the page shows how many.
+- At most 16 rule sets, merged into at most 65,536 IPv4 ranges and 32,768 IPv6 ranges. The hand-written "Bypass destinations" are still at most 64 and have the higher priority.
+- After a rule set is updated, the direct table follows automatically; new connections use the new table, while existing connections are neither cut nor moved. A rule set in use cannot be deleted, and replacing it with contents that cannot be used is refused, with the previous table kept.
+- Only the address decides: when websites in China and abroad share an address, the one abroad also goes direct. Let DNS Core resolve such names and tick "These names use the VPN exit" for their upstream group, and they still use the exit (`0.21.0`; it needs DNS Core 0.3.0 and a Veer with SDK contract 39).
+- Direct connections do not pass the core and do not appear in its list of connections.
 
-“规则集”页的“添加远端规则集”或卡片上的“设置远端”：填文件名、下载地址、下载线路（直连或已应用的出口）和更新间隔（小时，0 为只手动更新）。插件按间隔在后台下载，内容按上传时同样的规则检查通过后原子替换文件，内容有变化时重启正在使用它的出口；失败时保留原文件并稍后重试。卡片显示上次检查和更新的时间、上次的错误，“立即更新”马上下载一次。下载地址加密保存，页面只显示去掉查询参数的地址。
+The same version also fixes direct downloads choosing the wrong interface: rule sets and subscriptions with the download route "direct" always used the interface whose name sorts first, so with a LAN bridge such as `br-lan` they left through the LAN port and failed; now the interface of the router's default route is used.
 
-### 经出口的 DNS 回退、订阅无变化不重启（0.18.1）
+### The configuration check with rule sets, and the node with strategy groups (0.18.2)
 
-经出口发出的请求（健康检测、经出口拉取订阅、经出口下载规则集和核心）不再只问一个 DNS：按 `resolvers` 的顺序（默认 `1.1.1.1`、`8.8.8.8`、`9.9.9.9`）尝试，某台返回 SERVFAIL、REFUSED、超时或连不上时自动换下一台；NXDOMAIN 是确定答复，不再换。全部失败时，错误列出每台服务器和真实原因，例如 `1.1.1.1:53: server misbehaving (SERVFAIL, EDE 10 RRSIGs Missing); 8.8.8.8:53: i/o timeout`；前面的服务器失败、后面的答上时，插件日志记下失败的那几台。需要宿主支持 `control.dns_resolvers.v1`（SDK 契约 36）；旧宿主仍只用 `resolver_ip`。
+"Check configuration" now gives the check the uploaded rule sets the configuration refers to (the files under `veer-rulesets/`, for Mihomo also the geodata), just like starting the core: the host creates a private directory for this check and copies the files, sing-box is pointed to it with `-D` and Mihomo with `-d`, and the whole directory is deleted after the check. Before, checking a configuration that refers to rule sets reported `open /veer-rulesets/...: no such file or directory`, although applying it worked. The host has to support `control.exec.work_dir.v1` (SDK contract 37); on older hosts a configuration that refers to rule sets gets the message that this Veer version cannot give rule-set files to the configuration check instead of a misleading error, and configurations without rule sets are checked as before. Xray does not read uploaded rule sets, and its check has not changed.
 
-订阅刷新后，绑定它的出口只有在生成的核心配置真的变了时才重建并重启；内容一样时不写入、不重启。刷新结果和订阅卡片写明“已更新并重建，出口 … 已重启”“已更新配置，出口未在运行”“节点已更新，出口配置无变化”或“内容无变化，未重建、未重启”。远端规则集下载到的内容和现有文件相同时，同样不写入、不重启。
+When an exit uses strategy groups (the "Strategy group preset" of the subscription is not "Single node"), the edit page no longer shows "Node" and the proxy chain: the generated configuration starts from the primary strategy group and uses neither a single node nor a chain. Instead it says that the primary strategy group "Proxy" picks the node, and the running node is switched in the "Control API" of the exit; after the preset of the subscription is changed to "Single node" and the exit applied again, the edit page shows both again.
 
-页面提示统一：保存、刷新、删除这类一次操作的结果和失败用宿主通知，自动消失；页签上方的横幅只用于某个列表加载失败（带“重试”，加载成功后消失），卡片上保留持续的运行错误。带错误码的报错即使被宿主包了一层前缀，也显示该错误码的中文说明和处理建议，原文附在后面。
+### Remote updates of rule sets (0.18.0)
 
-### 透明代理开关与 DNS 分流（0.18.0）
+"Add remote rule set" on the "Rule sets" page or "Set remote" on a card: enter the file name, the download address, the download route (direct or an applied exit) and the update interval (hours, 0 for manual updates only). The plugin downloads in the background by this interval, replaces the file atomically after the contents pass the same checks as an upload, and gives changed contents to the exits that use it; on a failure the previous file stays and it is retried later. The card shows the times of the last check and the last change and the last error, and "Update now" downloads once at once. The download address is stored encrypted, and the page shows it only without its query parameters.
 
-Mihomo / sing-box 出口的“分流与高级配置 → 透明代理”：屏蔽 QUIC（UDP 443）、记住节点选择（核心重启后不回到默认节点）、IPv6（默认 / 仅 IPv4 出口 / 按名单屏蔽 IPv6）。开启 DNS 劫持后还有“DNS 分流”：名单里的域名、规则集（`rule-set:cn.mrs`）或 GeoSite 分类（`geosite:cn`，仅 Mihomo）改由直连 DNS 解析，其余走代理 DNS；也可以让直连规则的域名一并走直连 DNS。代理 DNS 可以填 DoH 地址（如 `https://1.1.1.1/dns-query`）。Xray 不支持这些开关。
+### Reloading rule sets without restarting exits (0.19.0)
 
-### 控制 API 的大列表（0.17.0）
+After a remote update ("Update now" or periodic) has downloaded new contents, exits load the new rules directly, without restarting the core, and existing connections are not cut:
 
-核心的 `/connections`、`/rules`、`/proxies` 一次返回全部内容，连接多时可能有几 MiB。插件按宿主支持的上限读取（`control.http_large_response.v1` 时 8 MiB，否则 4 MiB），在插件里筛选、排序和分页后交给页面：连接默认按流量排序、显示前 50 条，规则每页 100 条，同时保留总数和总流量；页面写明“只显示前 N 个（共 M 个）”。控制 API 不可达、超时、回答过大或报错分别给出不同的提示。页面每 2 秒原地刷新连接列表，不重建策略组、下拉框和正在输入的筛选框；刷新失败按 2、4、8 秒……退避（最长 1 分钟），连续 6 次失败后暂停，点“刷新”或“恢复自动刷新”继续。URLTest / Fallback 等自动策略组只读显示核心当前选用的节点，提供“测当前节点”。
+| Exit | How it loads | When it still restarts |
+|---|---|---|
+| sing-box | The file in the core's work directory is replaced, and the core itself watches and loads it | Versions before 1.10 (which do not watch files), or when the core reports that it cannot watch them |
+| Mihomo | After the file is replaced, the control API makes the rule-provider read it again | The control API is off or not available; the file is not read by rule-providers |
+| Mihomo with geodata (`GeoSite.dat`, `GeoIP.dat`, `Country.mmdb`, `GeoLite2-ASN.mmdb`) | The core reads it only at its start | Always restarts |
 
-在 VPN 页面新建 Mihomo / sing-box 出口，填写实际上联接口，粘贴分享链接或整体 Base64 编码的分享内容。“识别节点”可预览并选择，直接保存则默认使用第一个节点；一次支持 1–128 个节点，分享内容最多 256 KiB。保存后只返回节点名称、协议、所选序号和高级设置，链接、服务器地址和密码不回填；后续可直接选择其他已导入节点。重新粘贴会替换此出口的整组节点。
+The notice and the card say which exits have loaded the rules and which were restarted. When the core does not accept the new contents (for example because the version of the rule set is newer than the core supports), it goes on using the previous rules, connections are not affected, and the card shows the reason the core gives; but the work directory already has the new file, so the next start of the exit may fail because of it: correct the download address and update once more first. sing-box reports such errors only in its log, so the page cannot know about them when a native configuration turns the log off or writes it to a file.
 
-| 分享协议 | 支持范围 |
+Uploading or editing a file by hand on the rule-set page does not give it to running exits automatically; apply them again. No new host version is needed, and the host of v0.7.0 works too.
+
+### DNS fallback through an exit, no restart for an unchanged subscription (0.18.1)
+
+Requests sent through an exit (health checks, fetching subscriptions through an exit, downloading rule sets and cores through an exit) no longer ask only one DNS server: they try `resolvers` in order (by default `1.1.1.1`, `8.8.8.8`, `9.9.9.9`) and go on to the next when one returns SERVFAIL or REFUSED, times out or cannot be reached; NXDOMAIN is a definite answer and is not asked again. When all fail, the error lists every server with the real reason, for example `1.1.1.1:53: server misbehaving (SERVFAIL, EDE 10 RRSIGs Missing); 8.8.8.8:53: i/o timeout`; when the first ones fail and a later one answers, the plugin log records the failed ones. The host has to support `control.dns_resolvers.v1` (SDK contract 36); older hosts still use only `resolver_ip`.
+
+After a subscription is refreshed, the exits bound to it are rebuilt and restarted only when the generated core configuration really changed; with the same contents nothing is written and nothing restarted. The result of the refresh and the subscription card say whether the exits were rebuilt and restarted (and which), the configuration was updated while the exit was not running, the nodes were updated without a change of any exit's configuration, or nothing changed at all. When the contents downloaded for a remote rule set are the same as the existing file, nothing is written or restarted either.
+
+Messages on the page are uniform: the results and failures of one-time operations such as saving, refreshing and deleting use the host's notifications and disappear by themselves; the banner above the tabs is only for a list that could not be loaded (with "Retry", gone after loading succeeds), and lasting runtime errors stay on the cards. An error with a reason code shows its explanation and advice even when the host has put a prefix before it, with the original text after it.
+
+### Transparent proxy switches and DNS split (0.18.0)
+
+"Routing and advanced settings → Transparent proxy" of Mihomo / sing-box exits: block QUIC (UDP 443), remember the chosen node (not going back to the default node after the core restarts), and IPv6 (default / IPv4-only exit / block IPv6 for a list). With DNS hijacking on there is also "DNS split": the names, rule sets (`rule-set:cn.mrs`) or GeoSite categories (`geosite:cn`, Mihomo only) on the list are resolved by the direct DNS, everything else by the proxy DNS; the names of direct rules can use the direct DNS as well. The proxy DNS can be a DoH address (such as `https://1.1.1.1/dns-query`). Xray does not support these switches.
+
+### Large lists of the control API (0.17.0)
+
+`/connections`, `/rules` and `/proxies` of a core return everything at once, which can be several MiB with many connections. The plugin reads up to the limit the host supports (8 MiB with `control.http_large_response.v1`, otherwise 4 MiB), filters, sorts and pages inside the plugin and then gives the result to the page: connections are sorted by traffic by default with the first 50 shown, rules have 100 per page, and the totals of entries and traffic are kept; the page says that it shows only the first N of M. An unreachable control API, a timeout, an answer that is too large and an error each have a message of their own. The page refreshes the list of connections in place every 2 seconds, without rebuilding the strategy groups, the dropdowns or the filter box you are typing in; failed refreshes back off with 2, 4, 8 … seconds (at most 1 minute) and pause after 6 failures in a row, and "Refresh" or "Resume auto-refresh" goes on. Automatic groups such as URLTest / Fallback only show the node the core has chosen at present and offer "Test current node".
+
+Create a Mihomo / sing-box exit on the VPN page, enter the real uplink, and paste sharing links or shared content that is Base64-encoded as a whole. "Detect nodes" previews the nodes so that you can choose one; saving directly uses the first node. One import supports 1–128 nodes and at most 256 KiB of shared content. After saving, only the names and protocols of the nodes, the chosen index and the advanced settings are returned; links, server addresses and passwords are not shown again, and other imported nodes can be chosen directly later. Pasting again replaces the whole group of nodes of this exit.
+
+| Sharing protocol | What is supported |
 | --- | --- |
-| Shadowsocks `ss://` | SIP002 明文/URL-safe Base64 凭据，兼容整体 Base64 的旧 SS 链接；常用 AEAD / 2022 加密方式，不支持 SIP003 插件参数 |
-| VMess `vmess://` | Base64 JSON 或 URI；仅 AEAD（alterId=0），TCP / WebSocket / gRPC / HTTP2，可选 TLS |
-| VLESS `vless://` | TCP / WebSocket / gRPC / HTTP2，TLS / REALITY、Vision；不支持新式 VLESS encryption |
-| Trojan `trojan://` | TLS、TCP / WebSocket / gRPC；sing-box 另支持 HTTP2 |
-| Hysteria2 `hysteria2://` / `hy2://` | TLS、单端口、可选 salamander 混淆 |
-| AnyTLS `anytls://` | 密码按 URL 编码，端口默认 443，支持 SNI、insecure，以及 ALPN / 指纹参数；兼容显式 `security=tls`、`type=tcp` / `raw`、`headerType=none`，不支持 REALITY 或其他传输封装 |
+| Shadowsocks `ss://` | SIP002 with plain / URL-safe Base64 credentials, and old SS links that are Base64 as a whole; the common AEAD / 2022 ciphers, without SIP003 plugin parameters |
+| VMess `vmess://` | Base64 JSON or URI; only AEAD (alterId=0), TCP / WebSocket / gRPC / HTTP2, optional TLS |
+| VLESS `vless://` | TCP / WebSocket / gRPC / HTTP2, TLS / REALITY, Vision; not the new VLESS encryption |
+| Trojan `trojan://` | TLS, TCP / WebSocket / gRPC; sing-box also HTTP2 |
+| Hysteria2 `hysteria2://` / `hy2://` | TLS, a single port, optional salamander obfuscation |
+| AnyTLS `anytls://` | The password URL-encoded, the default port 443, with SNI, insecure and ALPN / fingerprint parameters; compatible with an explicit `security=tls`, `type=tcp` / `raw`, `headerType=none`; no REALITY or other transports |
 
-不支持的协议、传输或参数会在写入 Secret 前报错，不静默丢弃。其他核心功能仍可在“分流与高级配置”中切换为原生 JSON。已有原生 JSON 配置会以原生模式打开，留空继续沿用。这里只导入粘贴内容，不下载订阅 URL，也不接受 YAML；协议映射以 [Mihomo 文档](https://wiki.metacubex.one/en/config/proxies/)、[sing-box 文档](https://sing-box.sagernet.org/configuration/outbound/)、[SIP002](https://shadowsocks.org/doc/sip002.html)、[VMess/VLESS 链接提案](https://github.com/XTLS/Xray-core/discussions/716)、[Hysteria2 URI](https://v2.hysteria.network/docs/developers/URI-Scheme/) 和 [AnyTLS URI](https://github.com/anytls/anytls-go/blob/main/docs/uri_scheme.md) 为依据。
+Protocols, transports or parameters that are not supported give an error before the Secret is written and are never dropped silently. Other functions of a core are still available by switching to native JSON under "Routing and advanced settings". An existing native JSON configuration opens in native mode, and leaving it empty keeps it. Only pasted content is imported here: subscription URLs are not downloaded and YAML is not accepted. The mapping of the protocols is based on the [Mihomo documentation](https://wiki.metacubex.one/en/config/proxies/), the [sing-box documentation](https://sing-box.sagernet.org/configuration/outbound/), [SIP002](https://shadowsocks.org/doc/sip002.html), the [VMess/VLESS link proposal](https://github.com/XTLS/Xray-core/discussions/716), the [Hysteria2 URI](https://v2.hysteria.network/docs/developers/URI-Scheme/) and the [AnyTLS URI](https://github.com/anytls/anytls-go/blob/main/docs/uri_scheme.md).
 
-### 链式代理（0.11.0）
+### Proxy chains (0.11.0)
 
-代理出口可以给所选节点设置最多 2 个前置节点，从同一次导入的节点中选择。连接顺序是：实际出站接口 → 第一跳 → 第二跳 → 所选节点 → 目标，表单在选择框下方显示这条路径。生成的 sing-box 配置给所选节点和第二跳写 `detour`，Mihomo 写 `dialer-proxy`；只有第一跳从实际出站接口连接，sing-box 的出站 IP 也只绑定第一跳和直连出站。直连例外仍直接从上联发出；接管下游 DNS 时，经节点的 DNS 同样走整条链。UDP 需要每一跳都能转发：后面的节点若是 Hysteria2 这类基于 UDP 的协议，前置节点必须支持 UDP。
+A proxy exit can have up to 2 front nodes before the chosen node, chosen from the nodes of the same import. The order of the connection is: outbound interface → first hop → second hop → chosen node → target, and the form shows this path below the select boxes. The generated sing-box configuration writes `detour` for the chosen node and the second hop, Mihomo's `dialer-proxy`; only the first hop is dialed from the outbound interface, and the outbound IP of sing-box binds only the first hop and the direct outbound. Direct exceptions still leave directly through the uplink; when downstream DNS is taken over, DNS through the node goes through the whole chain as well. UDP needs every hop to forward it: when a later node uses a protocol based on UDP such as Hysteria2, the front nodes have to support UDP.
 
-`set_core_config` 的链接格式接受 `via`：按连接顺序排列、从 0 开始的节点序号，最多 2 项，不能重复，也不能包含所选节点。`value` 留空只调整选择时，链路按本次的 `via` 替换，省略即不使用。`core_form` 返回 `via`；出口卡片、`status.node` 和 `inspect.node` 的 `via` 列出已应用链路中各前置节点的名称和协议，不含地址和凭据。
+The link format of `set_core_config` accepts `via`: indexes of nodes from 0 in the order of the connection, at most 2, without repetition and without the chosen node. When `value` is left empty to change only the choice, the chain is replaced by the `via` of this request, and leaving it out means no chain. `core_form` returns `via`; the exit card, `status.node` and `inspect.node` list in `via` the names and protocols of the front nodes of the applied chain, without addresses or credentials.
 
-### 出口串联（0.11.0）
+### Chaining exits (0.11.0)
 
-代理出口（Mihomo / sing-box）的“实际出站接口”可以选另一个已应用出口的 WAN 边界（`veerwgN` / `veervpnN`），这个出口就经前一个出口连接它的节点。核心的所有连接（节点、直连例外、节点域名解析）都从前一个出口的边界发出：插件给 sing-box 写 `route.default_interface`，给 Mihomo 写 `interface-name`，前一个出口的 TC 适配器把这些包送进它的隧道。主要用于内核 WireGuard 在前、代理在后，或串联不同的核心；同一个核心内串联节点请用上一节的前置节点，更快。出口卡片在实际出站接口后注明“经出口 …”。
+The "Outbound interface" of a proxy exit (Mihomo / sing-box) can be the WAN boundary of another applied exit (`veerwgN` / `veervpnN`), and this exit then reaches its node through the exit before it. All connections of the core (nodes, direct exceptions, resolving the names of nodes) leave from the boundary of the exit before it: the plugin writes `route.default_interface` for sing-box and `interface-name` for Mihomo, and the TC adapter of the exit before it puts these packets into its tunnel. This is meant mainly for kernel WireGuard first and a proxy behind it, or for chaining different cores; to chain nodes within one core use the front nodes of the previous section, which is faster. The exit card adds "through exit …" after the outbound interface.
 
-- 应用：前一个出口须已应用，否则报 `upstream_exit_down`，不改动网络。Veer 启动和巡检恢复按依赖顺序先恢复前级；前级未就绪时后级保持撤销状态并自动重试，不会改走物理上联。
-- 限制：一个代理出口前面最多串 2 个出口（`upstream_chain_too_long`），不能成环（`upstream_cycle`），也不能选其他出口的 TUN 或 pipeline 接口（`upstream_invalid`）。WireGuard 和外部 TUN 出口只能做前级。
-- 保护：被其他出口用作上联的出口不能拆除或删除（`upstream_in_use`）；先拆除后级，或把它的上联改成别的接口并重新应用。
-- 反向路径过滤：回到后级核心的包从前级边界进入，而宿主到节点的最优路由走物理上联，`rp_filter=1` 会丢弃这些包。前级边界的有效值（`all` 与该接口取较大值）为 1 时，插件把该边界自己的 `net.ipv4.conf.<边界>.rp_filter` 设为 2，不改 `all` 或其他接口；需要 `/usr/sbin/sysctl`，失败报 `upstream_rp_filter`。
-- 前级边界重建（例如边界被删除后由巡检恢复，或数据路径迁移）后，后级出口约 5 秒内的完整巡检发现边界 ifindex 变化，停止并重新启动核心，绑定新边界，不消耗重启次数。前级核心重启或重新应用会中断后级经它建立的连接。
-- 性能：每多一级就多一次 TUN 和用户态协议栈。测试中两个 sing-box 出口串联比单个核心内的前置节点慢约 20–25%（单流上行约 1.12 对 1.42 Gbit/s）。
+- Applying: the exit before it has to be applied, otherwise `upstream_exit_down` is returned and the network is not changed. At the start of Veer and in repairs the exits in front are restored first, by their dependencies; while the one in front is not ready, the one behind stays withdrawn and is retried automatically, and never moves to the physical uplink.
+- Limits: at most 2 exits can be in front of a proxy exit (`upstream_chain_too_long`), there can be no cycles (`upstream_cycle`), and the TUN or pipeline interfaces of other exits cannot be chosen (`upstream_invalid`). WireGuard and external TUN exits can only be in front.
+- Protection: an exit that others use as their uplink cannot be torn down or deleted (`upstream_in_use`); first tear down the one behind, or change its uplink to another interface and apply it again.
+- Reverse path filtering: packets that return to the core behind enter through the boundary in front, while the host's best route to the node uses the physical uplink, so `rp_filter=1` would drop them. When the effective value of the boundary in front (the larger of `all` and this interface) is 1, the plugin sets the boundary's own `net.ipv4.conf.<boundary>.rp_filter` to 2 and changes neither `all` nor other interfaces; this needs `/usr/sbin/sysctl`, and a failure gives `upstream_rp_filter`.
+- After the boundary in front is rebuilt (for example when it was deleted and then restored by a repair, or after a migration of the data path), the complete check of the exit behind notices the new ifindex within about 5 seconds, stops the core and starts it again, bound to the new boundary, without using up its restarts. Restarting or applying the core in front again interrupts the connections the exit behind has through it.
+- Performance: every further level means one more TUN and one more userspace protocol stack. In tests two chained sing-box exits were about 20–25% slower than a front node within one core (about 1.12 against 1.42 Gbit/s for a single upload stream).
 
-自动配置默认把流量发送到所选节点。高级栏可填写直连 CIDR、直连域名及子域名（依赖 HTTP/TLS/QUIC 嗅探，识别不到时仍走节点）。节点域名解析默认使用经实际上联访问的 `223.5.5.5`，可修改。下游 DNS 默认沿用；可选择接管经过此出口的 TCP/UDP 53 流量，通过节点访问指定 DNS（默认 `1.1.1.1`）。LAN 网关代发的 DNS 不一定经过此出口，DoH/DoT 也不属于 53 端口接管范围。
+The automatic configuration sends traffic to the chosen node by default. The advanced section takes direct CIDRs and direct domains with their subdomains (this relies on sniffing HTTP/TLS/QUIC, and what cannot be recognized still uses the node). The names of nodes are resolved by default with `223.5.5.5` through the real uplink, which can be changed. Downstream DNS stays as it is by default; you can choose to take over TCP/UDP 53 that passes this exit and ask the given DNS (by default `1.1.1.1`) through the node. DNS that the LAN gateway sends on behalf of clients does not necessarily pass this exit, and DoH/DoT is not part of taking over port 53 either.
 
-保存并应用出口配置：
+Save and apply an exit configuration:
 
 ```json
 {"driver":"mihomo","slot":1,"mtu":1420,"upstream_interface":"eth0","max_restarts":3}
 ```
 
-sing-box 使用 `"driver":"sing_box"`。核心配置由 `set_core_config` 加密保存，原生 JSON 最多 768 KiB；API 不指定 `name` 时沿用 `core_<标识>`，指定时写入该 Secret，并通过 profile 的 `config_secret` 引用。页面新建代理配置使用 `core_<driver>_<标识>`，切换核心类型时不会串用另一种核心的配置；已有默认或自定义 Secret 引用继续沿用。链接导入使用 `format:"links"`、`driver`、`value`、从 0 开始的 `selected` 和 `options`；`value` 留空仅调整同类型已导入节点的选择及高级设置。`core_form` 返回不含凭据的编辑摘要。重新应用后生效；恢复使用单独加密保存的已应用配置，不读取后续草稿。
+sing-box uses `"driver":"sing_box"`. The core configuration is stored encrypted by `set_core_config`, with at most 768 KiB of native JSON; without `name` the API goes on using `core_<id>`, with it the Secret of that name is written, and the profile refers to it with `config_secret`. Proxy configurations created on the page use `core_<driver>_<id>`, so that switching the type of core does not mix in the configuration of another; existing default or custom Secret references go on being used. Importing links uses `format:"links"`, `driver`, `value`, `selected` (from 0) and `options`; an empty `value` only changes the choice and the advanced settings of nodes of the same type that were imported already. `core_form` returns a summary for editing without credentials. Changes take effect after applying again; a recovery uses the applied configuration, which is stored encrypted separately, and does not read later drafts.
 
-插件生成独占 TUN，强制 gVisor、关闭自动路由和自动重定向，并指定实际上游。Mihomo 额外入站/控制端口及 sing-box 额外入站/experimental 控制项不沿用；不能把 VPN 自身、其他出口的 TUN 或 pipeline 作为上游；其他已应用出口的 WAN 边界可以，见“出口串联”。WAN 地址使用 `/32` 或 `/128`，不安装 `remote_routes`。相对文件和资源下载需按核心要求准备，工作目录是受管理的临时目录。
+The plugin generates an exclusive TUN, forces gVisor, turns automatic routes and automatic redirects off and sets the real uplink. Additional inbounds/control ports of Mihomo and additional inbounds/experimental controls of sing-box are not carried over; neither the VPN itself nor the TUN or pipeline of another exit can be the uplink; the WAN boundary of another applied exit can, see "Chaining exits". WAN addresses use `/32` or `/128`, and `remote_routes` are not installed. Relative files and resources to download have to be prepared as the core requires; the work directory is a managed temporary directory.
 
-`addresses` 可省略或为空，首次应用会检查本机接口网段、非默认路由、其他出口草稿和已应用租约，从有界候选池选择内部 WAN IPv4 `/32`。优先使用 `10.78.<slot>.1/32`，冲突时尝试其他候选；无可用地址时明确失败，不修改网络或启动核心。已分配地址固定在应用租约中，重新应用和恢复时沿用，避免改变现有 LAN/NAT 选择。高级设置仍可显式填写 `addresses`，保留原 API 行为；已保存的显式地址不会被替换。最终地址发布为 `status.wan_addresses` 和 `status.egress_nat_source_ip`。
+`addresses` can be left out or empty; the first apply then checks the machine's interface networks, the non-default routes, the drafts of other exits and applied leases and chooses an internal WAN IPv4 `/32` from a bounded pool of candidates. `10.78.<slot>.1/32` is preferred, with other candidates on a conflict; when no address is available, it fails with a clear message and neither changes the network nor starts the core. The assigned address is fixed in the lease of the apply and used again when applying again and recovering, so that existing LAN/NAT choices do not change. `addresses` can still be given explicitly in the advanced settings, with the API behaving as before; explicit addresses that were saved are not replaced. The final addresses are published as `status.wan_addresses` and `status.egress_nat_source_ip`.
 
-宿主按插件控制代际托管进程，提供状态、有限日志、优雅停止、超时强杀、子进程清理和指数退避重启。默认最多连续失败重启 3 次，核心稳定运行 10 分钟以上后预算恢复；耗尽后需显式重新应用，定时恢复不重置预算；TUN 丢失时通过同一预算执行受控重启，接口 DOWN/MTU 漂移在核验归属后原地修复。插件停用、控制 VM 停止及 Veer 退出会停止进程，Linux 设置父进程死亡信号。完整资源保护下，核心使用独立 cgroup，复用配置中的插件 CPU/内存/PID 和全局上限；核心拥有本地 exec 的服务权限，不属于低权限 JS 沙箱。
+The host manages the process by the plugin's control generation and offers its state, a bounded log, a graceful stop, a forced kill after a timeout, the clean-up of child processes and restarts with an exponential backoff. By default there are at most 3 restarts after failures in a row, and the budget is restored once the core has run stably for more than 10 minutes; when it is used up, an explicit apply is needed, and periodic recovery does not reset it. When the TUN is lost, a controlled restart uses the same budget; an interface that is DOWN or has another MTU is repaired in place after its ownership is verified. Disabling the plugin, stopping the control VM and exiting Veer all stop the process, and on Linux a parent death signal is set. With full resource protection the core has a cgroup of its own with the configured plugin limits for CPU/memory/PIDs and the global limits; the core has the service permissions of a local exec and is not a low-privilege sandbox.
 
-核心进程存在且自有 TUN 就绪后才发布可用 WAN；每秒检查状态、ifindex 和 MTU；启动后默认 30 秒仍未创建 TUN 则按同一预算重启，可用 startup_timeout_seconds 调整为 1–300 秒。失败时撤销 TC 映射和 WAN 可用状态，保留所选出口，不回退到直连。ready 只表示本机接入完成，不代表远端节点健康；核心重启会中断它持有的代理连接。WebUI 可按需读取核心日志的尾部，日志可能包含凭据，不会自动加入状态。
+A usable WAN is published only after the core process exists and its TUN is ready; state, ifindex and MTU are then checked; when no TUN has been created after 30 seconds by default, the core is restarted with the same budget, and startup_timeout_seconds can change this to 1–300 seconds. On a failure the TC map and the WAN's availability are withdrawn, the chosen exit is kept, and there is no fallback to a direct connection. ready only means that the local side is connected, not that the remote node is healthy; restarting the core interrupts the proxy connections it holds. The WebUI can read the tail of the core log on demand; the log may contain credentials and is never added to the state automatically.
 
-健康轮询优先使用宿主原生接口查询，避免每秒为各出口启动多个 `ip` 子进程；旧宿主缺少 alias/TUN 元数据时仍按单接口调用 `ip` 并核验归属。受管理 sing-box 和 Mihomo 的 TUN 确认启用 vnet header、TX checksum、SG、TSO 和 GSO 后，WAN 边界保留 GSO/GRO，避免提前逐包分段；`inspect.tun_gso` 显示本代际的决定。TUN 刚创建而 offload 尚未协商完成时，间隔 1 秒最多探测 3 次，期间出口保持未就绪。探测失败或不支持时使用逐包边界，健康轮询不重复读取 offload；核心重启会重新探测。sing-box 自行协商 offload；0.10.0 起生成的 Mihomo 配置写入 `gso: true` 和 `gso-max-size: 65536` 请求协商，不支持该项的核心照常使用逐包边界；已运行的 Mihomo 出口沿用应用时的配置，下次应用后生效。外部 TUN 保持逐包边界。
+Checks prefer the host's native interface queries instead of starting several `ip` child processes per exit; on older hosts without the alias/TUN metadata, `ip` is still called for a single interface and the ownership verified. Once the TUN of a managed sing-box or Mihomo is confirmed to have the vnet header, TX checksum, SG, TSO and GSO enabled, the WAN boundary keeps GSO/GRO, which avoids splitting into single packets early; `inspect.tun_gso` shows the decision for this generation. When the TUN has just been created and its offloads are not negotiated yet, it is probed at most 3 times 1 second apart, and the exit stays not ready meanwhile. When the probe fails or it is not supported, the boundary works packet by packet, and later checks do not read the offloads again; a restart of the core probes again. sing-box negotiates offloads by itself; since 0.10.0 the generated Mihomo configuration has `gso: true` and `gso-max-size: 65536` to ask for them, and cores without support go on with a packet-by-packet boundary; Mihomo exits that are already running keep the configuration of their apply, and it takes effect on the next one. External TUNs keep a packet-by-packet boundary.
 
-slot 1 的出口接口为 `veervpn1`，源 IPv4 使用已发布 WAN 的地址（无冲突时自动分配 `10.78.1.1`），模式为 `prepared_l2`。IPv4 NAT 后核心无法直接区分原下游 IP，设备选择留给 Veer。DNS/fake-IP、UDP/ICMP 支持受核心和代理协议约束，不等同于任意 IP 协议的双向路由 VPN；宿主代发 DNS 不自动继承设备出口。
+The exit interface of slot 1 is `veervpn1`, the source IPv4 is the address of the published WAN (`10.78.1.1` when assigned automatically without a conflict), and the mode is `prepared_l2`. After IPv4 NAT the core cannot tell the original downstream IPs apart, so choosing devices is left to Veer. DNS/fake-IP and UDP/ICMP depend on the core and the proxy protocol, which is not the same as a routed two-way VPN for any IP protocol; DNS that the host sends on behalf of clients does not inherit the exit of the device.
 
-## 外部 TUN
+## External TUN
 
 ```json
 {"driver":"tun","slot":1,"mtu":1420,"tun_interface":"tun0","tun_alias":"my-vpn-provider"}
 ```
 
-提供者需创建同一网络命名空间内的 Linux TUN，设置匹配的 alias、MTU 并启用。插件核验身份后只接入 TC/WAN，不启动进程、不接管 FD、不修改或删除提供者接口。纯 SOCKS/HTTP 监听器需另配 TUN 转换。
+The provider has to create a Linux TUN in the same network namespace, set the matching alias and MTU and bring it up. After verifying its identity, the plugin only connects TC/WAN; it starts no process, takes over no FD and neither changes nor deletes the provider's interface. A plain SOCKS/HTTP listener needs a TUN converter in addition.
 
-代理核心测试在独立网络命名空间运行真实加密 Shadowsocks 对端、Veer TC NAT、两种核心的 TCP/UDP 和大包回传，并检查普通 WAN、重启和拆除：
+The test of the proxy cores runs real encrypted Shadowsocks peers, Veer's TC NAT, TCP/UDP of both cores and large replies in network namespaces of their own and checks the ordinary WAN, restarts and teardown:
 
 ```sh
 sudo env "PATH=$PATH" sh scripts/verify-vpn-cores.sh
 ```
 
-脚本下载固定版本并核验 SHA256，退出后清理；也可通过 `VEER_TEST_MIHOMO` / `VEER_TEST_SING_BOX` 提供本机核心。
+The script downloads fixed versions, verifies their SHA256 and cleans up at the end; local cores can be given with `VEER_TEST_MIHOMO` / `VEER_TEST_SING_BOX`.
 
-同一测试门禁还运行 `TestVPNChainedExitLinuxIntegration`：宿主开严格反向路径过滤，sing-box 出口串在内核 WireGuard 后面、Mihomo 出口串在 sing-box 后面，出口节点只能经前级到达，目标只能经出口节点到达；检查只放宽前级边界、前级未应用时拒绝、被依赖时不能拆除、成环被拒、前级边界重建后后级核心重新绑定，以及 Veer 冷启动后两条链都恢复。还运行 `TestVPNMultiExitLinuxIntegration`：一个 Veer 同时承载 WG、Mihomo、sing-box 和普通 WAN，各用独立上联。逐出口注入双向 TC 映射丢失/损坏、隧道 DOWN/MTU 漂移、删除/同名外部接口替换、WAN 边界删除、上联 DOWN/重建、核心退出、清理所有权冲突和拆除后重新应用。故障出口恢复后检查实际 TCP/UDP 收发；其余三个出口始终使用原 TCP/UDP socket，逐包核对序号、内容和后端观察到的出口源地址，同时核对核心 PID、边界接口代际及最终资源清理。只在独立测试网络命名空间注入故障。
+The same test gate also runs `TestVPNChainedExitLinuxIntegration`: the host has strict reverse path filtering, a sing-box exit is chained behind kernel WireGuard and a Mihomo exit behind sing-box, the exit nodes are reachable only through the exit in front, and the target only through the exit node; it checks that only the boundary in front is relaxed, that applying is refused while the one in front is not applied, that an exit others depend on cannot be torn down, that cycles are refused, that the core behind binds again after the boundary in front is rebuilt, and that both chains recover after a cold start of Veer. It also runs `TestVPNMultiExitLinuxIntegration`: one Veer carries WG, Mihomo, sing-box and an ordinary WAN at the same time, each with its own uplink. For each exit in turn it injects the loss or corruption of the two-way TC map, a tunnel that is DOWN or has another MTU, a deleted interface or one replaced by a foreign interface of the same name, a deleted WAN boundary, an uplink that is DOWN or rebuilt, an exited core, an ownership conflict during clean-up, and applying again after a teardown. After the faulty exit has recovered, real TCP/UDP is checked; the other three exits use their original TCP/UDP sockets all the time, with sequence numbers, contents and the exit source address seen by the backend checked packet by packet, along with the core PIDs, the generations of the boundary interfaces and the final clean-up of resources. Faults are injected only in the separate network namespaces of the test.
 
-## WireGuard 驱动
+## The WireGuard driver
 
 
-显式安装的 `lab` 插件，不进入默认发布包，也不自动安装 WireGuard。一个 profile 提供一个 WAN，LAN 或下游设备通过现有 Veer 出向 NAT 选择它。
+A `lab` plugin that is installed explicitly; it is not in the default release package and does not install WireGuard automatically. One profile provides one WAN, and LANs or downstream devices choose it through Veer's existing egress NAT.
 
 ```text
-新版 helper：下游 → Veer TC NAT → WAN local egress → 适配 → WG/TUN
-兼容路径：下游 → Veer TC NAT → WAN local veth → pipeline veth → 适配 → WG/TUN
-回包：内核 WG 解密 → TC 补回 Ethernet → WAN local ingress → Veer reply flow → 下游
+New helper: downstream → Veer TC NAT → WAN local egress → adapter → WG/TUN
+Compatible path: downstream → Veer TC NAT → WAN local veth → pipeline veth → adapter → WG/TUN
+Replies: kernel WG decrypts → TC restores Ethernet → WAN local ingress → Veer reply flow → downstream
 ```
 
-控制面负责配置和恢复，不参与逐包转发。无需关闭 Veer 快速 NAT；不创建源地址策略规则、不安装全局默认路由，不使用 `wg-quick`。加密后的外层 UDP 使用主机原有路由，因此上游仍可为物理 WAN 或 PPPoE。
+The control plane configures and recovers but does not forward packets. Veer's fast NAT need not be turned off; no policy rules by source address are created, no global default route is installed, and `wg-quick` is not used. The encrypted outer UDP uses the host's existing routes, so the uplink can still be a physical WAN or PPPoE.
 
-## 安装
+## Installation
 
-默认使用基础 TC 适配器和 veth 分段边界。0.10.0 起基础路径的 WG 边界也保留 GSO，大包整块交给内核 WireGuard 自行分段，不再在边界上逐个 MTU 小包经过 veth 和 TC；已应用的出口在下次应用后生效。可选 [Veer 内核扩展](../../KERNEL.md) 支持接收注入时，插件自动选择 `tunnel_adapter-direct.o`，只创建 WAN local dummy 与实际 WG/TUN 两个接口；发送适配挂 local egress，回包补头后直接进入 local ingress。旧版 helper 使用 `tunnel_adapter-kfuncs.o` 与 veth，模块或对象不可用时保留兼容路径。切换能力后正常重载插件会迁移自有边界，保留 WAN 名称、源地址与配置；改变边界类型会中断该出口的既有连接。WireGuard 加密仍由内核 WG 完成。
+By default the basic TC adapter and a segmented veth boundary are used. Since 0.10.0 the WG boundary of the basic path also keeps GSO, and large packets are given to kernel WireGuard as a whole, which segments them itself, instead of passing the veth and TC one MTU-sized packet at a time; for applied exits this takes effect on the next apply. When the optional [Veer kernel extension](../../KERNEL.md) supports injection into the receive path, the plugin chooses `tunnel_adapter-direct.o` automatically and creates only two interfaces, the WAN local dummy and the real WG/TUN; the sending adapter is attached to the local egress, and reply packets enter the local ingress directly after their header is restored. Older helpers use `tunnel_adapter-kfuncs.o` with a veth, and without the module or the object the compatible path stays. After a change of capabilities, reloading the plugin normally migrates its own boundary and keeps the WAN name, the source address and the settings; changing the type of boundary interrupts the existing connections of the exit. WireGuard encryption is still done by kernel WG.
 
-`pipeline.node` / `pipeline.handoff` 只是逻辑定义，本身不创建 Linux 网卡。兼容路径的 pipeline veth 则是真实设备，属于插件内部实现，不出现在普通接口列表或规则出口选择中；诊断资源和 `/api/interfaces?include_internal=true` 仍可查看。隐藏前核验 WAN 所有权、boot ID、接口代际、MAC 与双端关系，不按名称前缀隐藏管理员的设备。
+`pipeline.node` / `pipeline.handoff` are only logical definitions and create no Linux interfaces. The pipeline veth of the compatible path, in contrast, is a real device and an internal detail of the plugin; it does not appear in the ordinary interface list or in the choice of exits for rules, and can still be seen in the diagnostic resources and with `/api/interfaces?include_internal=true`. Before it is hidden, the WAN ownership, the boot ID, the interface generation, the MAC and the relation of both ends are verified, and an administrator's devices are never hidden by a name prefix.
 
-1. Linux 内核需支持 WireGuard，安装 `wireguard-tools iproute2 ethtool`，确认 `/usr/bin/wg`、`/usr/sbin/ip` 可用。主机原有路由和防火墙需允许对端 UDP。
-2. 在 Linux 源码目录运行 `sh plugins/vpn_core/build.sh`，生成基础、helper 与 direct 三份适配对象。将整个插件目录复制到实际 `plugins_dir`，同时安装 `wan_core >=1.5.6 <2.0.0`。
-3. 开启 `plugins_enabled=true` 和 `plugins_dataplane_enabled=true`；保持默认 `plugins_remote_install_enabled=false` 以允许插件 exec。插件需要 Veer 的网络管理权限，不执行 shell 或用户提供的脚本。
-4. 打开 VPN 页面，保存私钥，再保存并应用 profile。空插件和仅保存的草稿不更改网络。
-5. 在 LAN 配置中选择此 WAN，或在出向 NAT 中设置出口接口和源 IPv4。出口边界不做 ARP，核心自动按 `prepared_l2` 用边界自己的 MAC 发送，出向 NAT 页面无需（也无法）另设重定向模式。不要填写内核 `vwg*` 接口作为核心 NAT 出口。
+1. The Linux kernel has to support WireGuard; install `wireguard-tools iproute2 ethtool` and make sure that `/usr/bin/wg` and `/usr/sbin/ip` are available. The host's existing routes and firewall have to allow UDP to the peer.
+2. Run `sh plugins/vpn_core/build.sh` in the source directory on Linux, which generates the three adapter objects basic, helper and direct. Copy the whole plugin directory into the real `plugins_dir` and install `wan_core >=1.5.6 <2.0.0` as well.
+3. Turn on `plugins_enabled=true` and `plugins_dataplane_enabled=true`. The plugin needs Veer's network administration permission and runs neither a shell nor scripts provided by users.
+4. Open the VPN page, save the private key, then save and apply the profile. An empty plugin and drafts that are only saved do not change the network.
+5. Choose this WAN in the LAN settings, or set the exit interface and the source IPv4 in egress NAT. The exit boundary does no ARP, and the core sends automatically with the boundary's own MAC as `prepared_l2`; the egress NAT page need not (and cannot) set another redirect mode. Do not enter the kernel's `vwg*` interface as the exit of a core NAT.
 
-## 配置示例
+## Configuration example
 
 ```json
 {
@@ -251,7 +282,7 @@ sudo env "PATH=$PATH" sh scripts/verify-vpn-cores.sh
   "listen_port": 51820,
   "mtu": 1420,
   "peers": [{
-    "public_key": "替换为对端公钥",
+    "public_key": "replace with the peer's public key",
     "endpoint": "192.0.2.2:51820",
     "allowed_ips": ["0.0.0.0/0"],
     "keepalive": 25
@@ -260,38 +291,38 @@ sudo env "PATH=$PATH" sh scripts/verify-vpn-cores.sh
 }
 ```
 
-标识 `default`、slot `1` 对应：
+The ID `default` with slot `1` corresponds to:
 
-| 用途 | 值 |
+| Purpose | Value |
 | --- | --- |
 | WAN Core ID | `wg_default` |
-| 出向 NAT 接口 | `veerwg1` |
-| 出向 NAT 源地址 | `10.77.0.1` |
-| 出向 NAT 重定向模式 | `prepared_l2`（LAN 选择此 WAN 时写入；手工出向 NAT 由核心自动选择） |
+| Interface for egress NAT | `veerwg1` |
+| Source address for egress NAT | `10.77.0.1` |
+| Redirect mode of egress NAT | `prepared_l2` (written when a LAN chooses this WAN; chosen by the core automatically for a manual egress NAT) |
 | pipeline veth | `veerwgp1` |
-| 内核 WG 接口 | `vwgdefault` |
+| Kernel WG interface | `vwgdefault` |
 
-整个 LAN 选择这个 WAN；仅一个设备走 WG 时，为它的下游接口创建更具体的出向 NAT，父接口保持原出口。协议子集覆盖沿用 Veer 的现有编排，不在插件中另建一套设备选择规则。多个出口使用不同 profile 和 slot。走隧道的设备访问同一网桥或宿主其他网卡直连网段里的设备（例如另一个托管网络的虚拟机）时不进隧道，由宿主直接转发；出口不可用时这部分流量也照常放行，见 [Dataplane](../../README.md#dataplane)。
+A whole LAN chooses this WAN; when only one device should use WG, create a more specific egress NAT for its downstream interface, and the parent interface keeps its exit. Subsets by protocol follow Veer's existing orchestration, and the plugin has no second set of rules to choose devices. Several exits use different profiles and slots. When a device that uses the tunnel reaches devices in the networks directly connected to the same bridge or to other interfaces of the host (for example virtual machines of another managed network), this traffic does not enter the tunnel but is forwarded by the host directly; it is also let through when the exit is not available, see [Dataplane](../../README.md#dataplane).
 
-每个 profile 最多 8 个 peer，slot 为 1–8，不可重复；更换 slot 前先拆除。标识限 1–11 位小写字母、数字或下划线，以字母开头。至少提供一个 IPv4 隧道地址；它安装在 WAN local veth，WG 设备自身不重复配置该地址。MTU 默认 1420，范围 1280–9000，应按上游实际 MTU 调整。
+Every profile has at most 8 peers; slots are 1–8 and cannot repeat; tear down before changing the slot. An ID has 1–11 lowercase letters, digits or underscores and starts with a letter. Give at least one IPv4 tunnel address; it is installed on the WAN local veth, and the WG device itself does not get it a second time. The MTU is 1420 by default with a range of 1280–9000 and should follow the real MTU of the uplink.
 
-endpoint 只接受数值 IP:port，IPv6 使用 `[2001:db8::2]:51820`。AllowedIPs 决定内核 WG 选择的 peer；每个 peer 最多 32 项，相同前缀不能重复分配。keepalive 默认 25 秒，0 关闭。`remote_routes` 可为宿主添加到远端内网的非默认路由，必须由 AllowedIPs 覆盖，且不能覆盖任何 peer endpoint；隧道地址的直连前缀同样不能覆盖 endpoint。下游选路由 Veer 出向 NAT 决定，无需在这里增加默认路由。
+endpoint accepts only numeric IP:port, with IPv6 as `[2001:db8::2]:51820`. AllowedIPs decide which peer kernel WG chooses; every peer has at most 32 entries, and the same prefix cannot be given twice. keepalive is 25 seconds by default, 0 turns it off. `remote_routes` can add non-default routes to remote networks for the host; they have to be covered by AllowedIPs and must not cover the endpoint of any peer, and the directly connected prefix of the tunnel address must not cover an endpoint either. Downstream routing is decided by Veer's egress NAT, so no default route has to be added here.
 
-远端需把本端隧道源地址加入 AllowedIPs；提供互联网出口时，远端还需配置转发与 NAT。访问远端内网时，将目标 LAN 前缀加入 AllowedIPs。**当前 Veer IPv4 出向 NAT 会转换源地址**，支持下游发起连接及回包；远端主动访问下游需要另外配置端口转发。这不是保留原始 LAN 源地址的双向路由 mesh，也没有自动发现、打洞、中继或密钥分发。IPv6 地址和包可经过适配器，但下游 IPv6 路由仍需单独配置，不宣称支持 IPv6 出向 NAT。
+The remote side has to add the local tunnel source address to its AllowedIPs; when it provides an Internet exit, it also has to configure forwarding and NAT. To reach a remote network, add the prefix of that LAN to AllowedIPs. **Veer's present IPv4 egress NAT translates source addresses** and supports connections started downstream and their replies; for access from the remote side to downstream devices a port forward has to be configured in addition. This is not a routed two-way mesh that keeps the original LAN source addresses, and there is no automatic discovery, hole punching, relaying or key distribution. IPv6 addresses and packets can pass the adapter, but IPv6 routes for downstream devices still have to be configured separately, and IPv6 egress NAT is not claimed to be supported.
 
-DNS 沿用 LAN 配置。Veer 本机代发的 DNS 属于宿主流量，不会自动继承下游的 WAN 选择。
+DNS follows the LAN settings. DNS that Veer itself sends on behalf of clients is traffic of the host and does not inherit the WAN choice of the downstream device. For devices sent to an exit by a rule of the "Steering" tab, dns_core 0.7.0 can ask the DNS servers of their exit instead: switch on "Follow the VPN exit of a client" in its settings (chapter 16 of its [design](../dns_core/DESIGN.md)); the servers are the `resolvers` of the exit's health check above.
 
-## 密钥和生命周期
+## Keys and life cycle
 
-私钥保存到加密 Secret `private_<profile-key>`；`set_key` action 接受 `{"key":"default","value":"实际私钥"}`。PSK 使用同一 action 指定 `name`，再在 peer 中填 `preshared_key_secret`。密钥只通过 stdin 交给 `wg syncconf`，不出现在 argv、状态或日志；inspect 仅查询公钥、endpoint、握手和流量。配置成功不等于对端握手成功。
+The private key is stored in the encrypted Secret `private_<profile-key>`; the `set_key` action accepts `{"key":"default","value":"the real private key"}`. A PSK uses the same action with `name`, and the peer then has `preshared_key_secret`. Keys are given to `wg syncconf` only through stdin and do not appear in argv, the state or logs; inspect only queries public keys, endpoints, handshakes and traffic. A successful configuration does not mean a successful handshake with the peer.
 
-持久 lease、接口 alias、WAN driver 标记共同约束所有权；遇到外部接口或其他 driver 占用时拒绝接管。应用失败保留 journal 供重试或拆除，TC map 无有效出口时丢包。5 秒检查自有 WG 与 veth 的状态/ifindex，重建时清除旧映射；配置不变时不重复调用 `wg syncconf`。重启恢复上次应用的设置，不自动应用后续编辑的草稿。
+The persistent lease, the interface alias and the driver mark of the WAN together restrict the ownership; interfaces from elsewhere or of another driver are never taken over. When applying fails, the journal is kept for a retry or a teardown, and without a valid exit in the TC map packets are dropped. The state/ifindex of the plugin's own WG and veth are checked every 5 seconds, and old map entries are removed when they are rebuilt; with an unchanged configuration `wg syncconf` is not called again. A restart restores the settings of the last apply and does not apply drafts edited later.
 
-拆除前先把引用此 WAN 的 LAN/出向 NAT 切到其他出口。teardown 删除自有 WG、TC 映射和 WAN 边界；不会自动改写其他插件的选择，也不会把使用此 WAN 的连接偷偷迁移到普通 WAN。Secret 和配置草稿保留，可再次应用。
+Before a teardown, switch the LANs/egress NATs that use this WAN to another exit. The teardown deletes the plugin's own WG, the TC map entries and the WAN boundary; it does not rewrite the choices of other plugins, nor does it quietly move connections that use this WAN to the ordinary WAN. The Secret and the draft are kept and can be applied again.
 
-旧 0.1.x 的 `bindings/masquerade/bypass_cidrs` 配置不自动转换。先使用旧 lease 拆除其专用路由/规则/nft 表，再按新 WAN 配置应用；旧资源只按完整所有权与匹配条件删除，不执行全局 flush。
+Old 0.1.x configurations with `bindings/masquerade/bypass_cidrs` are not converted automatically. First tear down their routes/rules/nft table with the old lease, then apply the new WAN configuration; old resources are deleted only when their ownership and match conditions fit completely, and no global flush is done.
 
-## 验证
+## Verification
 
 ```sh
 sh scripts/build-all-ebpf.sh
@@ -299,4 +330,4 @@ node --test plugins/vpn_core/test-*.test.js
 sudo env "PATH=$PATH" sh scripts/verify-plugin-release.sh wireguard
 ```
 
-Linux 测试在独立网络命名空间启动真实 Veer 和 WG peer，验证核心 NAT 与适配器的 TCP/UDP/ICMP 收发、下游接口覆盖、普通 WAN 不受影响、WG 重建及拆除后重新应用。显式启用时缺少权限、工具或内核能力直接失败。
+The Linux tests start a real Veer and WG peers in network namespaces of their own and verify TCP/UDP/ICMP through the core NAT and the adapter, overriding a downstream interface, that an ordinary WAN is not affected, rebuilding WG and applying again after a teardown. When they are enabled explicitly, missing permissions, tools or kernel capabilities are a failure.

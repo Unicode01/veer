@@ -112,14 +112,29 @@ impl Local {
 
     /// Keeps the descriptor the reply of an `ebpf.mapOpen` call brought,
     /// under the (object, map) of the call's `arguments`, with the sizes
-    /// the host's `reply` gives.
+    /// the host's `reply` gives. For a map of another plugin
+    /// (`{plugin}`), the reply for the plugin to use instead: it names the
+    /// descriptor, for the plugin to copy and use on its own threads.
     #[cfg(target_os = "linux")]
-    pub fn register_map(&self, arguments: &[u8], reply: &[u8], fd: std::os::fd::OwnedFd) -> Result<(), String> {
+    pub fn register_map(&self, arguments: &[u8], reply: &[u8], fd: std::os::fd::OwnedFd) -> Result<Option<Vec<u8>>, String> {
+        use std::os::fd::AsRawFd;
         let args = parse_arguments("ebpf.mapOpen", arguments).map_err(|failure| failure.message)?;
         let (object, map) = maps::object_and_map(&args, args.len() >= 2);
-        let reply: Value = serde_json::from_slice(reply).map_err(|err| format!("ebpf.mapOpen: host reply: {err}"))?;
+        let mut reply: Value = serde_json::from_slice(reply).map_err(|err| format!("ebpf.mapOpen: host reply: {err}"))?;
         let (key_size, value_size, per_cpu, map_type) = maps::handle_metadata(&reply)?;
-        self.maps.borrow_mut().insert(&object, &map, maps::MapHandle { fd, key_size, value_size, per_cpu, map_type })
+        let owner = arg(&args, 2).get("plugin").and_then(Value::as_str).map(|plugin| plugin.trim().to_string());
+        let object = match &owner {
+            // Not a name an object of the plugin's own can have.
+            Some(owner) => format!("{owner}/{object}"),
+            None => object,
+        };
+        let number = fd.as_raw_fd();
+        self.maps.borrow_mut().insert(&object, &map, maps::MapHandle { fd, key_size, value_size, per_cpu, map_type })?;
+        if owner.is_none() {
+            return Ok(None);
+        }
+        reply["fd"] = number.into();
+        serde_json::to_vec(&reply).map(Some).map_err(|err| format!("ebpf.mapOpen: {err}"))
     }
 
     pub fn set_deadline_ms(&self, deadline_ms: u64) {

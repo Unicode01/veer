@@ -14,7 +14,7 @@ use super::managed_networks::maybe_redistribute_managed_network_workers;
 use super::support::{query_id, require_db, write_internal_error, write_invalid_request_body, write_validation_issue_response, Pm};
 use super::write_json;
 use crate::api_request::{decode_json_request_body, API_JSON_BODY_MAX_BYTES};
-use crate::api_validation::{has_validation_message, single_validation_issue};
+use crate::api_validation::{has_validation_message, single_validation_issue, text_length_refusal, MAX_REMARK_CHARS};
 use crate::config::go_trim_space;
 use crate::db::{
     db_add_managed_network_reservation, db_delete_managed_network_reservation, db_get_managed_network, db_get_managed_network_reservation,
@@ -101,6 +101,9 @@ pub fn validate_managed_network_reservation_fields(
     }
     let scope = scope.expect("a scope without issues");
     let fail = |field: &str, message: &str| Ok((ManagedNetworkReservation::default(), single_validation_issue(scope_name, item.id, field, message)));
+    if let Some(message) = text_length_refusal(&item.remark, MAX_REMARK_CHARS) {
+        return fail("remark", &message);
+    }
     let mac_address = match normalize_managed_network_reservation_mac_address(&item.mac_address) {
         Ok(mac) => mac,
         Err(err) => return fail("mac_address", &format!("{err:#}")),

@@ -13,7 +13,7 @@ use veer_ebpf::{Collection, Map};
 
 use crate::kernel_runtime_linux::{
     build_prepared_kernel_rule_batches, update_kernel_map_entries, PreparedKernelRule, KERNEL_IF_PARENT_MAP_NAME,
-    KERNEL_RULE_FLAG_EGRESS_NAT, KERNEL_RULE_FLAG_FULL_CONE,
+    KERNEL_RULE_FLAG_EGRESS_NAT, KERNEL_RULE_FLAG_FULL_CONE, KERNEL_RULE_FLAG_FULL_NAT, KERNEL_RULE_FLAG_PASSTHROUGH,
 };
 
 // These mirror FORWARD_TC_IFINDEX_HINT_* in forward-tc-bpf.c.
@@ -26,11 +26,16 @@ pub const KERNEL_TC_IFINDEX_HINT_RULE_V6_SHIFT: u32 = 4;
 pub const KERNEL_TC_IFINDEX_HINT_HAS_PARENT: u32 = 0x100;
 pub const KERNEL_TC_IFINDEX_HINT_FULL_CONE: u32 = 0x200;
 pub const KERNEL_TC_IFINDEX_HINT_HAIRPIN: u32 = 0x400;
+/// A transparent IPv4 port forward receives packets there.
+pub const KERNEL_TC_IFINDEX_HINT_TRANSPARENT: u32 = 0x800;
+/// An IPv4 rule whose flows have front entries (full NAT, egress NAT
+/// included) receives packets there.
+pub const KERNEL_TC_IFINDEX_HINT_FRONT: u32 = 0x1000;
 pub const KERNEL_TC_IFINDEX_HINT_KNOWN: u32 = 0x8000_0000;
 
 /// Go `kernelTCIfindexHints`: per ifindex, which rule key forms exist,
-/// whether a full-cone egress NAT rule receives packets there and whether
-/// a reply parent is mapped.
+/// what kinds of IPv4 rules receive packets there (see the constants) and
+/// whether a reply parent is mapped.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KernelTCIfindexHints(pub BTreeMap<u32, u32>);
 
@@ -54,6 +59,11 @@ impl KernelTCIfindexHints {
         let batches = build_prepared_kernel_rule_batches(prepared)?;
         for (key, value) in batches.v4_keys.iter().zip(&batches.v4_values) {
             self.mark(key.if_index, kernel_tc_rule_form_hint(key.dst_addr == 0, key.dst_port == 0));
+            if value.flags & (KERNEL_RULE_FLAG_FULL_NAT | KERNEL_RULE_FLAG_EGRESS_NAT) != 0 {
+                self.mark(key.if_index, KERNEL_TC_IFINDEX_HINT_FRONT);
+            } else if value.flags & KERNEL_RULE_FLAG_PASSTHROUGH == 0 {
+                self.mark(key.if_index, KERNEL_TC_IFINDEX_HINT_TRANSPARENT);
+            }
             if value.flags & KERNEL_RULE_FLAG_EGRESS_NAT != 0 {
                 // Guests behind egress NAT may reach this host's forwards by
                 // hairpin (see kernel_hairpin_linux.rs).
@@ -165,7 +175,7 @@ mod tests {
     use super::*;
     use crate::ip_family::{parse_ip_literal, IP_FAMILY_IPV4, IP_FAMILY_IPV6};
     use crate::kernel_prepared_rule::{kernel_prepared_addr_from_ip, KernelPreparedRuleSpec};
-    use crate::kernel_runtime_linux::{TcRuleKeyV4, TcRuleValueV4, KERNEL_RULE_FLAG_FULL_NAT};
+    use crate::kernel_runtime_linux::{TcRuleKeyV4, TcRuleValueV4};
     use crate::model::Rule;
 
     fn v4(id: i64, if_index: u32, dst_addr: u32, dst_port: u16, flags: u16) -> PreparedKernelRule {
@@ -210,10 +220,11 @@ mod tests {
                 3,
                 KERNEL_TC_IFINDEX_HINT_RULE_EXACT
                     | KERNEL_TC_IFINDEX_HINT_RULE_ANY
+                    | KERNEL_TC_IFINDEX_HINT_TRANSPARENT
                     | KERNEL_TC_IFINDEX_HINT_RULE_ANY_ADDR << shift
                     | KERNEL_TC_IFINDEX_HINT_HAS_PARENT,
             ),
-            (5, KERNEL_TC_IFINDEX_HINT_RULE_ANY_ADDR | KERNEL_TC_IFINDEX_HINT_RULE_ANY_PORT),
+            (5, KERNEL_TC_IFINDEX_HINT_RULE_ANY_ADDR | KERNEL_TC_IFINDEX_HINT_RULE_ANY_PORT | KERNEL_TC_IFINDEX_HINT_TRANSPARENT),
             (7, (KERNEL_TC_IFINDEX_HINT_RULE_EXACT | KERNEL_TC_IFINDEX_HINT_RULE_ANY) << shift),
             (9, KERNEL_TC_IFINDEX_HINT_HAS_PARENT),
         ]);
@@ -238,9 +249,36 @@ mod tests {
         ];
         let hints = build_kernel_tc_ifindex_hints(&prepared, &BTreeMap::new()).unwrap();
         let want = BTreeMap::from([
-            (3, KERNEL_TC_IFINDEX_HINT_RULE_ANY | KERNEL_TC_IFINDEX_HINT_FULL_CONE | KERNEL_TC_IFINDEX_HINT_HAIRPIN),
-            (4, KERNEL_TC_IFINDEX_HINT_RULE_ANY | KERNEL_TC_IFINDEX_HINT_HAIRPIN),
-            (5, KERNEL_TC_IFINDEX_HINT_RULE_ANY),
+            (3, KERNEL_TC_IFINDEX_HINT_RULE_ANY | KERNEL_TC_IFINDEX_HINT_FRONT | KERNEL_TC_IFINDEX_HINT_FULL_CONE | KERNEL_TC_IFINDEX_HINT_HAIRPIN),
+            (4, KERNEL_TC_IFINDEX_HINT_RULE_ANY | KERNEL_TC_IFINDEX_HINT_FRONT | KERNEL_TC_IFINDEX_HINT_HAIRPIN),
+            (5, KERNEL_TC_IFINDEX_HINT_RULE_ANY | KERNEL_TC_IFINDEX_HINT_FRONT),
+        ]);
+        assert_eq!(hints.0, want);
+    }
+
+    /// Where a packet's flow entry can be, per interface: under the front
+    /// key (full NAT), under the key a transparent port forward names, or
+    /// both. A passthrough rule has no flows, and IPv6 rules mark neither.
+    #[test]
+    fn build_kernel_tc_ifindex_hints_marks_where_flows_are() {
+        let exact = KERNEL_TC_IFINDEX_HINT_RULE_EXACT;
+        let prepared = vec![
+            v4(1, 3, 0xc000_0201, 443, 0),
+            v4(2, 4, 0xc000_0201, 443, KERNEL_RULE_FLAG_FULL_NAT),
+            v4(3, 5, 0xc000_0201, 443, 0),
+            v4(4, 5, 0xc000_0201, 444, KERNEL_RULE_FLAG_FULL_NAT),
+            v4(5, 6, 0xc000_0201, 443, KERNEL_RULE_FLAG_PASSTHROUGH),
+            v6(6, 7, "2001:db8::10", 53),
+            v4(7, 8, 0xc000_0201, 443, crate::kernel_runtime_linux::KERNEL_RULE_FLAG_BRIDGE_L2),
+        ];
+        let hints = build_kernel_tc_ifindex_hints(&prepared, &BTreeMap::new()).unwrap();
+        let want = BTreeMap::from([
+            (3, exact | KERNEL_TC_IFINDEX_HINT_TRANSPARENT),
+            (4, exact | KERNEL_TC_IFINDEX_HINT_FRONT),
+            (5, exact | KERNEL_TC_IFINDEX_HINT_TRANSPARENT | KERNEL_TC_IFINDEX_HINT_FRONT),
+            (6, exact),
+            (7, exact << KERNEL_TC_IFINDEX_HINT_RULE_V6_SHIFT),
+            (8, exact | KERNEL_TC_IFINDEX_HINT_TRANSPARENT),
         ]);
         assert_eq!(hints.0, want);
     }
@@ -288,8 +326,11 @@ mod tests {
         let next = vec![v4(2, 4, 0, 0, KERNEL_RULE_FLAG_FULL_NAT | KERNEL_RULE_FLAG_EGRESS_NAT)];
         let mut written = KernelTCIfindexHintsWritten::default();
         widen_kernel_tc_ifindex_hints(&coll, &current, &next, &BTreeMap::from([(11, 4)]), &mut written).unwrap();
-        assert_eq!(hint(3), KERNEL_TC_IFINDEX_HINT_KNOWN | KERNEL_TC_IFINDEX_HINT_RULE_EXACT);
-        assert_eq!(hint(4), KERNEL_TC_IFINDEX_HINT_KNOWN | KERNEL_TC_IFINDEX_HINT_RULE_ANY | KERNEL_TC_IFINDEX_HINT_HAIRPIN);
+        assert_eq!(hint(3), KERNEL_TC_IFINDEX_HINT_KNOWN | KERNEL_TC_IFINDEX_HINT_RULE_EXACT | KERNEL_TC_IFINDEX_HINT_TRANSPARENT);
+        assert_eq!(
+            hint(4),
+            KERNEL_TC_IFINDEX_HINT_KNOWN | KERNEL_TC_IFINDEX_HINT_RULE_ANY | KERNEL_TC_IFINDEX_HINT_FRONT | KERNEL_TC_IFINDEX_HINT_HAIRPIN
+        );
         assert_eq!(hint(9), KERNEL_TC_IFINDEX_HINT_KNOWN | KERNEL_TC_IFINDEX_HINT_HAS_PARENT);
         assert_eq!(hint(11), KERNEL_TC_IFINDEX_HINT_KNOWN | KERNEL_TC_IFINDEX_HINT_HAS_PARENT);
         assert_eq!(hint(65535), KERNEL_TC_IFINDEX_HINT_KNOWN);
@@ -337,7 +378,7 @@ mod tests {
         }
 
         // Flow cache state, local networks, occupancy.
-        configure_kernel_tc_flow_cache(coll.maps.get(KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME), true).unwrap();
+        configure_kernel_tc_flow_cache(coll.maps.get(KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME), true, false).unwrap();
         let state: TcFlowCacheStateV4 = coll.maps[KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME].lookup(&0u32).unwrap();
         assert_eq!(state.enabled, 1);
         let nets = &coll.maps[crate::kernel_runtime_linux::KERNEL_LOCAL_NETS_MAP_NAME];

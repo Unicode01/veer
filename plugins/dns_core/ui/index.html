@@ -10,6 +10,9 @@
     .dns-form-grid > .dns-wide { grid-column: span 2; }
     .dns-form-grid > .dns-full { grid-column: 1 / -1; }
     .dns-form-grid > .dns-top { align-self: start; }
+    /* A list of lines beside a column of fields is as tall as the column. */
+    .dns-form-grid > .dns-fill { display: flex; flex-direction: column; align-self: stretch; }
+    .dns-form-grid > .dns-fill > textarea { flex: 1 1 auto; min-height: 120px; }
     .dns-check { display: flex; align-items: center; gap: 2px; min-height: 32px; }
     .dns-check label { display: inline-flex; align-items: center; gap: 8px; min-width: 0; color: var(--veer-text); font-size: var(--veer-fs-md); cursor: pointer; }
     .dns-field-label { display: flex; align-items: center; gap: 2px; min-width: 0; }
@@ -19,22 +22,56 @@
     .dns-page [hidden] { display: none !important; }
     /* Lookup results (a source with a long server or group) wrap instead of ending in an ellipsis. */
     .dns-lookup-stats .veer-stat { align-content: start; }
-    .dns-lookup-stats .veer-stat-value { white-space: normal; overflow-wrap: anywhere; }
+    .dns-lookup-stats .veer-stat-value, .dns-lookup-exit .veer-status { white-space: normal; overflow-wrap: anywhere; }
     .dns-editor { display: grid; gap: 16px; padding: 16px; border: 1px solid var(--veer-border); border-radius: var(--veer-radius); }
-    .dns-editor-actions { justify-content: flex-end; }
+    .dns-editor > div:empty { display: none; }
+    .dns-editor[inert] > .dns-form-grid, .dns-editor[inert] .dns-check { opacity: .6; }
+    /* An editor ends in one row: its switch on the left, its buttons on the right. */
+    .dns-editor-foot { justify-content: space-between; align-items: center; gap: 12px 16px; padding-top: 16px; border-top: 1px solid var(--veer-border); }
+    .dns-editor-foot > .dns-row-actions { margin-left: auto; }
     .dns-section-title { margin: 0; color: var(--veer-muted); font-size: var(--veer-fs-xs); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; overflow-wrap: anywhere; }
-    .dns-lookup-row { display: grid; grid-template-columns: minmax(0, 1fr) 140px auto; gap: 12px; align-items: end; }
+    /* A name keeps its letters: groups and interfaces tell upper from lower case. */
+    .dns-section-title.dns-named { text-transform: none; letter-spacing: 0; font-size: var(--veer-fs-sm); }
+    /* The servers of every group under the same columns. */
+    @media (min-width: 1000px) {
+      .dns-servers .veer-table { table-layout: fixed; }
+      .dns-servers .veer-table th:first-child { width: 40%; }
+    }
+    .dns-lookup-row { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr) 140px auto; gap: 12px; align-items: end; }
+    /* What following the VPN exits comes to, beside its switch: a pill, then a line per exit. */
+    .dns-follow-state { display: flex; flex-wrap: wrap; align-items: center; align-self: start; gap: 4px 12px; min-width: 0; padding-block: 5px; color: var(--veer-muted); font-size: var(--veer-fs-sm); }
+    .dns-follow-state > * { min-width: 0; overflow-wrap: anywhere; }
     .dns-row-actions { display: flex; gap: 8px; justify-content: flex-end; }
     .dns-error-text { color: var(--veer-danger); white-space: normal; overflow-wrap: anywhere; }
     .dns-head-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
-    .dns-server { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .dns-server { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+    .dns-server > .dns-error-text, .dns-log-below { flex-basis: 100%; }
+    .dns-log-below { color: var(--veer-muted); font-size: var(--veer-fs-sm); overflow-wrap: anywhere; }
+    .dns-log-row { display: grid; grid-template-columns: minmax(0, 1fr) 160px; gap: 12px; align-items: end; }
+    .dns-log-foot { align-items: center; }
     .dns-list-state { gap: 2px; white-space: normal; }
+    .dns-list-state > .veer-status { justify-self: start; }
+    @media (prefers-reduced-motion: no-preference) {
+      .dns-updating::before { animation: dns-updating 1.2s ease-in-out infinite; }
+      @keyframes dns-updating { 50% { opacity: .25; } }
+    }
+    .dns-file-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px; align-items: end; min-width: 0; }
+    .dns-file-row > progress { grid-column: 1 / -1; width: 100%; height: 6px; accent-color: var(--veer-live); }
     @media (max-width: 960px) {
       .dns-form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
+    /* The host's tables are cards here: a cell is narrower than the progress of a long list. */
+    @media (max-width: 679px) {
+      .dns-list-state > .veer-status { white-space: normal; }
+    }
     @media (max-width: 620px) {
-      .dns-form-grid, .dns-lookup-row { grid-template-columns: minmax(0, 1fr); }
+      .dns-form-grid, .dns-lookup-row, .dns-log-row { grid-template-columns: minmax(0, 1fr); }
       .dns-form-grid > .dns-wide { grid-column: auto; }
+      .dns-file-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .dns-file-row > label { grid-column: 1 / -1; }
+      .dns-more .veer-button { width: 100%; }
+      .dns-editor-foot > * { flex: 1 1 100%; }
+      .dns-editor-foot > .dns-row-actions > .veer-button { flex: 1 1 0; }
     }
   </style>
 </head>
@@ -102,6 +139,36 @@
           'listen.title': '监听',
           'listen.desc': '每个监听地址的 UDP 和 TCP socket。绑不上的地址每隔一段时间重试。',
           'listen.problems': '问题',
+          'reason.ruleGroupGone': '规则集 {{a}}：上游组 {{b}} 不存在，规则集没有生效',
+          'reason.ruleGroupEmpty': '规则集 {{a}}：上游组 {{b}} 里没有服务器，规则集没有生效',
+          'reason.listUnread': '规则集 {{a}}：保存的列表读不出来（{{b}}），正在重新下载',
+          'reason.groupInterface': '上游组 {{a}}：没有接口 {{b}}，它的查询都会失败',
+          'reason.noAddress': '{{a}}：接口还没有地址',
+          'reason.noInterface': '{{a}}：没有这个接口',
+          'reason.noListen': '没有设置监听接口',
+          'reason.noUpstream': '没有设置上游服务器，只能回答本地名称',
+          'reason.certExpired': '服务器的证书已过期，或者本机时间不对',
+          'reason.certEarly': '服务器的证书还没有生效，或者本机时间不对',
+          'reason.certIssuer': '服务器的证书不是本机信任的机构签发的',
+          'reason.certName': '服务器的证书属于另一个域名',
+          'reason.exitServer': 'VPN 出口 {{a}}：DNS 服务器 {{b}} 不能用',
+          'reason.exitNoServer': 'VPN 出口 {{a}}：没有 DNS 服务器，走它的终端解析不了域名',
+          'reason.exitNotApplied': 'VPN 出口 {{a}} 没有应用，走它的终端解析不了域名',
+          'reason.exitPort': '{{a}} 是 {{b}} 的端口：从查询里看不出终端接在哪个端口，所以它们的域名解析不跟随这条 VPN 规则',
+          'reason.exitsUnread': '读不到哪些终端走 VPN 出口：{{a}}',
+          'reason.exitsStale': '走 VPN 出口的终端名单没能更新，稍后重试',
+          'reason.settingsUnusable': '保存的设置不能用，继续使用上一次可用的设置：{{a}}',
+          'reason.settingsNotApplied': '设置没能应用，稍后重试：{{a}}',
+          'reason.neighbours': '读不到邻居表，按 MAC 识别不了终端：{{a}}',
+          'reason.hostList': '{{a}}：地址要写成列表',
+          'reason.hostAddress': '{{a}}：{{b}} 不是 IP 地址',
+          'reason.hostNoAddress': '{{a}}：没有填地址',
+          'reason.hostName': '{{a}}：不是有效的主机名',
+          'reason.certInvalid': '服务器的证书无效：{{a}}',
+          'reason.noCa': '本机没有 CA 证书，无法校验服务器：请安装 ca-certificates',
+          'reason.refused': '服务器拒绝了这个查询',
+          'reason.closed': '服务器断开了连接',
+          'reason.notAnswer': '服务器发来的不是这个查询的应答',
           'col.interface': '接口',
           'col.address': '地址',
           'col.port': '端口',
@@ -172,7 +239,14 @@
           'value.zero': 'zero（A 回 0.0.0.0，AAAA 回 ::）',
           'value.nxdomain': 'nxdomain（名字不存在）',
           'field.upstreamInterface': '出口接口（可空）',
-          'hint.interface': '填了出口接口时，这一组的上游查询（UDP 和 TCP）只从这个接口发出；接口不存在时这一组的查询失败。',
+          'hint.interface': '填了出口接口时，这一组的上游查询（UDP 和 TCP）只从这个接口发出；接口不存在时这一组的查询失败。点开可以选本机的接口和 VPN 出口，也可以直接写名字。',
+          'field.throughExit': '这些域名走 VPN 出口',
+          'help.throughExit': 'VPN Core 的直连规则集按地址放行，而境外网站有时也用国内的地址。勾选后，这一组解析出的地址不再直连，分流的设备访问它们时走出口。地址在 TTL 到期后再保留 1 小时，一直有连接就继续保留；同一地址上的其他网站在此期间也走出口。',
+          'value.throughExit': '走 VPN 出口',
+          'exits.waiting': 'VPN Core 没有在用直连规则集，不需要登记走出口的地址。',
+          'exits.unsupported': '当前 Veer 版本不能登记走出口的地址：这些域名用到国内地址时仍会直连。升级 Veer 后生效。',
+          'exits.failed': '走出口的地址没有登记成功：{{error}}',
+          'total.exitAddresses': '走出口的地址',
           'groups.title': '其他上游组',
           'groups.desc': '分流规则集把指定的域名交给这里的组，其余查询仍走上面的 default 组。',
           'groups.new': '添加上游组',
@@ -192,7 +266,7 @@
           'toast.groupDeleted': '已删除上游组 {{name}}。',
           'stats.group': '组 {{name}}',
           'rules.title': '规则集',
-          'rules.desc': '拦截、放行或分流一批域名。域名可以直接写，也可以订阅列表（hosts、AdBlock、dnsmasq 或纯域名格式）。放行压过拦截；分流取最长匹配的后缀。',
+          'rules.desc': '拦截、放行或分流一批域名。域名可以直接写，也可以来自列表：订阅一个地址，或者上传一个文件（hosts、AdBlock、dnsmasq、Clash、sing-box、geosite.dat 等格式，自动识别）。放行压过拦截；分流取最长匹配的后缀。',
           'rules.new': '添加规则集',
           'rules.edit': '编辑 {{name}}',
           'rules.domainsHint': 'example.com 包括它下面的所有名字；=host.example.com 只表示这一个名字。最多 2000 行。订阅列表大于 4 MiB 时，服务器要支持分段下载（Range）。',
@@ -203,32 +277,39 @@
           'field.upstreamGroup': '上游组',
           'field.domains': '域名（每行一个）',
           'field.url': '订阅地址（可空）',
+          'field.category': 'geosite 分类',
           'field.interval': '检查间隔（小时）',
-          'field.listInterface': '下载接口',
+          'field.listInterface': '下载接口（可空）',
           'col.action': '动作',
           'col.entries': '条目',
-          'col.list': '订阅',
+          'col.list': '列表',
           'col.hits': '命中',
-          'list.never': '尚未下载',
+          'list.never': '尚未读取',
           'list.ok': '{{count}} 条 · {{time}} 更新',
           'list.error': '失败：{{error}}',
           'list.next': '下次检查 {{time}}',
+          'list.skipped': '跳过 {{count}} 条',
+          'format.text': '文本',
           'action.addRule': '添加规则集',
           'action.refreshLists': '立即更新订阅',
           'action.update': '立即更新',
           'empty.rules': '还没有规则集。',
-          'error.domainsOrUrl': '请写域名或订阅地址。',
+          'error.domainsOrUrl': '请写域名、给一个列表，或者写明只对哪些终端。',
           'error.groupRequired': '请选择上游组。',
+          'error.groupMissing': '上游组 {{name}} 不在了，请选择另一个。',
+          'value.groupMissing': '{{name}}（组不在了）',
+          'value.groupGone': '未生效',
           'error.url': '订阅地址必须以 http:// 或 https:// 开头。',
+          'error.category': 'geosite 分类写成 cn 或 google@ads 这样，逗号分隔，最多 16 个。',
           'error.domainsMax': '最多 2000 个域名。',
           'error.ttlOrder': '最小 TTL 不能大于最大 TTL。',
           'error.maxInterfaces': '监听接口最多 16 个。',
           'error.maxServers': '单个上游组最多 4 台服务器。',
           'confirm.deleteRuleTitle': '删除规则集',
-          'confirm.deleteRuleMessage': '删除 {{name}} 后，它的域名和下载的列表都不再生效。',
+          'confirm.deleteRuleMessage': '删除 {{name}} 后，它的域名和列表都不再生效。',
           'toast.ruleSaved': '规则集已保存。',
           'toast.ruleDeleted': '已删除 {{name}}。',
-          'toast.refreshing': '已开始检查订阅，稍后刷新状态查看结果。',
+          'toast.refreshing': '已开始更新，进度在列表一栏显示。',
           'source.blocked': '已拦截',
           'unit.ms': '{{value}} ms',
           'help.interfaces': '逗号或空格分隔，最多 16 个。',
@@ -240,8 +321,9 @@
           'help.blockResponse': '被规则集拦截的名字怎么回答。',
           'help.groupKey': '小写字母、数字和 _ . -，以字母或数字开头；保存后不能修改。',
           'hint.groupKeyFixed': '组名保存后不能修改；要换名字，请新建一个组再删除这个组。',
-          'help.url': '订阅 hosts、AdBlock、dnsmasq 或纯域名格式的列表，按检查间隔重新下载。',
-          'help.listInterface': '订阅列表从这个接口下载；留空由路由表决定。',
+          'help.url': '按检查间隔重新下载，格式自动识别：hosts、AdBlock、dnsmasq、纯域名，Clash / Mihomo / Surge / Quantumult X 的文本或 YAML 规则，v2fly 域名列表，sing-box 的 .srs 和 .json，Mihomo 的 .mrs，V2Ray 的 geosite.dat。只取域名和域名后缀；关键字、正则和 IP 规则跳过。',
+          'help.category': '只用于 geosite.dat：写要用的分类，逗号分隔，最多 16 个，例如 cn 或 geolocation-!cn。google@ads 只取其中带 ads 标记的域名。其他格式不看这一项。',
+          'help.listInterface': '列表从这个接口下载。点开可以选本机的接口和 VPN 出口，也可以直接写名字；留空由路由表决定。',
           'hint.noGroups': '还没有其他上游组：先在"其他上游组"里添加一个，才能分流。',
           'status.unsaved': '未保存',
           'value.new': '新条目',
@@ -249,7 +331,135 @@
           'confirm.discardMessage': '{{name}} 有未保存的修改，切换或重新加载会丢弃它们。',
           'action.discard': '放弃修改',
           'action.keepEditing': '继续编辑',
-          'confirm.deleteGroupUsed': '规则集 {{rules}} 正把域名分流到 {{name}}；删除后这些规则集不再生效。'
+          'confirm.deleteGroupUsed': '规则集 {{rules}} 正把域名分流到 {{name}}；删除后这些规则集不再生效。',
+          'field.listSource': '列表来源',
+          'value.url': '订阅地址',
+          'value.file': '上传的文件',
+          'field.file': '列表文件',
+          'help.file': '上传到本机的列表，格式和订阅一样自动识别：文本、YAML、JSON 和 geosite.dat 最大 64 MiB，.srs 和 .mrs 最大 8 MiB，最多保存 16 个文件。用同一个名字再上传就是替换，正在用它的规则集会自动重新读取。',
+          'value.noFile': '还没有上传的文件',
+          'value.fileMissing': '{{name}}（文件不在了）',
+          'action.upload': '上传文件',
+          'action.deleteFile': '删除文件',
+          'action.category': '填写 geosite 分类',
+          'status.uploading': '上传中',
+          'confirm.replaceFileTitle': '替换文件',
+          'confirm.replaceFileMessage': '已有文件 {{name}}，上传后替换它；正在用它的规则集会重新读取。',
+          'action.replace': '替换',
+          'confirm.deleteFileTitle': '删除文件',
+          'confirm.deleteFileMessage': '从本机删除上传的文件 {{name}}，此操作不能撤销。',
+          'toast.fileUploaded': '已上传 {{name}}，保存规则集后生效。',
+          'toast.fileReplaced': '已替换 {{name}}。',
+          'toast.fileDeleted': '已删除文件 {{name}}。',
+          'hint.fileInUse': '规则集 {{rules}} 正在用这个文件。',
+          'hint.filesUnsupported': '当前 Veer 版本不支持上传文件。',
+          'error.fileRequired': '请上传或选择一个列表文件。',
+          'error.fileName': '文件名里没有可用的字符，请改名后再上传。',
+          'error.fileSize': '文件超过 {{max}}，不能上传。',
+          'field.proxy': '下载代理（可空）',
+          'help.proxy': '列表经过这个代理下载，写成 http://主机:端口 或 socks5://主机:端口；域名由代理解析。',
+          'field.proxyUser': '代理用户名（可空）',
+          'field.proxyPassword': '代理密码（可空）',
+          'hint.passwordSaved': '已保存，留空不修改',
+          'error.proxy': '下载代理写成 http://主机:端口 或 socks5://主机:端口，用户名和密码单独填。',
+          'error.proxyUser': '填了代理密码就要填用户名。',
+          'choice.exit': 'VPN 出口 {{name}}',
+          'choice.down': '未启用',
+          'list.updating': '更新中…',
+          'list.updatingBytes': '更新中… {{done}}',
+          'list.updatingOf': '更新中… {{done}} / {{total}}',
+          'list.waiting': '等待更新',
+          'field.staleSeconds': '过期后仍可用（秒）',
+          'help.staleSeconds': '应答过期后的这段时间里，先用旧应答回答（TTL 5 秒），同时向上游要新的；上游断了，访问过的名字也还能用。0 = 关闭。',
+          'field.prefetch': '提前更新常用应答',
+          'help.prefetch': '一条应答在有效期内用过至少两次，快过期时再被问到，就提前向上游更新。没人再问的名字不会更新。',
+          'help.servers': '普通 DNS 写 IP 或 IP:端口。加密 DNS 写 tls://主机（DoT，默认端口 853）或 https://主机/dns-query（DoH，默认端口 443），主机可以是域名或 IP。',
+          'field.bootstrap': '引导服务器（可空）',
+          'help.bootstrap': '加密 DNS 或它的代理写成域名时，用这些普通 DNS 服务器查它的地址，写 IP 或 IP:端口。留空时依次用本组的普通 DNS 服务器、default 组的，最后是 1.1.1.1、8.8.8.8 和 223.5.5.5。',
+          'field.upstreamProxy': '上游代理（可空）',
+          'help.upstreamProxy': '到加密 DNS 服务器的连接走这个代理，写成 http://主机:端口 或 socks5://主机:端口；服务器的域名由代理解析。普通 DNS 服务器不能走代理。',
+          'error.upstreamProxy': '上游代理写成 http://主机:端口 或 socks5://主机:端口，用户名和密码单独填。',
+          'error.proxyPlain': '代理只能用于 tls:// 和 https:// 服务器，{{server}} 不是。',
+          'error.maxBootstrap': '引导服务器最多 4 台。',
+          'value.viaProxy': '经代理',
+          'total.stale': '过期应答',
+          'total.refreshes': '后台更新',
+          'total.connections': '加密连接',
+          'source.stale': '过期缓存',
+          'log.title': '查询日志',
+          'log.desc': '最近 {{capacity}} 条客户端查询：谁问了什么、由哪一步回答。只保存在内存里，不写磁盘；关闭日志、停用或重启服务后清空。',
+          'log.off': '日志已关闭。开启后这里显示各设备最近的查询。',
+          'log.none': '还没有查询。',
+          'log.noMatch': '没有符合条件的查询。',
+          'log.total': '共 {{total}} 条，最多保留 {{capacity}} 条',
+          'field.logSearch': '搜索',
+          'field.logResult': '结果',
+          'hint.logSearch': '域名、客户端 IP 或规则集',
+          'log.result.all': '全部',
+          'log.result.blocked': '已拦截',
+          'log.result.upstream': '上游',
+          'log.result.cache': '缓存',
+          'log.result.hosts': '本地名称',
+          'log.result.failed': '失败',
+          'action.logOn': '开启日志',
+          'action.logOff': '关闭日志',
+          'action.logClear': '清空日志',
+          'action.logRefresh': '刷新日志',
+          'action.logMore': '更早的查询',
+          'action.allowName': '放行',
+          'action.blockName': '拦截',
+          'col.time': '时间',
+          'col.client': '客户端',
+          'col.query': '域名',
+          'col.result': '结果',
+          'col.upstream': '上游',
+          'col.elapsed': '耗时',
+          'unit.instant': '< 0.1 ms',
+          'log.exitKept': '已登记 VPN 出口',
+          'log.exitPartly': '登记了 {{kept}} / {{count}} 个地址',
+          'log.exitMissed': '未登记 VPN 出口',
+          'quick.allow': '快速放行',
+          'quick.block': '快速拦截',
+          'hint.quick': '把 {{name}} 和它下面的名字加入规则集「{{rule}}」',
+          'toast.quickAllow': '已放行 {{name}}。',
+          'toast.quickBlock': '已拦截 {{name}}。',
+          'toast.quickCovered': '已加入拦截，但规则集「{{rule}}」放行了 {{name}}，放行优先。',
+          'toast.quickCoveredFor': '已加入拦截，但规则集「{{rule}}」对它的终端放行了 {{name}}，放行优先。',
+          'toast.logOn': '查询日志已开启。',
+          'toast.logOff': '查询日志已关闭并清空。',
+          'toast.logCleared': '查询日志已清空。',
+          'error.quickEditing': '规则集「{{name}}」正在编辑，请先保存或取消。',
+          'error.quickDisabled': '规则集「{{name}}」已停用，请先启用。',
+          'error.rulesFull': '规则集已有 32 个，不能再添加。',
+          'lookup.exit': 'VPN 出口',
+          'exit.kept': '已登记 {{count}} 个地址',
+          'exit.partly': '只登记了 {{kept}} / {{count}} 个地址',
+          'exit.none': '应答里没有地址',
+          'exit.notNeeded': '不需要登记',
+          'exit.missed': '没有登记',
+          'exit.gone': '登记表满了会先删掉最早到期的地址。清空缓存后再解析一次，会重新登记。',
+          'field.followExits': '跟随终端的 VPN 出口',
+          'help.followExits': 'VPN Core 把终端分流到某个出口后，这个终端问本机的域名也改由该出口的 DNS 服务器解析，查询从出口发出。本地名称、拦截和分流规则集仍然优先。出口没有生效时，它的终端解析失败，不会改走默认线路。',
+          'follow.waiting': '等待 VPN Core',
+          'follow.waitingHint': 'VPN Core 没有运行，或者版本低于 0.24.0。',
+          'follow.unread': '读不到 VPN Core 的分流',
+          'follow.unreadHint': '还不知道哪些终端走 VPN 出口，所以只回答本地名称和规则集指定的域名。会自动重试。',
+          'follow.idle': '没有要跟随的终端',
+          'follow.idleHint': 'VPN Core 没有把本机监听接口上的终端分流到出口。',
+          'follow.active': '跟随中',
+          'follow.exit': '{{name}}：DNS {{servers}}（{{count}} 条终端规则）',
+          'follow.exitDown': '{{name}}：出口没有生效，它的终端暂时解析失败（{{count}} 条终端规则）',
+          'follow.exitNoServer': '{{name}}：没有可用的 DNS 服务器，它的终端解析失败（{{count}} 条终端规则）',
+          'empty.exitServers': '出口没有生效或没有 DNS 服务器，它的终端解析失败。',
+          'field.clients': '只对这些终端（每行一个，可空）',
+          'help.clients': 'IP、网段或 MAC，最多 64 个；留空对所有终端生效。填了终端而域名和列表都留空时，对这些终端的所有域名生效。只写 IPv4 地址的终端用 IPv6 来问时也认得出。MAC 只能认出直接接在监听接口上的设备。',
+          'error.client': '{{value}} 不是 IP、网段或 MAC 地址。',
+          'error.maxClients': '一个规则集最多写 64 个终端。',
+          'value.allNames': '所有域名',
+          'value.moreClients': '{{clients}} 等 {{count}} 个',
+          'field.lookupClient': '终端 IP（可空）',
+          'help.lookupClient': '按这个终端的规则集和 VPN 出口来解析；留空则按没有单独规则的终端来解析。',
+          'exit.keptHint': '这个名字属于走 VPN 出口的上游组，分流的设备访问这些地址时走出口。'
         },
         'en-US': {
           'status.idle': 'Idle',
@@ -303,6 +513,36 @@
           'listen.title': 'Listening',
           'listen.desc': 'A UDP and a TCP socket on every listening address. An address that cannot be bound is tried again.',
           'listen.problems': 'Problems',
+          'reason.ruleGroupGone': 'Rule set {{a}}: upstream group {{b}} does not exist, so it is not used',
+          'reason.ruleGroupEmpty': 'Rule set {{a}}: upstream group {{b}} has no servers, so it is not used',
+          'reason.listUnread': 'Rule set {{a}}: the stored list could not be read ({{b}}). It is fetched again',
+          'reason.groupInterface': 'Upstream group {{a}}: there is no interface {{b}}, so its queries fail',
+          'reason.noAddress': '{{a}}: the interface has no address yet',
+          'reason.noInterface': '{{a}}: no such interface',
+          'reason.noListen': 'No listen interface is set',
+          'reason.noUpstream': 'No upstream server is set: only local names are answered',
+          'reason.certExpired': 'The server\'s certificate has expired, or this host\'s clock is wrong',
+          'reason.certEarly': 'The server\'s certificate is not valid yet, or this host\'s clock is wrong',
+          'reason.certIssuer': 'The server\'s certificate is not from a CA this host trusts',
+          'reason.certName': 'The server\'s certificate is for another name',
+          'reason.exitServer': 'VPN exit {{a}}: the DNS server {{b}} cannot be used',
+          'reason.exitNoServer': 'VPN exit {{a}}: it has no DNS server, so its clients\' names are not resolved',
+          'reason.exitNotApplied': 'VPN exit {{a}} is not applied, so its clients\' names are not resolved',
+          'reason.exitPort': '{{a}} is a port of {{b}}: queries do not show which clients are on it, so their names do not follow the VPN rule for it',
+          'reason.exitsUnread': 'Which clients use a VPN exit cannot be read: {{a}}',
+          'reason.exitsStale': 'The list of clients that use a VPN exit could not be brought up to date. It is tried again soon',
+          'reason.settingsUnusable': 'The saved settings cannot be used, so the last ones that could stay in force: {{a}}',
+          'reason.settingsNotApplied': 'The settings could not be applied. This is tried again soon: {{a}}',
+          'reason.neighbours': 'The neighbour table cannot be read, so clients are not known by their MAC address: {{a}}',
+          'reason.hostList': '{{a}}: the addresses must be a list',
+          'reason.hostAddress': '{{a}}: {{b}} is not an IP address',
+          'reason.hostNoAddress': '{{a}}: no address',
+          'reason.hostName': '{{a}}: not a valid host name',
+          'reason.certInvalid': 'The server\'s certificate is not valid: {{a}}',
+          'reason.noCa': 'This host has no CA certificates to check the server with: install ca-certificates',
+          'reason.refused': 'The server refused the question',
+          'reason.closed': 'The server closed the connection',
+          'reason.notAnswer': 'The server sent something that is not the answer',
           'col.interface': 'Interface',
           'col.address': 'Address',
           'col.port': 'Port',
@@ -373,7 +613,14 @@
           'value.zero': 'zero (A gets 0.0.0.0, AAAA gets ::)',
           'value.nxdomain': 'nxdomain (no such name)',
           'field.upstreamInterface': 'Interface (optional)',
-          'hint.interface': 'With an interface, the group\'s upstream queries (UDP and TCP) leave through that interface only; while it does not exist, the group\'s queries fail.',
+          'hint.interface': 'With an interface, the group\'s upstream queries (UDP and TCP) leave through that interface only; while it does not exist, the group\'s queries fail. The field offers this host\'s interfaces and VPN exits, and takes any other name.',
+          'field.throughExit': 'These names use the VPN exit',
+          'help.throughExit': 'VPN Core\'s direct rule sets go by address, and sites abroad sometimes use addresses inside the country. With this on, the addresses this group resolves are no longer reached directly: steered devices go through their exit. An address stays for an hour after its TTL, and longer while it is in use; other sites on the same address use the exit meanwhile.',
+          'value.throughExit': 'VPN exit',
+          'exits.waiting': 'VPN Core uses no direct rule set, so there is nothing to send back through an exit.',
+          'exits.unsupported': 'This Veer version cannot send single addresses back through an exit: these names still go direct when they use an address inside the country. Upgrade Veer to use it.',
+          'exits.failed': 'Addresses for the VPN exit could not be stored: {{error}}',
+          'total.exitAddresses': 'Exit Addresses',
           'groups.title': 'Other Upstream Groups',
           'groups.desc': 'Forward rule sets send their domains to these groups; every other query still goes to the default group above.',
           'groups.new': 'New Upstream Group',
@@ -393,7 +640,7 @@
           'toast.groupDeleted': 'Deleted group {{name}}.',
           'stats.group': 'Group {{name}}',
           'rules.title': 'Rule Sets',
-          'rules.desc': 'Block, allow or forward a set of domains, written here or from a subscribed list (hosts, AdBlock, dnsmasq or plain domains). Allow beats block; forwarding follows the longest matching suffix.',
+          'rules.desc': 'Block, allow or forward a set of domains, written here or from a list: a subscribed URL or an uploaded file (hosts, AdBlock, dnsmasq, Clash, sing-box, geosite.dat and others; the format is recognized). Allow beats block; forwarding follows the longest matching suffix.',
           'rules.new': 'New Rule Set',
           'rules.edit': 'Edit {{name}}',
           'rules.domainsHint': 'example.com covers every name under it; =host.example.com is that one name only. At most 2000 lines. A subscribed list over 4 MiB needs a server that supports ranged downloads (Range).',
@@ -404,32 +651,39 @@
           'field.upstreamGroup': 'Upstream Group',
           'field.domains': 'Domains (one per line)',
           'field.url': 'Subscription URL (optional)',
+          'field.category': 'Geosite Categories',
           'field.interval': 'Check Every (hours)',
-          'field.listInterface': 'Download Interface',
+          'field.listInterface': 'Download Interface (optional)',
           'col.action': 'Action',
           'col.entries': 'Entries',
-          'col.list': 'Subscription',
+          'col.list': 'List',
           'col.hits': 'Hits',
-          'list.never': 'Not fetched yet',
+          'list.never': 'Not read yet',
           'list.ok': '{{count}} entries · updated {{time}}',
           'list.error': 'Failed: {{error}}',
           'list.next': 'Next check {{time}}',
+          'list.skipped': '{{count}} skipped',
+          'format.text': 'Text',
           'action.addRule': 'Add Rule Set',
           'action.refreshLists': 'Update Lists Now',
           'action.update': 'Update Now',
           'empty.rules': 'No rule sets yet.',
-          'error.domainsOrUrl': 'Enter domains or a subscription URL.',
+          'error.domainsOrUrl': 'Enter domains, give a list, or name the clients it is for.',
           'error.groupRequired': 'Choose an upstream group.',
+          'error.groupMissing': 'The upstream group {{name}} is missing; choose another one.',
+          'value.groupGone': 'Not in effect',
+          'value.groupMissing': '{{name}} (missing)',
           'error.url': 'The subscription URL must start with http:// or https://.',
+          'error.category': 'Write geosite categories like cn or google@ads, separated by commas, at most 16.',
           'error.domainsMax': 'At most 2000 domains.',
           'error.ttlOrder': 'Minimum TTL must not be larger than maximum TTL.',
           'error.maxInterfaces': 'At most 16 listen interfaces are allowed.',
           'error.maxServers': 'At most 4 servers are allowed in one upstream group.',
           'confirm.deleteRuleTitle': 'Delete rule set?',
-          'confirm.deleteRuleMessage': 'After {{name}} is deleted, its domains and its downloaded list no longer apply.',
+          'confirm.deleteRuleMessage': 'After {{name}} is deleted, its domains and its list no longer apply.',
           'toast.ruleSaved': 'Rule set saved.',
           'toast.ruleDeleted': 'Deleted {{name}}.',
-          'toast.refreshing': 'The lists are being checked; refresh the status for the result.',
+          'toast.refreshing': 'The update has started; the List column shows how far it is.',
           'source.blocked': 'Blocked',
           'unit.ms': '{{value}} ms',
           'help.interfaces': 'Separated by commas or spaces, at most 16.',
@@ -441,8 +695,9 @@
           'help.blockResponse': 'How a name blocked by a rule set is answered.',
           'help.groupKey': 'Lowercase letters, digits and _ . -, starting with a letter or digit; it cannot change once saved.',
           'hint.groupKeyFixed': 'A group key cannot change once saved; to rename, add a new group and delete this one.',
-          'help.url': 'A list in hosts, AdBlock, dnsmasq or plain domain format, fetched again at every check.',
-          'help.listInterface': 'The list is downloaded over this interface; empty leaves the choice to the routing table.',
+          'help.url': 'Fetched again at every check; the format is recognized: hosts, AdBlock, dnsmasq, plain domains, Clash / Mihomo / Surge / Quantumult X rules as text or YAML, v2fly domain lists, .srs and .json of sing-box, .mrs of Mihomo, geosite.dat of V2Ray. Only names and suffixes are used; keywords, patterns and IP rules are skipped.',
+          'help.category': 'For a geosite.dat only: the categories to use, separated by commas, at most 16, such as cn or geolocation-!cn. google@ads takes only the domains marked ads. Other formats ignore this field.',
+          'help.listInterface': 'The list is downloaded over this interface. The field offers this host\'s interfaces and VPN exits, and takes any other name; empty leaves the choice to the routing table.',
           'hint.noGroups': 'There is no other upstream group yet: add one under Other Upstream Groups to forward to it.',
           'status.unsaved': 'Unsaved',
           'value.new': 'The new entry',
@@ -450,19 +705,162 @@
           'confirm.discardMessage': '{{name}} has unsaved changes. Switching or reloading discards them.',
           'action.discard': 'Discard',
           'action.keepEditing': 'Keep Editing',
-          'confirm.deleteGroupUsed': 'Rule sets {{rules}} forward their domains to {{name}}; after it is deleted they stop working.'
+          'confirm.deleteGroupUsed': 'Rule sets {{rules}} forward their domains to {{name}}; after it is deleted they stop working.',
+          'field.listSource': 'List From',
+          'value.url': 'Subscription URL',
+          'value.file': 'Uploaded file',
+          'field.file': 'List File',
+          'help.file': 'A list uploaded to this host; its format is recognized as for a subscription. Text, YAML, JSON and geosite.dat may be 64 MiB, .srs and .mrs 8 MiB; 16 files are kept. Uploading a file under the same name replaces it, and the rule sets that use it read it again.',
+          'value.noFile': 'No uploaded files yet',
+          'value.fileMissing': '{{name}} (missing)',
+          'action.upload': 'Upload File',
+          'action.deleteFile': 'Delete File',
+          'action.category': 'Set Geosite Categories',
+          'status.uploading': 'Uploading',
+          'confirm.replaceFileTitle': 'Replace file?',
+          'confirm.replaceFileMessage': '{{name}} exists already. The upload replaces it, and the rule sets that use it read it again.',
+          'action.replace': 'Replace',
+          'confirm.deleteFileTitle': 'Delete file?',
+          'confirm.deleteFileMessage': 'Deletes the uploaded file {{name}} from this host. This cannot be undone.',
+          'toast.fileUploaded': 'Uploaded {{name}}; save the rule set to use it.',
+          'toast.fileReplaced': 'Replaced {{name}}.',
+          'toast.fileDeleted': 'Deleted the file {{name}}.',
+          'hint.fileInUse': 'In use by rule set {{rules}}.',
+          'hint.filesUnsupported': 'This Veer version cannot take file uploads.',
+          'error.fileRequired': 'Upload or choose a list file.',
+          'error.fileName': 'The file name has no usable characters; rename the file and upload it again.',
+          'error.fileSize': 'The file is larger than {{max}} and cannot be uploaded.',
+          'field.proxy': 'Download Proxy (optional)',
+          'help.proxy': 'The list is downloaded through this proxy, written as http://host:port or socks5://host:port; the proxy looks the names up.',
+          'field.proxyUser': 'Proxy User (optional)',
+          'field.proxyPassword': 'Proxy Password (optional)',
+          'hint.passwordSaved': 'Saved; leave empty to keep',
+          'error.proxy': 'Write the download proxy as http://host:port or socks5://host:port; its user name and password have fields of their own.',
+          'error.proxyUser': 'A proxy password needs a user name.',
+          'choice.exit': 'VPN exit {{name}}',
+          'choice.down': 'down',
+          'list.updating': 'Updating…',
+          'list.updatingBytes': 'Updating… {{done}}',
+          'list.updatingOf': 'Updating… {{done}} / {{total}}',
+          'list.waiting': 'Waiting to update',
+          'field.staleSeconds': 'Usable After Expiry (s)',
+          'help.staleSeconds': 'For this long after an answer has expired it is still given at once (TTL 5 s) while a new one is asked for; names in use keep working when the upstream is down. 0 = off.',
+          'field.prefetch': 'Refresh Answers in Use Early',
+          'help.prefetch': 'An answer that was used at least twice is asked for anew when a query finds it close to its expiry. Names nobody asks for any more are left alone.',
+          'help.servers': 'Plain DNS: an IP address or address:port. Encrypted DNS: tls://host (DoT, port 853) or https://host/dns-query (DoH, port 443), where the host is a name or an IP address.',
+          'field.bootstrap': 'Bootstrap Servers (optional)',
+          'help.bootstrap': 'The plain DNS servers that look up an encrypted server or its proxy given by name: IP addresses or address:port. When empty: the plain servers of this group, then those of the default group, then 1.1.1.1, 8.8.8.8 and 223.5.5.5.',
+          'field.upstreamProxy': 'Upstream Proxy (optional)',
+          'help.upstreamProxy': 'Connections to encrypted servers go through this proxy, written as http://host:port or socks5://host:port; the proxy looks the servers\' names up. Plain DNS servers cannot use a proxy.',
+          'error.upstreamProxy': 'Write the upstream proxy as http://host:port or socks5://host:port; its user name and password have fields of their own.',
+          'error.proxyPlain': 'A proxy carries only tls:// and https:// servers, and {{server}} is neither.',
+          'error.maxBootstrap': 'At most 4 bootstrap servers.',
+          'value.viaProxy': 'Proxy',
+          'total.stale': 'Stale Answers',
+          'total.refreshes': 'Refreshed',
+          'total.connections': 'Encrypted Connections',
+          'source.stale': 'Stale Cache',
+          'log.title': 'Query Log',
+          'log.desc': 'The last {{capacity}} client queries: who asked for what, and which step answered. Kept in memory only, never written to disk; emptied when the log is turned off and when the service stops.',
+          'log.off': 'The log is off. Turn it on to see what the devices look up.',
+          'log.none': 'No queries yet.',
+          'log.noMatch': 'No query matches.',
+          'log.total': '{{total}} queries, {{capacity}} at most',
+          'field.logSearch': 'Search',
+          'field.logResult': 'Result',
+          'hint.logSearch': 'Domain, client IP or rule set',
+          'log.result.all': 'All',
+          'log.result.blocked': 'Blocked',
+          'log.result.upstream': 'Upstream',
+          'log.result.cache': 'Cache',
+          'log.result.hosts': 'Local Name',
+          'log.result.failed': 'Failed',
+          'action.logOn': 'Turn Log On',
+          'action.logOff': 'Turn Log Off',
+          'action.logClear': 'Clear Log',
+          'action.logRefresh': 'Refresh Log',
+          'action.logMore': 'Earlier Queries',
+          'action.allowName': 'Allow',
+          'action.blockName': 'Block',
+          'col.time': 'Time',
+          'col.client': 'Client',
+          'col.query': 'Domain',
+          'col.result': 'Result',
+          'col.upstream': 'Upstream',
+          'col.elapsed': 'Elapsed',
+          'unit.instant': '< 0.1 ms',
+          'log.exitKept': 'VPN Exit Registered',
+          'log.exitPartly': '{{kept}} of {{count}} Registered',
+          'log.exitMissed': 'VPN Exit Not Registered',
+          'quick.allow': 'Quick Allow',
+          'quick.block': 'Quick Block',
+          'hint.quick': 'Add {{name}} and the names below it to the rule set "{{rule}}"',
+          'toast.quickAllow': '{{name}} is allowed.',
+          'toast.quickBlock': '{{name}} is blocked.',
+          'toast.quickCovered': 'Added, but the rule set "{{rule}}" allows {{name}}, and allow wins.',
+          'toast.quickCoveredFor': 'Added, but the rule set "{{rule}}" allows {{name}} for its clients, and allow wins.',
+          'toast.logOn': 'The query log is on.',
+          'toast.logOff': 'The query log is off and empty.',
+          'toast.logCleared': 'The query log is empty.',
+          'error.quickEditing': 'The rule set "{{name}}" is being edited; save or cancel that first.',
+          'error.quickDisabled': 'The rule set "{{name}}" is disabled; enable it first.',
+          'error.rulesFull': 'There are 32 rule sets already.',
+          'lookup.exit': 'VPN Exit',
+          'exit.kept': '{{count}} addresses registered',
+          'exit.partly': '{{kept}} of {{count}} addresses registered',
+          'exit.none': 'No addresses in the answer',
+          'exit.notNeeded': 'Not needed',
+          'exit.missed': 'Not registered',
+          'exit.gone': 'A full table drops the addresses that end first. Flush the cache and look the name up again to register them anew.',
+          'field.followExits': 'Follow the VPN exit of a client',
+          'help.followExits': 'Once VPN Core steers a client into an exit, the names that client asks this server for are resolved by the DNS servers of that exit, through the exit. Local names and the rule sets still come first. While an exit is not applied, names fail for its clients instead of taking the default uplink.',
+          'follow.waiting': 'Waiting for VPN Core',
+          'follow.waitingHint': 'VPN Core is not running, or is older than 0.24.0.',
+          'follow.unread': 'VPN Core cannot be read',
+          'follow.unreadHint': 'It is not known yet which clients use a VPN exit, so only local names and those of the rule sets are answered. It is tried again by itself.',
+          'follow.idle': 'No client to follow',
+          'follow.idleHint': 'VPN Core steers no client on the listen interfaces into an exit.',
+          'follow.active': 'Following',
+          'follow.exit': '{{name}}: DNS {{servers}} (client rules: {{count}})',
+          'follow.exitDown': '{{name}}: the exit is not applied, so names fail for its clients (client rules: {{count}})',
+          'follow.exitNoServer': '{{name}}: no usable DNS server, so names fail for its clients (client rules: {{count}})',
+          'empty.exitServers': 'The exit is not applied or has no DNS server: names fail for its clients.',
+          'field.clients': 'Only for these clients (one per line, optional)',
+          'help.clients': 'IP addresses, networks or MAC addresses, at most 64; empty is for every client. With clients but no domains and no list, the rule set is for every name of these clients. A client given by its IPv4 address is also known when it asks over IPv6. A MAC address is known only for devices attached to a listen interface directly.',
+          'error.client': '{{value}} is not an IP address, a network or a MAC address.',
+          'error.maxClients': 'A rule set takes at most 64 clients.',
+          'value.allNames': 'All names',
+          'value.moreClients': '{{clients}} and more, {{count}} in all',
+          'field.lookupClient': 'Client IP (optional)',
+          'help.lookupClient': 'Resolves with the rule sets and the VPN exit of this client; empty resolves as for a client without any of its own.',
+          'exit.keptHint': 'The name belongs to an upstream group that uses the VPN exit: steered devices reach these addresses through their exit.'
         }
       };
 
       // What the plugin uses when a record or a field is missing
       // (plugins/dns_core/src/config.rs).
       const RECORD_KEY = 'default';
-      const SETTINGS_DEFAULTS = { enabled: false, listen_interfaces: [], port: 53, cache_entries: 10000, min_ttl: 0, max_ttl: 86400, negative_max_ttl: 600, local_ttl: 60, block_response: 'zero' };
-      const UPSTREAM_DEFAULTS = { servers: [], strategy: 'race', timeout_ms: 2000, interface: '' };
-      const RULE_DEFAULTS = { action: 'block', domains: [], url: '', interval_hours: 24, interface: '' };
+      const SETTINGS_DEFAULTS = { enabled: false, listen_interfaces: [], port: 53, cache_entries: 10000, min_ttl: 0, max_ttl: 86400, negative_max_ttl: 600, local_ttl: 60, block_response: 'zero', stale_seconds: 0, prefetch: false, query_log: false, follow_exits: false };
+      const UPSTREAM_DEFAULTS = { servers: [], strategy: 'race', timeout_ms: 2000, interface: '', through_exit: false, bootstrap: [], proxy: '', proxy_username: '' };
+      const RULE_DEFAULTS = { action: 'block', clients: [], domains: [], url: '', file: '', category: '', interval_hours: 24, interface: '', proxy: '', proxy_username: '' };
       const MAX_DOMAINS = 2000;
+      const MAX_CLIENTS = 64;
+      // The upstream group of a VPN exit is named like this by the server.
+      const EXIT_GROUP = 'vpn:';
+      const MAX_CATEGORIES = 16;
+      const MAX_RULE_SETS = 32;
+      const LOG_CAPACITY = 1000;
+      const LOG_PAGE = 50;
+      const LOG_RESULTS = ['all', 'blocked', 'upstream', 'cache', 'hosts', 'failed'];
+      const SOURCE_TONES = { blocked: 'warn', failed: 'error', upstream: 'live' };
       const LOOKUP_TYPES = ['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'PTR', 'HTTPS'];
       const STATUS_REFRESH_MS = 5000;
+      // While a list is being read, its progress is shown about as it moves.
+      const UPDATING_REFRESH_MS = 1000;
+      const FILE_AREA = 'rulesets';
+      const INTERFACE_LIST = 'dns-interfaces';
+      const PROXY_LIST = 'dns-proxies';
+      const REDACTED = '__redacted__';
 
       const textBindings = [];
       const attrBindings = [];
@@ -478,17 +876,31 @@
       let ruleError = '';
       let view = null;
       let viewError = '';
-      let rulesShape = '';
-      const ruleLive = new Map();
       let statusInFlight = false;
+      let updatingTimer = 0;
+      let interfaceChoices = [];
+      let listFiles = [];
+      let uploading = null;
+      // The category field was opened by hand or had something in it; and
+      // whether the host keeps a proxy password for the edited rule set.
+      let categoryOpen = false;
+      let passwordSaved = false;
       let editing = null;
       let editorError = '';
       let lookupResult = null;
       let lookupError = '';
+      // The query log as far as it was read, newest first; read when asked
+      // for, so that no row moves away under the pointer.
+      let logPage = null;
+      let logError = '';
+      let logAsked = 0;
+      let logTimer = 0;
       let pendingButton = null;
       let pendingLabel = '';
       // Edits not saved yet, per form: a reload or another record asks first.
       const dirty = { settings: false, upstreams: false, host: false, group: false, rule: false };
+      // Counts every edit, so that a save knows whether the form changed meanwhile.
+      const edits = { settings: 0, upstreams: 0, host: 0, group: 0, rule: 0 };
       const dirtyPills = {};
       const tipBindings = [];
       let labelSeq = 0;
@@ -525,7 +937,7 @@
         keys = [].concat(keys);
         const el = F.tip ? F.tip('') : F.h('span', { className: 'veer-tip', text: '?' });
         const attr = F.tip ? 'aria-label' : 'title';
-        const apply = function () { el.setAttribute(attr, keys.map(function (key) { return T(key); }).join(' ')); };
+        const apply = function () { el.setAttribute(attr, keys.map(function (key) { return T(key, { capacity: count(LOG_CAPACITY) }); }).join(' ')); };
         apply();
         tipBindings.push(apply);
         return el;
@@ -539,10 +951,14 @@
           control
         ]);
       }
-      function checkField(labelKey, control, extraClass) {
+      function checkField(labelKey, control, extraClass, helpKey) {
         return F.h('div', { className: F.classes.field + ' dns-check' + (extraClass ? ' ' + extraClass : '') }, [
-          F.h('label', null, [control, textNode('span', null, labelKey)])
+          F.h('label', null, [control, textNode('span', null, labelKey)]),
+          helpKey ? tip(helpKey) : null
         ]);
+      }
+      function editorFoot(check, buttons) {
+        return F.h('div', { className: F.classes.toolbar + ' dns-editor-foot' }, [check, F.h('div', { className: 'dns-row-actions' }, buttons)]);
       }
       // A card's title with its explanation behind a "?", and an "Unsaved"
       // pill for a form that has one.
@@ -569,9 +985,13 @@
         F.requestResize();
       }
       function trackDirty(form, controls) {
+        const edited = function () {
+          edits[form]++;
+          setDirty(form, true);
+        };
         controls.forEach(function (control) {
-          control.addEventListener('input', function () { setDirty(form, true); });
-          control.addEventListener('change', function () { setDirty(form, true); });
+          control.addEventListener('input', edited);
+          control.addEventListener('change', edited);
         });
       }
       async function discardOk(name) {
@@ -598,10 +1018,62 @@
       }
       // Notices close with their own button (F.notice); an older host shows the text. An
       // action error passes onClose to clear itself, so the next failure shows again.
+      // What the plugin finds wrong it says in English. The sentences of its own are
+      // told in the page's language, anything else (a system error) as it comes.
+      const reasons = [
+        [/^rule set (.+): upstream group (.+) does not exist, so it is not used$/, 'reason.ruleGroupGone'],
+        [/^rule set (.+): upstream group (.+) has no servers, so it is not used$/, 'reason.ruleGroupEmpty'],
+        [/^rule set (.+): the stored list could not be read \((.+)\); it is fetched again$/, 'reason.listUnread'],
+        [/^upstream group (.+): no such interface (.+), so its queries fail$/, 'reason.groupInterface'],
+        [/^(.+): the interface has no address yet$/, 'reason.noAddress'],
+        [/^(.+): no such interface$/, 'reason.noInterface'],
+        [/^VPN exit (.+): the DNS server "(.+)" cannot be used$/, 'reason.exitServer'],
+        [/^VPN exit (.+): it has no DNS server, so its clients' names are not resolved$/, 'reason.exitNoServer'],
+        [/^VPN exit (.+) is not applied, so its clients' names are not resolved$/, 'reason.exitNotApplied'],
+        [/^(.+) is a port of (.+): which clients are on it does not show in their queries, so their names do not follow the VPN rule for it$/, 'reason.exitPort'],
+        [/^which clients use a VPN exit cannot be read, so .+? answered: ([^]+)$/, 'reason.exitsUnread'],
+        [/^which clients use a VPN exit cannot be read, so .+? followed: ([^]+)$/, 'reason.exitsUnread'],
+        [/^which clients use a VPN exit could not be brought up to date, which is tried again soon$/, 'reason.exitsStale'],
+        [/^the saved settings cannot be used, so the last ones that could stay in force: ([^]+)$/, 'reason.settingsUnusable'],
+        [/^the settings could not be applied, which is tried again soon: ([^]+)$/, 'reason.settingsNotApplied'],
+        [/^the neighbour table cannot be read, so clients are not known by their MAC address: ([^]+)$/, 'reason.neighbours'],
+        [/^(.+): addresses must be a list$/, 'reason.hostList'],
+        [/^(.+): "(.*)" is not an IP address$/, 'reason.hostAddress'],
+        [/^(.+): no address$/, 'reason.hostNoAddress'],
+        [/^(.+): not a valid host name$/, 'reason.hostName'],
+        [/^the server's certificate is not valid: ([^]+)$/, 'reason.certInvalid'],
+        [/^this host has no CA certificates to check the server with: install ca-certificates$/, 'reason.noCa'],
+        [/^the server refused the question$/, 'reason.refused'],
+        [/^the server closed the connection$/, 'reason.closed'],
+        [/^the server sent something that is not the answer$/, 'reason.notAnswer'],
+        [/^no listen interface is set$/, 'reason.noListen'],
+        [/^no upstream server is set: only local names are answered$/, 'reason.noUpstream'],
+        [/^the server's certificate has expired, or this host's clock is wrong$/, 'reason.certExpired'],
+        [/^the server's certificate is not valid yet, or this host's clock is wrong$/, 'reason.certEarly'],
+        [/^the server's certificate is not from a CA this host trusts$/, 'reason.certIssuer'],
+        [/^the server's certificate is for another name$/, 'reason.certName']
+      ];
+      function reasonText(value) {
+        const text = String(value || '');
+        for (const reason of reasons) {
+          const found = reason[0].exec(text);
+          if (found) return T(reason[1], { a: found[1] || '', b: found[2] || '' });
+        }
+        return text;
+      }
       function note(text, error, onClose) {
         const className = 'dns-note' + (error ? ' is-error' : '');
         if (F.notice) return F.notice(text, { tone: error ? 'danger' : 'warn', className, remember: !onClose, onClose });
         return F.h('p', { className, text });
+      }
+      // An error the page finds itself: a note that shows it says it in the
+      // language of the moment. `label` is the field it is about.
+      function pageError(key, params) {
+        const say = function () { return T(key, params && params.label ? Object.assign({ field: T(params.label) }, params) : params); };
+        return Object.assign(new Error(say()), { say });
+      }
+      function errorNote(error, onClose) {
+        return note(error.say ? error.say() : F.errorText(error), true, onClose);
       }
       // A status pill whose tone comes from the value, not from its text.
       function pill(text, tone) {
@@ -657,9 +1129,74 @@
         return /^[a-z0-9][a-z0-9_.-]{0,63}$/.test(key) && key !== RECORD_KEY;
       }
 
+      // The categories of a geosite.dat as the plugin takes them, or null
+      // when one of them cannot be one.
+      function geositeCategories(text) {
+        const names = [];
+        for (const word of String(text || '').toLowerCase().split(/[\s,]+/).filter(Boolean)) {
+          const name = word.replace(/^geosite:/, '');
+          if (name.length > 256 || !/^[a-z0-9_.!+-]+(?:@[a-z0-9_.!+-]+)?$/.test(name)) return null;
+          if (!names.includes(name)) names.push(name);
+        }
+        return names.length > MAX_CATEGORIES ? null : names;
+      }
+
+      // Whether a URL or file name looks like a geosite.dat, whose categories
+      // have to be named.
+      function looksLikeGeosite(source) {
+        const name = String(source || '').split(/[?#]/)[0].split('/').pop();
+        return /geosite/i.test(name) || /\.dat$/i.test(name);
+      }
+      // The name an uploaded file is kept under; '' when nothing usable is left.
+      function listFileName(name) {
+        let out = String(name || '').replace(/[^A-Za-z0-9._-]+/g, '-').replace(/\.{2,}/g, '.').replace(/^[^A-Za-z0-9]+/, '');
+        if (out.length > 64) out = out.slice(out.length - 64).replace(/^[^A-Za-z0-9]+/, '');
+        return out;
+      }
+      // http://host:port or socks5://host:port, without credentials.
+      function validProxy(text) {
+        const match = /^(?:http|socks5h?):\/\/(\[[0-9a-f:.]+\]|[^\s:\/?#@\[\]]+):(\d{1,5})\/?$/i.exec(text);
+        return !!match && Number(match[2]) >= 1 && Number(match[2]) <= 65535;
+      }
+      // An address, a network (address/length) or a MAC of one device. The
+      // server checks again and has the last word.
+      function validClient(text) {
+        if (/^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$|^(?:[0-9a-f]{2}-){5}[0-9a-f]{2}$/i.test(text)) return !(parseInt(text.slice(0, 2), 16) & 1) && !/^[0:-]+$/.test(text);
+        const match = /^([0-9a-f:.]+)(?:\/(\d{1,3}))?$/i.exec(text);
+        if (!match) return false;
+        const v6 = match[1].includes(':');
+        if (match[2] !== undefined && Number(match[2]) > (v6 ? 128 : 32)) return false;
+        if (!v6) return /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?!$)|$)){4}$/.test(match[1]);
+        try {
+          // An IPv4 address written as an IPv6 one, with a length no IPv4
+          // network has.
+          const mapped = /^\[::ffff:[0-9a-f]+:[0-9a-f]+\]$/.test(new URL('http://[' + match[1] + ']/').hostname);
+          return !mapped || match[2] === undefined || Number(match[2]) >= 96;
+        } catch (e) {
+          return false;
+        }
+      }
+      function encryptedServer(text) { return /^(?:tls|https):\/\//i.test(text); }
+      // The host keeps the password it has when the field is left out, and
+      // drops it when the field is empty.
+      function keepPassword(data, typed, user, saved) {
+        delete data.proxy_password;
+        if (typed) data.proxy_password = typed;
+        else if (saved && !user) data.proxy_password = '';
+      }
+      function bytes(value) {
+        let number = Math.max(0, Number(value) || 0);
+        if (number < 1024) return number + ' B';
+        const units = ['KiB', 'MiB', 'GiB'];
+        let unit = -1;
+        do { number /= 1024; unit++; } while (number >= 1024 && unit < units.length - 1);
+        return (number >= 100 ? Math.round(number) : number.toFixed(1)) + ' ' + units[unit];
+      }
+
       // ---- elements -----------------------------------------------------
 
       const status = F.status(T('status.idle'));
+      status.hidden = true;
       const kpiStrip = F.h('div', { className: F.classes.grid });
       const numberFields = {
         port: { label: 'field.port', min: 1, max: 65535, fallback: SETTINGS_DEFAULTS.port },
@@ -668,6 +1205,7 @@
         max_ttl: { label: 'field.maxTtl', min: 1, max: 604800, fallback: SETTINGS_DEFAULTS.max_ttl },
         negative_max_ttl: { label: 'field.negativeTtl', min: 0, max: 86400, fallback: SETTINGS_DEFAULTS.negative_max_ttl },
         local_ttl: { label: 'field.localTtl', min: 0, max: 86400, fallback: SETTINGS_DEFAULTS.local_ttl },
+        stale_seconds: { label: 'field.staleSeconds', min: 0, max: 604800, fallback: SETTINGS_DEFAULTS.stale_seconds },
         timeout_ms: { label: 'field.timeout', min: 200, max: 5000, fallback: UPSTREAM_DEFAULTS.timeout_ms },
         group_timeout_ms: { label: 'field.timeout', min: 200, max: 5000, fallback: UPSTREAM_DEFAULTS.timeout_ms },
         interval_hours: { label: 'field.interval', min: 1, max: 720, fallback: RULE_DEFAULTS.interval_hours }
@@ -676,7 +1214,7 @@
       const interfacesInput = mono(input('', 'br-lan, br-guest'));
       const numberInputs = {};
       Object.keys(numberFields).forEach(function (name) { numberInputs[name] = numberInput(numberFields[name]); });
-      const serversInput = mono(F.h('textarea', { className: F.classes.input, attrs: { rows: '7', placeholder: '223.5.5.5\n119.29.29.29:53\n[2400:3200::1]:53' } }));
+      const serversInput = mono(F.h('textarea', { className: F.classes.input, attrs: { rows: '7', placeholder: '223.5.5.5\n[2400:3200::1]:53\ntls://dot.example.net\nhttps://doh.example.net/dns-query' } }));
       function select(values) {
         return F.h('select', { className: F.classes.input }, values.map(function (value) {
           const option = F.h('option', { text: T('value.' + value), attrs: { value } });
@@ -686,38 +1224,144 @@
       }
       const strategySelect = select(['race', 'order']);
       const blockResponseSelect = select(['zero', 'nxdomain']);
-      const upstreamInterfaceInput = mono(input('', 'wg0'));
+      const prefetchInput = checkbox(false);
+      const followInput = checkbox(false);
+      const followBody = F.h('div', { className: 'dns-follow-state dns-wide' });
+      // An interface field offers the host's interfaces and VPN exits, and
+      // takes any other name: an interface may appear later.
+      const interfaceList = F.h('datalist', { attrs: { id: INTERFACE_LIST } });
+      const proxyList = F.h('datalist', { attrs: { id: PROXY_LIST } });
+      function interfaceInput() {
+        const el = mono(input('', 'wg0'));
+        el.setAttribute('list', INTERFACE_LIST);
+        el.setAttribute('autocomplete', 'off');
+        el.addEventListener('focus', function () { loadInterfaces(); });
+        return el;
+      }
+      function proxyInput() {
+        const el = mono(input('', 'socks5://192.168.1.2:1080'));
+        el.setAttribute('list', PROXY_LIST);
+        el.setAttribute('autocomplete', 'off');
+        return el;
+      }
+      function userInput() {
+        const el = mono(input('', ''));
+        el.setAttribute('autocomplete', 'off');
+        return el;
+      }
+      function passwordInput() {
+        const el = mono(input('', '', 'password'));
+        el.setAttribute('autocomplete', 'new-password');
+        return el;
+      }
+      // What a group with encrypted servers may have besides: the servers
+      // that look their names up, and a proxy. Shown once such a server is in
+      // the list `servers`.
+      function encryptedFields(servers) {
+        const bootstrap = mono(input('', '223.5.5.5, 1.1.1.1'));
+        const proxy = proxyInput();
+        const user = userInput();
+        const password = passwordInput();
+        const bootstrapField = field('field.bootstrap', bootstrap, 'dns-wide', 'help.bootstrap');
+        const proxyField = field('field.upstreamProxy', proxy, 'dns-wide', 'help.upstreamProxy');
+        const login = [field('field.proxyUser', user, 'dns-wide'), field('field.proxyPassword', password, 'dns-wide')];
+        let saved = false;
+        function sync() {
+          const encrypted = words(servers.value).some(encryptedServer);
+          bootstrapField.hidden = !encrypted && !bootstrap.value.trim();
+          proxyField.hidden = !encrypted && !proxy.value.trim();
+          login.forEach(function (node) { node.hidden = !proxy.value.trim(); });
+          password.placeholder = saved ? T('hint.passwordSaved') : '';
+          F.requestResize();
+        }
+        [servers, bootstrap, proxy].forEach(function (control) {
+          control.addEventListener('input', sync);
+          control.addEventListener('change', sync);
+        });
+        return {
+          inputs: [bootstrap, proxy, user, password],
+          nodes: [bootstrapField, proxyField].concat(login),
+          sync,
+          fill: function (data) {
+            bootstrap.value = Array.isArray(data.bootstrap) ? data.bootstrap.join(', ') : '';
+            proxy.value = String(data.proxy || '');
+            user.value = String(data.proxy_username || '');
+            password.value = '';
+            saved = !!data.proxy_password;
+            sync();
+          },
+          // Puts what was entered into the record, or throws what is wrong.
+          save: function (data) {
+            const list = words(servers.value);
+            const url = proxy.value.trim();
+            const name = url ? user.value.trim() : '';
+            const typed = url ? password.value : '';
+            data.bootstrap = words(bootstrap.value);
+            if (data.bootstrap.length > 4) throw pageError('error.maxBootstrap');
+            if (url && !validProxy(url)) throw pageError('error.upstreamProxy');
+            const plain = list.find(function (server) { return !encryptedServer(server); });
+            if (url && plain) throw pageError('error.proxyPlain', { server: plain });
+            if (typed && !name) throw pageError('error.proxyUser');
+            data.proxy = url;
+            data.proxy_username = name;
+            keepPassword(data, typed, name, saved);
+            return data;
+          }
+        };
+      }
+      const upstreamEncrypted = encryptedFields(serversInput);
+      const upstreamInterfaceInput = interfaceInput();
+      const upstreamExitInput = checkbox(false);
+      const groupExitInput = checkbox(false);
       const groupKeyInput = mono(input('', 'office'));
-      const groupServersInput = mono(F.h('textarea', { className: F.classes.input, attrs: { rows: '3', placeholder: '10.8.0.1\n10.8.0.2:53' } }));
+      const groupServersInput = mono(F.h('textarea', { className: F.classes.input, attrs: { rows: '3', placeholder: '10.8.0.1\ntls://10.8.0.2\nhttps://doh.example.net/dns-query' } }));
+      const groupEncrypted = encryptedFields(groupServersInput);
       const groupStrategySelect = select(['race', 'order']);
-      const groupInterfaceInput = mono(input('', 'wg0'));
-      const groupEditorTitle = F.h('h3', { className: 'dns-section-title' });
+      const groupInterfaceInput = interfaceInput();
+      const groupEditorTitle = F.h('h3', { className: 'dns-section-title dns-named' });
       const groupErrorBody = F.h('div');
       const groupsBody = F.h('div', { className: F.classes.stack });
       const ruleNameInput = input('', 'Ads');
       const ruleActionSelect = select(['block', 'allow', 'forward']);
       const ruleGroupSelect = F.h('select', { className: F.classes.input });
+      const ruleClientsInput = mono(F.h('textarea', { className: F.classes.input, attrs: { rows: '5', placeholder: '192.168.1.20\n192.168.2.0/24\naa:bb:cc:dd:ee:ff' } }));
       const ruleDomainsInput = mono(F.h('textarea', { className: F.classes.input, attrs: { rows: '5', placeholder: 'ads.example.com\n=tracker.example.net' } }));
       const ruleUrlInput = mono(input('', 'https://example.com/hosts.txt'));
-      const ruleInterfaceInput = mono(input('', 'eth0'));
+      const ruleCategoryInput = mono(input('', 'cn, geolocation-!cn'));
+      const ruleInterfaceInput = interfaceInput();
+      const ruleSourceSelect = select(['url', 'file']);
+      const ruleFileSelect = mono(F.h('select', { className: F.classes.input }));
+      const ruleFileInput = F.h('input', { className: 'dns-file-input', attrs: { type: 'file', hidden: true, tabindex: '-1', 'aria-hidden': 'true' } });
+      const ruleFileProgress = F.h('progress', { attrs: { max: '100', value: '0', hidden: true } });
+      const ruleProxyInput = proxyInput();
+      const ruleProxyUserInput = userInput();
+      const ruleProxyPasswordInput = passwordInput();
       const ruleEnabledInput = checkbox(true);
-      const ruleEditorTitle = F.h('h3', { className: 'dns-section-title' });
+      const ruleEditorTitle = F.h('h3', { className: 'dns-section-title dns-named' });
       const ruleErrorBody = F.h('div');
       const rulesBody = F.h('div', { className: F.classes.stack });
       const hostNameInput = mono(input('', 'nas.lan / *.dev.lan'));
       const hostAddressesInput = mono(input('', '192.168.1.10, fd00::10'));
       const hostEnabledInput = checkbox(true);
-      const editorTitle = F.h('h3', { className: 'dns-section-title' });
+      const editorTitle = F.h('h3', { className: 'dns-section-title dns-named' });
       const editorErrorBody = F.h('div');
       const hostsBody = F.h('div', { className: F.classes.stack });
       const listenBody = F.h('div', { className: F.classes.stack });
       const statsBody = F.h('div', { className: F.classes.stack });
       const lookupBody = F.h('div', { className: F.classes.stack });
       const lookupNameInput = mono(input('', 'nas.lan'));
+      const lookupClientInput = mono(input('', '192.168.1.20'));
       const lookupTypeSelect = F.h('select', { className: F.classes.input }, LOOKUP_TYPES.map(function (type) {
         return F.h('option', { text: type, attrs: { value: type } });
       }));
 
+      const logSearchInput = mono(input('', ''));
+      bindAttr(logSearchInput, 'placeholder', 'hint.logSearch');
+      const logResultSelect = F.h('select', { className: F.classes.input }, LOG_RESULTS.map(function (value) {
+        return bindText(F.h('option', { attrs: { value } }), 'log.result.' + value);
+      }));
+      const logBody = F.h('div', { className: F.classes.stack });
+      const logTotal = F.h('p', { className: F.classes.description });
       const saveSettingsButton = i18nButton('action.saveSettings', function () { saveSettings(); });
       const reloadButton = i18nButton('action.reload', async function () {
         if (pendingButton) return;
@@ -738,6 +1382,15 @@
         runTask(refreshButton, T('status.loading'), function () { return loadStatus(); }).catch(function () {});
       }, true);
       const lookupButton = i18nButton('action.lookup', function () { lookup(); });
+      const logToggleButton = i18nButton('action.logOn', function () { toggleLog(); }, true);
+      const logClearButton = i18nButton('action.logClear', function () { clearLog(); }, true);
+      const logRefreshButton = i18nButton('action.logRefresh', function () {
+        runTask(logRefreshButton, T('status.loading'), function () { return loadLog(); });
+      }, true);
+      const logMoreButton = i18nButton('action.logMore', function () {
+        runTask(logMoreButton, T('status.loading'), function () { return loadLog(true); });
+      }, true);
+      const logMore = F.h('div', null, [logMoreButton]);
       const addGroupButton = i18nButton('action.addGroup', function () { openGroupEditor(null); }, true);
       const groupSaveButton = i18nButton('action.save', function () { saveGroup(); });
       const groupCancelButton = i18nButton('action.cancel', function () { closeGroupEditor(); }, true);
@@ -745,6 +1398,14 @@
       const refreshListsButton = i18nButton('action.refreshLists', function () { refreshLists(''); }, true);
       const ruleSaveButton = i18nButton('action.save', function () { saveRule(); });
       const ruleCancelButton = i18nButton('action.cancel', function () { closeRuleEditor(); }, true);
+      const uploadButton = i18nButton('action.upload', function () { ruleFileInput.click(); }, true);
+      const deleteFileButton = i18nButton('action.deleteFile', function () { deleteFile(ruleFileSelect.value); }, true);
+      const categoryButton = i18nButton('action.category', function () {
+        categoryOpen = true;
+        syncListFields();
+        ruleCategoryInput.focus();
+      }, true);
+      const actionField = field('field.action', ruleActionSelect);
       const groupField = field('field.upstreamGroup', ruleGroupSelect);
       const noGroupsNote = F.h('div', { className: 'dns-full', attrs: { hidden: true } });
       const groupEditor = F.h('div', { className: 'dns-editor', attrs: { hidden: true } }, [
@@ -754,37 +1415,61 @@
           field('field.upstreamInterface', groupInterfaceInput, '', 'hint.interface'),
           field('field.strategy', groupStrategySelect, '', ['hint.race', 'hint.order']),
           field('field.timeout', numberInputs.group_timeout_ms, '', 'hint.timeout'),
-          field('field.servers', groupServersInput, 'dns-full')
-        ]),
+          field('field.servers', groupServersInput, 'dns-full', 'help.servers')
+        ].concat(groupEncrypted.nodes)),
         groupErrorBody,
-        F.h('div', { className: F.classes.toolbar + ' dns-editor-actions' }, [groupCancelButton, groupSaveButton])
+        editorFoot(checkField('field.throughExit', groupExitInput, '', 'help.throughExit'), [groupCancelButton, groupSaveButton])
       ]);
+      const urlField = field('field.url', ruleUrlInput, 'dns-wide', 'help.url');
+      const fileBox = F.h('div', { className: 'dns-file-row dns-wide' }, [
+        field('field.file', ruleFileSelect, '', 'help.file'), uploadButton, deleteFileButton, ruleFileProgress, ruleFileInput
+      ]);
+      const categoryField = field('field.category', ruleCategoryInput, '', 'help.category');
+      // Hidden as a whole: setButtonState shows the button it is given.
+      const categoryMore = F.h('div', { className: 'dns-more' }, [categoryButton]);
+      const downloadFields = [
+        field('field.interval', numberInputs.interval_hours),
+        field('field.listInterface', ruleInterfaceInput, '', 'help.listInterface'),
+        field('field.proxy', ruleProxyInput, 'dns-wide', 'help.proxy')
+      ];
+      const proxyFields = [field('field.proxyUser', ruleProxyUserInput, 'dns-wide'), field('field.proxyPassword', ruleProxyPasswordInput, 'dns-wide')];
       const ruleEditor = F.h('div', { className: 'dns-editor', attrs: { hidden: true } }, [
         ruleEditorTitle,
         F.h('div', { className: 'dns-form-grid' }, [
-          field('field.name', ruleNameInput),
-          field('field.action', ruleActionSelect),
+          field('field.name', ruleNameInput, 'dns-wide'),
+          actionField,
           groupField,
-          checkField('field.hostEnabled', ruleEnabledInput),
           noGroupsNote,
-          field('field.domains', ruleDomainsInput, 'dns-full', 'rules.domainsHint'),
-          field('field.url', ruleUrlInput, 'dns-wide', 'help.url'),
-          field('field.interval', numberInputs.interval_hours),
-          field('field.listInterface', ruleInterfaceInput, '', 'help.listInterface')
-        ]),
+          field('field.domains', ruleDomainsInput, 'dns-wide', 'rules.domainsHint'),
+          field('field.clients', ruleClientsInput, 'dns-wide', 'help.clients'),
+          field('field.listSource', ruleSourceSelect),
+          urlField,
+          fileBox,
+          categoryField,
+          categoryMore
+        ].concat(downloadFields, proxyFields)),
         ruleErrorBody,
-        F.h('div', { className: F.classes.toolbar + ' dns-editor-actions' }, [ruleCancelButton, ruleSaveButton])
+        editorFoot(checkField('field.hostEnabled', ruleEnabledInput), [ruleCancelButton, ruleSaveButton])
       ]);
       ruleActionSelect.addEventListener('change', function () { syncRuleForm(); });
+      ruleSourceSelect.addEventListener('change', function () {
+        syncListFields();
+        if (ruleSourceSelect.value === 'file') loadFiles();
+      });
+      [ruleUrlInput, ruleProxyInput, ruleFileSelect].forEach(function (control) {
+        control.addEventListener('input', function () { syncListFields(); });
+        control.addEventListener('change', function () { syncListFields(); });
+      });
+      ruleCategoryInput.addEventListener('input', function () { categoryOpen = true; });
+      ruleFileInput.addEventListener('change', function () { uploadFile(ruleFileInput.files && ruleFileInput.files[0]); });
       const editor = F.h('div', { className: 'dns-editor', attrs: { hidden: true } }, [
         editorTitle,
         F.h('div', { className: 'dns-form-grid' }, [
-          field('field.name', hostNameInput, '', 'hosts.wildcard'),
-          field('field.addresses', hostAddressesInput, 'dns-wide'),
-          checkField('field.hostEnabled', hostEnabledInput)
+          field('field.name', hostNameInput, 'dns-wide', 'hosts.wildcard'),
+          field('field.addresses', hostAddressesInput, 'dns-wide')
         ]),
         editorErrorBody,
-        F.h('div', { className: F.classes.toolbar + ' dns-editor-actions' }, [hostCancelButton, hostSaveButton])
+        editorFoot(checkField('field.hostEnabled', hostEnabledInput), [hostCancelButton, hostSaveButton])
       ]);
 
       // ---- buttons ------------------------------------------------------
@@ -792,6 +1477,8 @@
       function setBusy(button, busy, text) {
         pendingButton = busy ? button : null;
         pendingLabel = busy && text ? text : '';
+        // An editor closes once it is saved: until then nothing is typed into it.
+        [[editor, hostSaveButton], [groupEditor, groupSaveButton], [ruleEditor, ruleSaveButton]].forEach(function (item) { item[0].inert = item[1] === pendingButton; });
         syncButtons();
       }
       async function runTask(button, busyText, task) {
@@ -822,6 +1509,10 @@
         buttonState(refreshButton, 'action.refresh', false);
         buttonState(hostCancelButton, 'action.cancel', false);
         buttonState(lookupButton, 'action.lookup', false);
+        buttonState(logToggleButton, logOn() ? 'action.logOff' : 'action.logOn', true);
+        buttonState(logClearButton, 'action.logClear', true);
+        buttonState(logRefreshButton, 'action.logRefresh', false);
+        buttonState(logMoreButton, 'action.logMore', false);
         buttonState(addGroupButton, 'action.addGroup', true);
         buttonState(groupSaveButton, 'action.save', true);
         buttonState(groupCancelButton, 'action.cancel', false);
@@ -829,10 +1520,15 @@
         buttonState(refreshListsButton, 'action.refreshLists', true);
         buttonState(ruleSaveButton, 'action.save', true);
         buttonState(ruleCancelButton, 'action.cancel', false);
+        buttonState(categoryButton, 'action.category', false);
+        buttonState(uploadButton, 'action.upload', true);
+        buttonState(deleteFileButton, 'action.deleteFile', true);
+        syncFileButtons();
       }
       function setStatus(key) {
         statusKey = key;
         status.textContent = T(key);
+        status.hidden = key === 'status.idle';
       }
 
       // ---- records ------------------------------------------------------
@@ -855,18 +1551,23 @@
         // drop the edits in the upstream form, and the other way round.
         if (!dirty.settings) fillSettings();
         if (!dirty.upstreams) fillUpstreams();
+        syncButtons();
         renderHosts();
         renderGroups();
+        syncRuleForm();
         renderRules();
+        renderLog();
       }
       function fillSettings() {
         const data = Object.assign({}, SETTINGS_DEFAULTS, settingsRecord && settingsRecord.data || {});
         enabledInput.checked = data.enabled === true;
         interfacesInput.value = Array.isArray(data.listen_interfaces) ? data.listen_interfaces.join(', ') : '';
-        ['port', 'cache_entries', 'min_ttl', 'max_ttl', 'negative_max_ttl', 'local_ttl'].forEach(function (name) {
+        ['port', 'cache_entries', 'min_ttl', 'max_ttl', 'negative_max_ttl', 'local_ttl', 'stale_seconds'].forEach(function (name) {
           numberInputs[name].value = String(data[name]);
         });
         blockResponseSelect.value = data.block_response === 'nxdomain' ? 'nxdomain' : 'zero';
+        prefetchInput.checked = data.prefetch === true;
+        followInput.checked = data.follow_exits === true;
       }
       function fillUpstreams() {
         const data = Object.assign({}, UPSTREAM_DEFAULTS, upstreamRecord && upstreamRecord.data || {});
@@ -874,19 +1575,21 @@
         strategySelect.value = data.strategy === 'order' ? 'order' : 'race';
         numberInputs.timeout_ms.value = String(data.timeout_ms);
         upstreamInterfaceInput.value = String(data.interface || '');
+        upstreamExitInput.checked = data.through_exit === true;
+        upstreamEncrypted.fill(data);
       }
       // A number field: its default when empty, an error outside its range.
       function wholeNumber(name) {
         const spec = numberFields[name];
         const el = numberInputs[name];
         if (el.validity && el.validity.badInput) {
-          throw new Error(T('error.range', { field: T(spec.label), min: spec.min, max: spec.max }));
+          throw pageError('error.range', { label: spec.label, min: spec.min, max: spec.max });
         }
         const text = el.value.trim();
         if (text === '') return spec.fallback;
         const value = Number(text);
         if (!Number.isInteger(value) || value < spec.min || value > spec.max) {
-          throw new Error(T('error.range', { field: T(spec.label), min: spec.min, max: spec.max }));
+          throw pageError('error.range', { label: spec.label, min: spec.min, max: spec.max });
         }
         return value;
       }
@@ -894,9 +1597,11 @@
         if (readOnly() || pendingButton) return;
         setBusy(button, true, T('status.saving'));
         setStatus('status.saving');
+        const sent = edits[resource];
         try {
           await F.data.upsert(resource, RECORD_KEY, data, { enabled: true });
-          setDirty(resource, false);
+          // Edits made meanwhile are not saved yet: the form keeps them.
+          if (edits[resource] === sent) setDirty(resource, false);
           await loadRecords();
           setStatus('status.saved');
           notify(T(toastKey));
@@ -927,7 +1632,10 @@
             max_ttl: maxTtl,
             negative_max_ttl: wholeNumber('negative_max_ttl'),
             local_ttl: wholeNumber('local_ttl'),
-            block_response: blockResponseSelect.value === 'nxdomain' ? 'nxdomain' : 'zero'
+            block_response: blockResponseSelect.value === 'nxdomain' ? 'nxdomain' : 'zero',
+            stale_seconds: wholeNumber('stale_seconds'),
+            prefetch: prefetchInput.checked,
+            follow_exits: followInput.checked
           });
         } catch (e) {
           notifyError(e);
@@ -941,17 +1649,160 @@
         try {
           const servers = words(serversInput.value);
           if (servers.length > 4) throw new Error(T('error.maxServers'));
-          data = Object.assign({}, upstreamRecord && upstreamRecord.data || {}, {
+          data = upstreamEncrypted.save(Object.assign({}, upstreamRecord && upstreamRecord.data || {}, {
             servers,
             strategy: strategySelect.value === 'order' ? 'order' : 'race',
             timeout_ms: wholeNumber('timeout_ms'),
-            interface: upstreamInterfaceInput.value.trim()
-          });
+            interface: upstreamInterfaceInput.value.trim(),
+            through_exit: upstreamExitInput.checked
+          }));
         } catch (e) {
           notifyError(e);
           return;
         }
         saveRecord(saveUpstreamsButton, 'upstreams', data, 'toast.upstreamsSaved');
+      }
+
+      // ---- interfaces and files ------------------------------------------
+
+      let interfacesAsked = 0;
+      async function loadInterfaces() {
+        if (Date.now() - interfacesAsked < 10000) return;
+        interfacesAsked = Date.now();
+        try {
+          const response = await F.action('interfaces', {});
+          const found = response && response.result && response.result.interfaces;
+          interfaceChoices = Array.isArray(found) ? found : [];
+        } catch (e) {
+          // Only suggestions: every name can still be typed.
+          interfaceChoices = [];
+        }
+        renderInterfaceChoices();
+      }
+      function interfaceLabel(choice) {
+        const parts = [String(choice.name)];
+        if (choice.exit) parts.push(T('choice.exit', { name: choice.exit }));
+        if (Array.isArray(choice.addresses) && choice.addresses.length) parts.push(String(choice.addresses[0]));
+        if (!choice.up) parts.push(T('choice.down'));
+        return parts.join(' · ');
+      }
+      function renderInterfaceChoices() {
+        redraw(interfaceList, interfaceChoices.map(function (choice) {
+          return F.h('option', { text: interfaceLabel(choice), attrs: { value: String(choice.name), label: interfaceLabel(choice) } });
+        }));
+      }
+      // The proxies other rule sets and upstream groups use already.
+      function renderProxyChoices() {
+        const records = ruleRecords.concat(groupRecords, upstreamRecord || []);
+        const used = Array.from(new Set(records.map(function (record) { return String(record.data && record.data.proxy || ''); }).filter(Boolean))).sort();
+        redraw(proxyList, used.map(function (proxy) { return F.h('option', { attrs: { value: proxy } }); }));
+      }
+      function fileArea() {
+        const areas = F.files && Array.isArray(F.files.areas) ? F.files.areas : [];
+        return areas.find(function (area) { return area.area === FILE_AREA && Array.isArray(area.methods) && area.methods.includes('put'); }) || null;
+      }
+      async function loadFiles() {
+        if (!fileArea()) return;
+        try {
+          const response = await F.files.list(FILE_AREA);
+          listFiles = response && Array.isArray(response.files) ? response.files : [];
+        } catch (e) {
+          notifyError(e);
+        }
+        renderFileChoices();
+      }
+      function renderFileChoices(chosen) {
+        const current = chosen || ruleFileSelect.value;
+        const names = listFiles.map(function (file) { return String(file.name); }).sort();
+        const options = listFiles.slice().sort(function (a, b) { return String(a.name).localeCompare(String(b.name)); }).map(function (file) {
+          return F.h('option', { text: file.name + ' · ' + bytes(file.bytes), attrs: { value: file.name } });
+        });
+        if (current && !names.includes(current)) options.unshift(F.h('option', { text: T('value.fileMissing', { name: current }), attrs: { value: current } }));
+        if (!options.length) options.push(F.h('option', { text: T('value.noFile'), attrs: { value: '' } }));
+        ruleFileSelect.replaceChildren.apply(ruleFileSelect, options);
+        if (current) ruleFileSelect.value = current;
+        syncListFields();
+      }
+      function fileUsers(name) {
+        return ruleRecords.filter(function (record) { return name && ruleData(record).file === name; }).map(ruleName);
+      }
+      function syncFileButtons() {
+        const name = ruleFileSelect.value;
+        const users = fileUsers(name);
+        if (uploading) F.setButtonState(uploadButton, { label: T('status.uploading'), busy: true, disabled: false, title: '' });
+        if (!fileArea()) {
+          F.setButtonState(uploadButton, { label: T('action.upload'), busy: false, disabled: true, title: T('hint.filesUnsupported') });
+        }
+        if (!listFiles.some(function (file) { return file.name === name; }) || users.length) {
+          F.setButtonState(deleteFileButton, { label: T('action.deleteFile'), busy: false, disabled: true, title: users.length ? T('hint.fileInUse', { rules: users.join(', ') }) : '' });
+        }
+      }
+      async function uploadFile(file) {
+        ruleFileInput.value = '';
+        const area = fileArea();
+        if (!file || !area || readOnly() || pendingButton || uploading) return;
+        const name = listFileName(file.name);
+        ruleError = '';
+        if (!name) ruleError = pageError('error.fileName');
+        else if (area.max_bytes && file.size > area.max_bytes) ruleError = pageError('error.fileSize', { max: bytes(area.max_bytes) });
+        if (ruleError) {
+          renderRuleEditor();
+          return;
+        }
+        uploading = name;
+        ruleFileProgress.value = 0;
+        try {
+          await loadFiles();
+          const replaces = listFiles.some(function (item) { return item.name === name; });
+          if (replaces && !(await F.confirm({
+            title: T('confirm.replaceFileTitle'),
+            message: T('confirm.replaceFileMessage', { name }),
+            confirmText: T('action.replace'),
+            cancelText: T('action.cancel'),
+            danger: true
+          }))) return;
+          ruleFileProgress.hidden = false;
+          renderRuleEditor();
+          let sent = false;
+          await runTask(uploadButton, T('status.uploading'), async function () {
+            await F.files.put(FILE_AREA, name, file, { onProgress: function (step) {
+              if (step && step.total) ruleFileProgress.value = Math.min(100, 100 * step.loaded / step.total);
+            } });
+            sent = true;
+          });
+          if (!sent) return;
+          await loadFiles();
+          if (ruleFileSelect.value !== name) setDirty('rule', true);
+          renderFileChoices(name);
+          notify(T(replaces ? 'toast.fileReplaced' : 'toast.fileUploaded', { name }));
+          if (fileUsers(name).length) loadStatus();
+        } catch (e) {
+          ruleError = e;
+        } finally {
+          uploading = null;
+          ruleFileProgress.hidden = true;
+          syncButtons();
+          renderRuleEditor();
+        }
+      }
+      async function deleteFile(name) {
+        if (!name || readOnly() || pendingButton) return;
+        try {
+          const confirmed = await F.confirm({
+            title: T('confirm.deleteFileTitle'),
+            message: T('confirm.deleteFileMessage', { name }),
+            confirmText: T('action.delete'),
+            cancelText: T('action.cancel'),
+            danger: true
+          });
+          if (!confirmed || readOnly()) return;
+          await F.files.remove(FILE_AREA, name);
+          notify(T('toast.fileDeleted', { name }));
+          ruleFileSelect.replaceChildren();
+        } catch (e) {
+          notifyError(e);
+        }
+        await loadFiles();
       }
 
       // ---- local names --------------------------------------------------
@@ -990,17 +1841,17 @@
       function renderEditor() {
         editor.hidden = !editing;
         editorTitle.textContent = editing ? (editing.key ? T('hosts.edit', { name: editing.name }) : T('hosts.new')) : '';
-        if (editorError) editorErrorBody.replaceChildren(note(editorError, true, function () { editorError = ''; })); else editorErrorBody.replaceChildren();
+        redraw(editorErrorBody, editorError ? [errorNote(editorError, function () { editorError = ''; })] : []);
         F.requestResize();
       }
       async function saveHost() {
         if (readOnly() || !editing || pendingButton) return;
         const name = hostNameInput.value.trim();
         const addresses = words(hostAddressesInput.value);
-        editorError = !name ? T('error.nameRequired') : (!addresses.length ? T('error.addressesRequired') : '');
+        editorError = !name ? pageError('error.nameRequired') : (!addresses.length ? pageError('error.addressesRequired') : '');
         const key = hostKey(name);
         const taken = hostRecords.find(function (record) { return record.key === key && record.key !== editing.key; });
-        if (!editorError && taken) editorError = T('error.nameTaken', { name, other: hostName(taken) });
+        if (!editorError && taken) editorError = pageError('error.nameTaken', { name, other: hostName(taken) });
         if (editorError) {
           renderEditor();
           return;
@@ -1019,7 +1870,7 @@
           setStatus('status.saved');
           notify(T('toast.hostSaved'));
         } catch (e) {
-          editorError = F.errorText(e);
+          editorError = e;
           setStatus('status.saveFailed');
         } finally {
           setBusy(hostSaveButton, false);
@@ -1062,12 +1913,16 @@
       // layout, 'mono', or 'wrap' for long values that wrap in their cell;
       // several roles are separated by spaces.
       const ROLE_CLASSES = { status: F.classes.cellStatus, actions: F.classes.cellActions, mono: F.classes.mono, wrap: F.classes.cellWrap || 'veer-cell-wrap' };
-      function nodeTable(headers, rows, roles) {
+      // `keys` names each row by what it shows: a redraw (redraw()) keeps the
+      // row of the same key, with its text selection and buttons.
+      function nodeTable(headers, rows, roles, keys) {
         roles = roles || [];
         return F.h('div', null, [F.h('table', { className: F.classes.table }, [
           F.h('thead', null, F.h('tr', null, headers.map(function (header) { return F.h('th', { text: header }); }))),
-          F.h('tbody', null, rows.map(function (row) {
-            return F.h('tr', null, row.map(function (value, index) {
+          F.h('tbody', null, rows.map(function (row, rowIndex) {
+            const tr = F.h('tr');
+            if (keys && keys[rowIndex] != null) tr.patchKey = 'row:' + keys[rowIndex];
+            return fillRow(tr, row.map(function (value, index) {
               const cell = F.h('td', null, [value instanceof Node ? value : (value == null || value === '' ? '—' : String(value))]);
               if (headers[index]) cell.setAttribute('data-label', headers[index]);
               if (roles[index]) cell.className = roles[index].split(' ').map(function (role) { return ROLE_CLASSES[role]; }).filter(Boolean).join(' ');
@@ -1075,6 +1930,10 @@
             }));
           }))
         ])]);
+      }
+      function fillRow(tr, cells) {
+        cells.forEach(function (cell) { tr.appendChild(cell); });
+        return tr;
       }
       function rowButton(labelKey, handler, danger) {
         const button = F.button(T(labelKey), function () {
@@ -1090,14 +1949,13 @@
         return button;
       }
       function renderHosts() {
-        hostsBody.replaceChildren();
         if (!hostRecords.length) {
-          hostsBody.appendChild(empty(T('empty.hosts')));
+          redraw(hostsBody, [empty(T('empty.hosts'))]);
           F.requestResize();
           return;
         }
         const sorted = hostRecords.slice().sort(function (a, b) { return hostName(a).localeCompare(hostName(b)); });
-        hostsBody.appendChild(nodeTable(
+        redraw(hostsBody, [nodeTable(
           [T('col.name'), T('col.addresses'), T('col.enabled'), ''],
           sorted.map(function (record) {
             const data = record.data || {};
@@ -1112,8 +1970,9 @@
               ])
             ];
           }),
-          ['wrap', 'wrap', 'status', 'actions']
-        ));
+          ['wrap', 'wrap', 'status', 'actions'],
+          sorted.map(function (record) { return record.key; })
+        )]);
         F.requestResize();
       }
 
@@ -1137,6 +1996,8 @@
         groupStrategySelect.value = data.strategy === 'order' ? 'order' : 'race';
         numberInputs.group_timeout_ms.value = String(data.timeout_ms);
         groupInterfaceInput.value = String(data.interface || '');
+        groupExitInput.checked = data.through_exit === true;
+        groupEncrypted.fill(data);
         setDirty('group', false);
         renderGroupEditor();
         reveal(groupEditor, record ? groupServersInput : groupKeyInput);
@@ -1150,7 +2011,7 @@
       function renderGroupEditor() {
         groupEditor.hidden = !groupEditing;
         groupEditorTitle.textContent = groupEditing ? (groupEditing.key ? T('groups.edit', { name: groupEditing.key }) : T('groups.new')) : '';
-        if (groupError) groupErrorBody.replaceChildren(note(groupError, true, function () { groupError = ''; })); else groupErrorBody.replaceChildren();
+        redraw(groupErrorBody, groupError ? [errorNote(groupError, function () { groupError = ''; })] : []);
         F.requestResize();
       }
       async function saveGroup() {
@@ -1162,23 +2023,29 @@
           timeout = wholeNumber('group_timeout_ms');
           groupError = '';
         } catch (e) {
-          groupError = F.errorText(e);
+          groupError = e;
         }
-        if (!groupError && !validGroupKey(key)) groupError = T('error.groupKey');
-        if (!groupError && !groupEditing.key && groupRecords.some(function (record) { return record.key === key; })) groupError = T('error.groupTaken', { name: key });
-        if (!groupError && !servers.length) groupError = T('error.serversRequired');
-        if (!groupError && servers.length > 4) groupError = T('error.maxServers');
-        if (groupError) {
-          renderGroupEditor();
-          return;
-        }
+        if (!groupError && !validGroupKey(key)) groupError = pageError('error.groupKey');
+        if (!groupError && !groupEditing.key && groupRecords.some(function (record) { return record.key === key; })) groupError = pageError('error.groupTaken', { name: key });
+        if (!groupError && !servers.length) groupError = pageError('error.serversRequired');
+        if (!groupError && servers.length > 4) groupError = pageError('error.maxServers');
         const previous = groupRecords.find(function (record) { return record.key === key; });
         const data = Object.assign({}, previous && previous.data || {}, {
           servers,
           strategy: groupStrategySelect.value === 'order' ? 'order' : 'race',
           timeout_ms: timeout,
-          interface: groupInterfaceInput.value.trim()
+          interface: groupInterfaceInput.value.trim(),
+          through_exit: groupExitInput.checked
         });
+        try {
+          if (!groupError) groupEncrypted.save(data);
+        } catch (e) {
+          groupError = e;
+        }
+        if (groupError) {
+          renderGroupEditor();
+          return;
+        }
         setBusy(groupSaveButton, true, T('status.saving'));
         setStatus('status.saving');
         try {
@@ -1188,7 +2055,7 @@
           setStatus('status.saved');
           notify(T('toast.groupSaved'));
         } catch (e) {
-          groupError = F.errorText(e);
+          groupError = e;
           setStatus('status.saveFailed');
         } finally {
           setBusy(groupSaveButton, false);
@@ -1228,22 +2095,27 @@
           notifyError(e);
         }
         renderGroups();
+        syncRuleForm();
         renderRules();
+        renderLog();
       }
       function renderGroups() {
-        groupsBody.replaceChildren();
         if (!groupRecords.length) {
-          groupsBody.appendChild(empty(T('empty.groups')));
+          redraw(groupsBody, [empty(T('empty.groups'))]);
           F.requestResize();
           return;
         }
         const sorted = groupRecords.slice().sort(function (a, b) { return a.key.localeCompare(b.key); });
-        groupsBody.appendChild(nodeTable(
+        redraw(groupsBody, [nodeTable(
           [T('col.group'), T('col.servers'), T('col.strategy'), T('col.interface'), ''],
           sorted.map(function (record) {
             const data = groupData(record);
             return [
-              mono(F.h('span', { text: record.key })),
+              F.h('span', { className: 'dns-server' }, [
+                mono(F.h('span', { text: record.key })),
+                data.through_exit === true ? pill(T('value.throughExit'), 'off') : null,
+                data.proxy ? pill(T('value.viaProxy'), 'off') : null
+              ]),
               mono(F.h('span', { text: Array.isArray(data.servers) ? data.servers.join(', ') : '' })),
               T('value.' + (data.strategy === 'order' ? 'order' : 'race')),
               mono(F.h('span', { text: String(data.interface || '—') })),
@@ -1253,8 +2125,9 @@
               ])
             ];
           }),
-          ['mono wrap', 'mono wrap', null, 'mono wrap', 'actions']
-        ));
+          ['mono wrap', 'mono wrap', null, 'mono wrap', 'actions'],
+          sorted.map(function (record) { return record.key; })
+        )]);
         F.requestResize();
       }
 
@@ -1262,16 +2135,52 @@
 
       function ruleData(record) { return Object.assign({}, RULE_DEFAULTS, record && record.data || {}); }
       function ruleName(record) { return String(record && record.data && record.data.name || record && record.key || ''); }
+      // A rule set by its key: its name, or the key when it is gone.
+      function ruleNamed(key) {
+        const set = ruleRecords.find(function (record) { return record.key === key; });
+        return set ? ruleName(set) : String(key);
+      }
       function ruleEnabled(record) { return record.enabled !== false && !(record.data && record.data.enabled === false); }
-      function syncRuleForm() {
+      function ruleClients(record) {
+        const clients = ruleData(record).clients;
+        return Array.isArray(clients) ? clients.filter(function (client) { return String(client || '').trim(); }) : [];
+      }
+      // Who a limited rule set is for, short enough for its row.
+      function clientsText(clients) {
+        return clients.length > 3 ? T('value.moreClients', { clients: clients.slice(0, 2).join(', '), count: count(clients.length) }) : clients.join(', ');
+      }
+      // `chosen` is the group of the rule set just opened. A group that is gone
+      // stays in the list, marked, so that no other one takes its place.
+      function syncRuleForm(chosen) {
         const keys = groupRecords.map(function (record) { return record.key; }).sort();
-        const current = ruleGroupSelect.value;
-        ruleGroupSelect.replaceChildren.apply(ruleGroupSelect, keys.map(function (key) { return F.h('option', { text: key, attrs: { value: key } }); }));
-        if (keys.includes(current)) ruleGroupSelect.value = current;
+        const current = chosen == null ? ruleGroupSelect.value : chosen;
+        const options = keys.map(function (key) { return F.h('option', { text: key, attrs: { value: key } }); });
+        if (current && !keys.includes(current)) options.unshift(F.h('option', { text: T('value.groupMissing', { name: current }), attrs: { value: current } }));
+        redraw(ruleGroupSelect, options);
+        if (current) ruleGroupSelect.value = current;
+        else ruleGroupSelect.selectedIndex = 0;
         groupField.hidden = ruleActionSelect.value !== 'forward';
+        actionField.classList.toggle('dns-wide', groupField.hidden);
         const noGroups = ruleActionSelect.value === 'forward' && keys.length === 0;
-        noGroupsNote.replaceChildren.apply(noGroupsNote, noGroups ? [note(T('hint.noGroups'))] : []);
+        redraw(noGroupsNote, noGroups ? [note(T('hint.noGroups'))] : []);
         noGroupsNote.hidden = !noGroups;
+        F.requestResize();
+      }
+      // The fields of the chosen source: where a URL is fetched from and
+      // which way, or the file; the categories only where they mean something.
+      function syncListFields() {
+        const fromFile = ruleSourceSelect.value === 'file';
+        urlField.hidden = fromFile;
+        fileBox.hidden = !fromFile;
+        downloadFields.forEach(function (node) { node.hidden = fromFile; });
+        proxyFields.forEach(function (node) { node.hidden = fromFile || !ruleProxyInput.value.trim(); });
+        const source = fromFile ? ruleFileSelect.value : ruleUrlInput.value.trim();
+        const state = ruleEditing && view && view.lists && view.lists[ruleEditing.key];
+        const geosite = categoryOpen || looksLikeGeosite(source) || (ruleEditing && source === ruleEditing.source && !!state && state.format === 'geosite');
+        categoryField.hidden = !geosite;
+        categoryMore.hidden = geosite;
+        ruleProxyPasswordInput.placeholder = passwordSaved ? T('hint.passwordSaved') : '';
+        syncButtons();
         F.requestResize();
       }
       async function openRuleEditor(record) {
@@ -1286,15 +2195,23 @@
         const data = ruleData(record);
         ruleNameInput.value = record ? ruleName(record) : '';
         ruleActionSelect.value = ['block', 'allow', 'forward'].includes(data.action) ? data.action : 'block';
-        syncRuleForm();
-        if (data.upstream) {
-          if (!groupRecords.some(function (group) { return group.key === data.upstream; })) ruleGroupSelect.appendChild(F.h('option', { text: data.upstream, attrs: { value: data.upstream } }));
-          ruleGroupSelect.value = data.upstream;
-        }
+        syncRuleForm(String(data.upstream || ''));
+        ruleClientsInput.value = record ? ruleClients(record).join('\n') : '';
         ruleDomainsInput.value = Array.isArray(data.domains) ? data.domains.join('\n') : '';
+        ruleSourceSelect.value = data.file ? 'file' : 'url';
         ruleUrlInput.value = String(data.url || '');
+        ruleCategoryInput.value = String(data.category || '');
         numberInputs.interval_hours.value = String(data.interval_hours);
         ruleInterfaceInput.value = String(data.interface || '');
+        ruleProxyInput.value = String(data.proxy || '');
+        ruleProxyUserInput.value = String(data.proxy_username || '');
+        ruleProxyPasswordInput.value = '';
+        passwordSaved = !!data.proxy_password;
+        categoryOpen = !!data.category;
+        ruleEditing.source = String(data.file || data.url || '');
+        ruleFileSelect.replaceChildren();
+        renderFileChoices(String(data.file || ''));
+        if (data.file) loadFiles();
         ruleEnabledInput.checked = record ? ruleEnabled(record) : true;
         setDirty('rule', false);
         renderRuleEditor();
@@ -1309,7 +2226,7 @@
       function renderRuleEditor() {
         ruleEditor.hidden = !ruleEditing;
         ruleEditorTitle.textContent = ruleEditing ? (ruleEditing.key ? T('rules.edit', { name: ruleEditing.name }) : T('rules.new')) : '';
-        if (ruleError) ruleErrorBody.replaceChildren(note(ruleError, true, function () { ruleError = ''; })); else ruleErrorBody.replaceChildren();
+        redraw(ruleErrorBody, ruleError ? [errorNote(ruleError, function () { ruleError = ''; })] : []);
         F.requestResize();
       }
       async function saveRule() {
@@ -1317,19 +2234,35 @@
         const name = ruleNameInput.value.trim();
         const action = ruleActionSelect.value;
         const domains = ruleDomainsInput.value.split('\n').map(function (line) { return line.trim(); }).filter(Boolean);
-        const url = ruleUrlInput.value.trim();
+        const clients = words(ruleClientsInput.value);
+        const badClient = clients.find(function (client) { return !validClient(client); });
+        const fromFile = ruleSourceSelect.value === 'file';
+        const url = fromFile ? '' : ruleUrlInput.value.trim();
+        const file = fromFile ? ruleFileSelect.value : '';
+        const proxy = fromFile ? '' : ruleProxyInput.value.trim();
+        const proxyUser = proxy ? ruleProxyUserInput.value.trim() : '';
+        const typedPassword = proxy ? ruleProxyPasswordInput.value : '';
+        const categories = geositeCategories(ruleCategoryInput.value);
         let interval;
         try {
           interval = wholeNumber('interval_hours');
           ruleError = '';
         } catch (e) {
-          ruleError = F.errorText(e);
+          ruleError = e;
         }
-        if (!ruleError && !name) ruleError = T('error.nameRequired');
-        if (!ruleError && !domains.length && !url) ruleError = T('error.domainsOrUrl');
-        if (!ruleError && domains.length > MAX_DOMAINS) ruleError = T('error.domainsMax');
-        if (!ruleError && url && (url.length > 4096 || !/^https?:\/\/[^@\s\/?#]+(?:\/[^\s#]*)?(?:\?[^\s#]*)?$/i.test(url))) ruleError = T('error.url');
-        if (!ruleError && action === 'forward' && !ruleGroupSelect.value) ruleError = T('error.groupRequired');
+        if (!ruleError && !name) ruleError = pageError('error.nameRequired');
+        if (!ruleError && fromFile && !file) ruleError = pageError('error.fileRequired');
+        if (!ruleError && badClient) ruleError = pageError('error.client', { value: badClient });
+        if (!ruleError && clients.length > MAX_CLIENTS) ruleError = pageError('error.maxClients');
+        if (!ruleError && !domains.length && !url && !file && !clients.length) ruleError = pageError('error.domainsOrUrl');
+        if (!ruleError && domains.length > MAX_DOMAINS) ruleError = pageError('error.domainsMax');
+        if (!ruleError && url && (url.length > 4096 || !/^https?:\/\/[^@\s\/?#]+(?:\/[^\s#]*)?(?:\?[^\s#]*)?$/i.test(url))) ruleError = pageError('error.url');
+        if (!ruleError && !categories) ruleError = pageError('error.category');
+        if (!ruleError && proxy && !validProxy(proxy)) ruleError = pageError('error.proxy');
+        if (!ruleError && typedPassword && !proxyUser) ruleError = pageError('error.proxyUser');
+        const upstream = ruleGroupSelect.value;
+        if (!ruleError && action === 'forward' && !upstream) ruleError = pageError('error.groupRequired');
+        if (!ruleError && action === 'forward' && !groupRecords.some(function (group) { return group.key === upstream; })) ruleError = pageError('error.groupMissing', { name: upstream });
         if (ruleError) {
           renderRuleEditor();
           return;
@@ -1337,8 +2270,9 @@
         const key = ruleEditing.key || ruleKey(name, function (candidate) { return ruleRecords.some(function (record) { return record.key === candidate; }); });
         const previous = ruleRecords.find(function (record) { return record.key === key; });
         const enabled = ruleEnabledInput.checked;
-        const data = Object.assign({}, previous && previous.data || {}, { name, action, domains, url, interval_hours: interval, interface: ruleInterfaceInput.value.trim(), enabled });
+        const data = Object.assign({}, previous && previous.data || {}, { name, action, clients, domains, url, file, category: categories.join(', '), interval_hours: interval, interface: fromFile ? '' : ruleInterfaceInput.value.trim(), proxy, proxy_username: proxyUser, enabled });
         if (action === 'forward') data.upstream = ruleGroupSelect.value; else delete data.upstream;
+        keepPassword(data, typedPassword, proxyUser, passwordSaved);
         setBusy(ruleSaveButton, true, T('status.saving'));
         setStatus('status.saving');
         try {
@@ -1348,7 +2282,7 @@
           setStatus('status.saved');
           notify(T('toast.ruleSaved'));
         } catch (e) {
-          ruleError = F.errorText(e);
+          ruleError = e;
           setStatus('status.saveFailed');
         } finally {
           setBusy(ruleSaveButton, false);
@@ -1397,15 +2331,38 @@
         if (!number) return '—';
         return new Date(number).toLocaleString(F.locale === 'en-US' ? 'en-US' : 'zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
       }
+      function listFormat(format) {
+        const names = { text: T('format.text'), yaml: 'YAML', json: 'sing-box JSON', srs: 'sing-box .srs', mrs: 'Mihomo .mrs', geosite: 'geosite.dat' };
+        return names[format] || String(format);
+      }
+      function updatingList(key) {
+        const updating = view && view.updating;
+        return updating && typeof updating === 'object' && updating[key] || null;
+      }
+      function updatingPill(updating) {
+        if (updating.state !== 'running') return pill(T('list.waiting'), 'off');
+        const done = Number(updating.bytes) || 0;
+        const total = Number(updating.total) || 0;
+        const text = !done ? T('list.updating') : (total ? T('list.updatingOf', { done: bytes(done), total: bytes(total) }) : T('list.updatingBytes', { done: bytes(done) }));
+        const node = pill(text, 'live');
+        node.classList.add('dns-updating');
+        return node;
+      }
       function listCell(record) {
         const data = ruleData(record);
-        if (!data.url) return '—';
+        if (!data.url && !data.file) return '—';
         const state = view && view.lists && view.lists[record.key];
-        if (!state || (!state.revision && state.state !== 'error')) return pill(T('list.never'), 'off');
-        const parts = [];
+        const updating = updatingList(record.key);
+        const parts = updating ? [updatingPill(updating)] : [];
+        if (!state || (!state.revision && state.state !== 'error')) return parts[0] || pill(T('list.never'), 'off');
         if (state.revision) parts.push(F.h('span', { text: T('list.ok', { count: count(state.entries), time: when(state.fetched_at) }) }));
         if (state.state === 'error') parts.push(F.h('span', { className: 'dns-error-text', text: T('list.error', { error: String(state.error || '') }) }));
-        if (ruleEnabled(record) && state.next_at) parts.push(F.h('span', { className: F.classes.description, text: T('list.next', { time: when(state.next_at) }) }));
+        const details = [];
+        if (data.file) details.push(String(data.file));
+        if (state.revision && state.format && listFormat(state.format) !== data.file) details.push(listFormat(state.format));
+        if (state.revision && state.skipped) details.push(T('list.skipped', { count: count(state.skipped) }));
+        if (ruleEnabled(record) && state.next_at) details.push(T('list.next', { time: when(state.next_at) }));
+        if (details.length) parts.push(F.h('span', { className: F.classes.description, text: details.join(' · ') }));
         return F.h('div', { className: F.classes.stack + ' dns-list-state' }, parts);
       }
       function ruleHits(key) {
@@ -1414,18 +2371,21 @@
         const found = rules.find(function (rule) { return rule.key === key; });
         return found ? count(found.hits) : '—';
       }
-      // A status poll keeps the rule rows (their Update/Edit/Delete buttons,
-      // focus and a click in progress) and rewrites only entries, list state
-      // and hits; changed records, read-only mode or language rebuild them.
+      // For what a poll or a reload draws: changes the nodes on the page in
+      // place, so a click under way, the focus and selected text outlive it.
+      // An older host has no F.patch: there the part is rebuilt.
+      function redraw(parent, nodes) {
+        if (F.patch) F.patch(parent, nodes);
+        else parent.replaceChildren.apply(parent, nodes);
+      }
       function setLive(holder, value) {
-        if (value instanceof Node) { holder.replaceChildren(value); return; }
-        const text = value == null || value === '' ? '—' : String(value);
-        if (holder.textContent !== text || holder.children.length) holder.textContent = text;
+        redraw(holder, [value instanceof Node ? value : document.createTextNode(value == null || value === '' ? '—' : String(value))]);
       }
       function ruleEntries(record) {
         const data = ruleData(record);
         const state = view && view.lists && view.lists[record.key];
         const domains = Array.isArray(data.domains) ? data.domains.length : 0;
+        if (!domains && !data.url && !data.file && ruleClients(record).length) return T('value.allNames');
         return state && state.revision ? count(domains) + ' + ' + count(state.entries) : count(domains);
       }
       function fillRuleLive(live, record) {
@@ -1433,52 +2393,59 @@
         setLive(live.list, listCell(record));
         setLive(live.hits, ruleHits(record.key));
       }
+      // The rows keep their nodes across status polls (buttons, focus, a click
+      // under way, selected text): only entries, list state and hits change.
       function renderRules() {
-        const shape = JSON.stringify([F.locale || '', readOnly(), ruleRecords]);
-        if (shape === rulesShape) {
-          ruleRecords.forEach(function (record) { const live = ruleLive.get(record.key); if (live) fillRuleLive(live, record); });
-          return;
-        }
-        rulesShape = shape;
-        ruleLive.clear();
-        rulesBody.replaceChildren();
+        renderProxyChoices();
         if (!ruleRecords.length) {
-          rulesBody.appendChild(empty(T('empty.rules')));
+          redraw(rulesBody, [empty(T('empty.rules'))]);
           F.requestResize();
           return;
         }
         const sorted = ruleRecords.slice().sort(function (a, b) { return ruleName(a).localeCompare(ruleName(b)); });
-        rulesBody.appendChild(nodeTable(
+        redraw(rulesBody, [nodeTable(
           [T('col.name'), T('col.action'), T('col.entries'), T('col.list'), T('col.hits'), T('col.enabled'), ''],
           sorted.map(function (record) {
             const data = ruleData(record);
             const enabled = ruleEnabled(record);
             const action = ['block', 'allow', 'forward'].includes(data.action) ? data.action : 'block';
+            // Without its group a rule set does nothing.
+            // As the plugin decides it: its default group always exists, one that is switched off does not.
+            const group = data.upstream === RECORD_KEY ? upstreamRecord : groupRecords.find(function (item) {
+              return item.key === data.upstream && item.enabled !== false && (item.data || {}).enabled !== false;
+            });
+            const groupMissing = action === 'forward' && data.upstream !== RECORD_KEY && !group;
+            const groupGone = action === 'forward' && !(group && group.data && (group.data.servers || []).length);
             const live = { entries: F.h('span'), list: F.h('div'), hits: F.h('span') };
-            ruleLive.set(record.key, live);
             fillRuleLive(live, record);
             const buttons = [];
-            if (enabled && data.url) buttons.push(rowButton('action.update', function () { refreshLists(record.key); }));
+            if (enabled && (data.url || data.file)) buttons.push(rowButton('action.update', function () { refreshLists(record.key); }));
             buttons.push(rowButton('action.edit', function () { openRuleEditor(record); }));
             buttons.push(rowButton('action.delete', function () { deleteRule(record); }, true));
+            const clients = ruleClients(record);
             return [
-              F.h('span', { text: ruleName(record) }),
-              T('value.' + action) + (action === 'forward' ? ' → ' + String(data.upstream || '') : ''),
+              F.h('span', { className: 'dns-server' }, [
+                F.h('span', { text: ruleName(record) }),
+                clients.length ? mono(F.h('span', { className: 'dns-log-below', text: clientsText(clients), attrs: { title: clients.join(', ') } })) : null
+              ]),
+              T('value.' + action) + (action === 'forward' ? ' → ' + (groupMissing ? T('value.groupMissing', { name: String(data.upstream || '') }) : String(data.upstream || '')) : ''),
               live.entries,
               live.list,
               live.hits,
-              pill(T(enabled ? 'value.enabled' : 'value.disabled'), enabled ? 'live' : 'off'),
+              pill(T(enabled ? groupGone ? 'value.groupGone' : 'value.enabled' : 'value.disabled'), enabled ? groupGone ? 'warn' : 'live' : 'off'),
               F.h('div', { className: 'dns-row-actions' }, buttons)
             ];
           }),
-          ['wrap', 'wrap', null, 'wrap', null, 'status', 'actions']
-        ));
+          ['wrap', 'wrap', null, 'wrap', null, 'status', 'actions'],
+          sorted.map(function (record) { return record.key; })
+        )]);
         F.requestResize();
       }
 
       // ---- status -------------------------------------------------------
 
       function statusRecord() { return view && view.status && typeof view.status === 'object' ? view.status : null; }
+      function exitsRecord() { return view && view.exits && typeof view.exits === 'object' ? view.exits : {}; }
       function statsRecord() { return view && view.stats && typeof view.stats === 'object' ? view.stats : null; }
       async function loadStatus() {
         if (statusInFlight) return;
@@ -1492,7 +2459,15 @@
         } finally {
           statusInFlight = false;
           renderStatus();
+          followUpdates();
         }
+      }
+      // While lists are being read or wait for it, the status is read more often.
+      function followUpdates() {
+        window.clearTimeout(updatingTimer);
+        const updating = view && view.updating;
+        if (viewError || !updating || !Object.keys(updating).length || document.visibilityState === 'hidden') return;
+        updatingTimer = window.setTimeout(function () { loadStatus(); }, UPDATING_REFRESH_MS);
       }
       function stat(labelKey, value) {
         return F.stat(T(labelKey), value);
@@ -1515,21 +2490,20 @@
           answered += Number(server.answered || 0);
           total += Number(server.answered || 0) * Number(server.average_ms || 0);
         });
-        kpiStrip.replaceChildren(
+        redraw(kpiStrip, [
           F.h('div', { className: F.classes.stat }, [F.h('span', { className: F.classes.statLabel, text: T('kpi.state') }), stateValue]),
           stat('kpi.queries', stats ? count(stats.queries) : '—'),
           stat('kpi.hitRate', hitRate),
           stat('kpi.cache', cache),
           stat('kpi.blocked', stats ? count(stats.blocked) : '—'),
           stat('kpi.latency', answered > 0 ? ms(total / answered) : '—')
-        );
+        ]);
       }
       function renderListeners() {
-        listenBody.replaceChildren();
         const record = statusRecord();
-        if (viewError) listenBody.appendChild(note(viewError, true));
+        const parts = viewError ? [note(viewError, true)] : [];
         if (!record || record.state === 'disabled') {
-          listenBody.appendChild(empty(T('empty.notRunning')));
+          redraw(listenBody, parts.concat(empty(T('empty.notRunning'))));
           return;
         }
         const listeners = Array.isArray(record.listeners) ? record.listeners : [];
@@ -1537,7 +2511,7 @@
           // The state is a short pill (on a phone it shares a line with the
           // interface); a bind error gets a column of its own.
           const failed = listeners.some(function (listener) { return !listener.listening; });
-          listenBody.appendChild(nodeTable(
+          parts.push(nodeTable(
             [T('col.interface'), T('col.address'), T('col.port'), T('col.state')].concat(failed ? [T('col.error')] : []),
             listeners.map(function (listener) {
               const row = [
@@ -1546,50 +2520,64 @@
                 mono(F.h('span', { text: String(listener.port || '—') })),
                 listener.listening ? pill(T('value.listening'), 'live') : pill(T('value.bindFailed'), 'error')
               ];
-              if (failed) row.push(listener.error ? F.h('span', { className: 'dns-error-text', text: String(listener.error) }) : '—');
+              if (failed) row.push(listener.error ? F.h('span', { className: 'dns-error-text', text: reasonText(listener.error) }) : '—');
               return row;
             }),
             ['mono', 'mono wrap', null, 'status', 'wrap']
           ));
         } else {
-          listenBody.appendChild(empty(T('empty.listeners')));
+          parts.push(empty(T('empty.listeners')));
         }
         const problems = Array.isArray(record.problems) ? record.problems : [];
         if (problems.length) {
-          listenBody.appendChild(F.h('h3', { className: 'dns-section-title', text: T('listen.problems') }));
-          problems.forEach(function (problem) { listenBody.appendChild(note(String(problem))); });
+          parts.push(F.h('h3', { className: 'dns-section-title', text: T('listen.problems') }));
+          problems.forEach(function (problem) { parts.push(note(reasonText(problem))); });
         }
+        redraw(listenBody, parts);
       }
       function renderUpstreamStats() {
-        statsBody.replaceChildren();
         const stats = statsRecord();
         if (!stats) {
-          statsBody.appendChild(empty(T('empty.notRunning')));
+          redraw(statsBody, [empty(T('empty.notRunning'))]);
           return;
         }
-        statsBody.appendChild(F.h('div', { className: F.classes.grid }, [
+        const parts = [F.h('div', { className: F.classes.grid }, [
           stat('total.forwarded', count(stats.forwarded)),
           stat('total.coalesced', count(stats.coalesced)),
           stat('total.failed', count(stats.failed)),
           stat('total.timeouts', count(stats.timeouts))
-        ]));
+        ].concat(
+          stats.stale ? [stat('total.stale', count(stats.stale))] : [],
+          stats.refreshes ? [stat('total.refreshes', count(stats.refreshes))] : [],
+          stats.connections ? [stat('total.connections', count(stats.connections))] : [],
+          stats.exits ? [stat('total.exitAddresses', count(stats.exits.held))] : []
+        ))];
+        const exits = exitsRecord();
+        const exitError = exits.state === 'failed' ? exits.error : (stats.exits ? stats.exits.error : '');
+        if (exits.state === 'waiting') parts.push(empty(T('exits.waiting')));
+        if (exits.state === 'unsupported') parts.push(note(T('exits.unsupported')));
+        if (exitError) parts.push(note(T('exits.failed', { error: exitError }), true));
         // Every group's servers, the default group first; a server that
         // reports without groups has the default group only.
         const groups = Array.isArray(stats.groups) && stats.groups.length ? stats.groups : [{ key: RECORD_KEY, upstreams: stats.upstreams }];
         groups.forEach(function (group) {
           if (groups.length > 1) {
-            const title = T('stats.group', { name: String(group.key || '') }) + (group.interface ? ' · ' + group.interface : '');
-            statsBody.appendChild(F.h('h3', { className: 'dns-section-title', text: title }));
+            const title = groupName(group.key) + (group.interface ? ' · ' + group.interface : '');
+            parts.push(F.h('h3', { className: 'dns-section-title dns-named', text: title }));
           }
-          renderServerTable(Array.isArray(group.upstreams) ? group.upstreams : []);
+          parts.push(serverTable(Array.isArray(group.upstreams) ? group.upstreams : [], !!exitOfGroup(group.key)));
         });
+        redraw(statsBody, parts);
       }
-      function renderServerTable(servers) {
-        if (!servers.length) {
-          statsBody.appendChild(empty(T('empty.upstreams')));
-          return;
-        }
-        statsBody.appendChild(nodeTable(
+      // An upstream group as people know it: a VPN exit's has the exit's name.
+      function exitOfGroup(key) { return String(key || '').startsWith(EXIT_GROUP) ? String(key).slice(EXIT_GROUP.length) : ''; }
+      function groupName(key) {
+        const exit = exitOfGroup(key);
+        return exit ? T('choice.exit', { name: exit }) : T('stats.group', { name: String(key || '') });
+      }
+      function serverTable(servers, exit) {
+        if (!servers.length) return empty(T(exit ? 'empty.exitServers' : 'empty.upstreams'));
+        const table = nodeTable(
           [T('col.server'), T('col.sent'), T('col.answered'), T('col.failed'), T('col.timeouts'), T('col.average'), T('col.last')],
           servers.map(function (server) {
             const answered = Number(server.answered || 0);
@@ -1598,7 +2586,8 @@
                 mono(F.h('span', { text: String(server.server || '—') })),
                 server.demoted
                   ? F.h('span', { className: F.classes.status + ' dns-demoted', text: T('server.demoted'), attrs: { 'data-tone': 'warn', title: T('server.demotedHint') } })
-                  : null
+                  : null,
+                server.error ? F.h('span', { className: 'dns-error-text', text: reasonText(server.error) }) : null
               ]),
               count(server.sent),
               count(server.answered),
@@ -1609,10 +2598,33 @@
             ];
           }),
           ['wrap']
-        ));
+        );
+        table.className = 'dns-servers';
+        return table;
+      }
+      // What the switch in the settings comes to: which exits have clients
+      // here, and which servers those are asked of. Saved settings only.
+      function renderFollow() {
+        const follow = statusRecord() && statusRecord().follow;
+        const state = follow && follow.state || 'off';
+        const parts = [];
+        if (state === 'waiting' || state === 'unread' || state === 'idle') {
+          parts.push(pill(T('follow.' + state), state === 'idle' ? 'off' : 'warn'), F.h('span', { text: T('follow.' + state + 'Hint') }));
+        } else if (state === 'active') {
+          const exits = Array.isArray(follow.exits) ? follow.exits : [];
+          const works = function (exit) { return !!exit.interface && Array.isArray(exit.servers) && exit.servers.length > 0; };
+          parts.push(pill(T('follow.active'), exits.every(works) ? 'live' : 'warn'));
+          exits.forEach(function (exit) {
+            const servers = (Array.isArray(exit.servers) ? exit.servers : []).map(function (server) { return String(server).replace(/:53$/, ''); });
+            parts.push(F.h('span', { text: T(works(exit) ? 'follow.exit' : exit.interface ? 'follow.exitNoServer' : 'follow.exitDown', { name: exit.key, count: count(exit.clients), servers: servers.join(', ') }) }));
+          });
+        }
+        redraw(followBody, parts);
+        followBody.hidden = !parts.length;
       }
       function renderStatus() {
         renderKpis();
+        renderFollow();
         renderListeners();
         renderUpstreamStats();
         renderRules();
@@ -1636,43 +2648,66 @@
       async function lookup() {
         if (pendingButton) return;
         const name = lookupNameInput.value.trim();
+        const client = lookupClientInput.value.trim();
         lookupResult = null;
-        lookupError = name ? '' : T('error.lookupName');
+        lookupError = name ? '' : pageError('error.lookupName');
         if (!name) {
           renderLookup();
           return;
         }
         await runTask(lookupButton, T('action.lookup'), async function () {
           try {
-            const response = await F.action('lookup', { name, type: lookupTypeSelect.value });
+            const response = await F.action('lookup', Object.assign({ name, type: lookupTypeSelect.value }, client ? { client } : {}));
             lookupResult = response && response.result && typeof response.result === 'object' ? response.result : {};
           } catch (e) {
-            lookupError = F.errorText(e);
+            lookupError = e;
           }
         });
         renderLookup();
         loadStatus();
       }
+      // What became of the addresses of a name in a group marked for the VPN
+      // exit: whether they are in VPN Core's table, and if not, why.
+      function exitResult(exit) {
+        const params = { count: count(exit.addresses), kept: count(exit.kept) };
+        const failed = exit.error ? T('exits.failed', { error: String(exit.error) }) : '';
+        switch (exit.state) {
+          case 'kept': return { text: T('exit.kept', params), tone: 'live', hint: T('exit.keptHint') };
+          case 'partly': return { text: T('exit.partly', params), tone: 'warn', hint: failed ? '' : T('exit.gone'), error: failed };
+          case 'no_address': return { text: T('exit.none'), tone: 'off' };
+          case 'waiting': return { text: T('exit.notNeeded'), tone: 'off', hint: T('exits.waiting') };
+          case 'unsupported': return { text: T('exit.missed'), tone: 'warn', hint: T('exits.unsupported') };
+          default: return { text: T('exit.missed'), tone: 'warn', hint: failed ? '' : T('exit.gone'), error: failed };
+        }
+      }
       function renderLookup() {
-        lookupBody.replaceChildren();
-        if (lookupError) lookupBody.appendChild(note(lookupError, true, function () { lookupError = ''; }));
+        const parts = [];
+        if (lookupError) parts.push(errorNote(lookupError, function () { lookupError = ''; }));
         const result = lookupResult;
         if (!result) {
+          redraw(lookupBody, parts);
           F.requestResize();
           return;
         }
         let source = result.source ? T('source.' + result.source) : '—';
-        if (result.rule) source += ' · ' + result.rule;
+        if (result.rule) source += ' · ' + ruleNamed(result.rule);
         if (result.server) source += ' · ' + result.server;
-        if (result.upstream && result.upstream !== RECORD_KEY) source += ' · ' + T('stats.group', { name: result.upstream });
-        lookupBody.appendChild(F.h('div', { className: F.classes.grid + ' dns-lookup-stats' }, [
+        if (result.upstream && result.upstream !== RECORD_KEY) source += ' · ' + groupName(result.upstream);
+        const exit = result.through_exit && typeof result.through_exit === 'object' ? exitResult(result.through_exit) : null;
+        parts.push(F.h('div', { className: F.classes.grid + ' dns-lookup-stats' }, [
           F.stat(T('lookup.source'), source),
           F.stat(T('lookup.rcode'), result.rcode || '—'),
-          F.stat(T('lookup.elapsed'), result.elapsed_ms == null ? '—' : ms(result.elapsed_ms))
+          F.stat(T('lookup.elapsed'), result.elapsed_ms == null ? '—' : ms(result.elapsed_ms)),
+          exit ? F.h('div', { className: F.classes.stat + ' dns-lookup-exit' }, [
+            F.h('span', { className: F.classes.statLabel, text: T('lookup.exit') }),
+            F.h('span', { className: F.classes.statValue }, [pill(exit.text, exit.tone)])
+          ]) : null
         ]));
+        if (exit && exit.hint) parts.push(empty(exit.hint));
+        if (exit && exit.error) parts.push(note(exit.error, true));
         const answers = Array.isArray(result.answers) ? result.answers : [];
         if (answers.length) {
-          lookupBody.appendChild(nodeTable(
+          parts.push(nodeTable(
             [T('col.type'), T('col.ttl'), T('col.data')],
             answers.map(function (answer) {
               return [answer.type, answer.ttl, mono(F.h('span', { text: String(answer.data == null ? '' : answer.data) }))];
@@ -1680,10 +2715,232 @@
             [null, null, 'wrap']
           ));
         } else {
-          lookupBody.appendChild(F.h('div', { className: F.classes.stack }, [empty(T('empty.answers'))]));
+          parts.push(F.h('div', { className: F.classes.stack }, [empty(T('empty.answers'))]));
         }
+        redraw(lookupBody, parts);
         F.requestResize();
       }
+
+      // ---- query log ----------------------------------------------------
+
+      function logOn() { return !!(settingsRecord && settingsRecord.data && settingsRecord.data.query_log === true); }
+      // Reads the newest part of the log, or with `more` the one after it. For
+      // another filter than that of the rows shown there is none after it.
+      async function loadLog(more) {
+        if (!logOn()) {
+          logPage = null;
+          renderLog();
+          return;
+        }
+        window.clearTimeout(logTimer);
+        const asked = ++logAsked;
+        const search = logSearchInput.value.trim();
+        const payload = { search, result: logResultSelect.value, limit: LOG_PAGE };
+        const text = search.toLowerCase();
+        // The log knows rule sets by key, the reader by name.
+        if (text) payload.rules = ruleRecords.filter(function (record) { return ruleName(record).toLowerCase().includes(text); }).map(function (record) { return record.key; });
+        const filter = payload.result + ' ' + search;
+        if (more && logPage && logPage.next && logPage.filter === filter) payload.before = logPage.next;
+        else more = false;
+        try {
+          const response = await F.action('query_log', payload);
+          if (asked !== logAsked) return;
+          const result = response && response.result && typeof response.result === 'object' ? response.result : {};
+          const entries = Array.isArray(result.entries) ? result.entries : [];
+          result.entries = more ? logPage.entries.concat(entries) : entries;
+          result.filtered = !!search || payload.result !== 'all';
+          result.filter = filter;
+          logPage = result;
+          logError = '';
+        } catch (e) {
+          if (asked !== logAsked) return;
+          logError = F.errorText(e);
+        }
+        renderLog();
+      }
+      function loadLogSoon() {
+        window.clearTimeout(logTimer);
+        logTimer = window.setTimeout(function () { loadLog(); }, 300);
+      }
+      async function toggleLog() {
+        if (readOnly() || pendingButton) return;
+        const on = !logOn();
+        await runTask(logToggleButton, T('status.saving'), async function () {
+          try {
+            // Only this field changes; edits in the settings form stay there.
+            const records = await listResource('settings', 1);
+            const current = defaultRecord(records);
+            await F.data.upsert('settings', RECORD_KEY, Object.assign({}, current && current.data || {}, { query_log: on }), { enabled: true });
+            settingsRecord = defaultRecord(await listResource('settings', 1));
+            notify(T(on ? 'toast.logOn' : 'toast.logOff'));
+          } catch (e) {
+            notifyError(e);
+          }
+        });
+        await loadLog();
+      }
+      async function clearLog() {
+        if (readOnly() || pendingButton) return;
+        await runTask(logClearButton, T('action.logClear'), async function () {
+          try {
+            await F.action('clear_query_log', {});
+            notify(T('toast.logCleared'));
+          } catch (e) {
+            notifyError(e);
+          }
+        });
+        await loadLog();
+      }
+      // The rule set the buttons of the log write to: `quick_block` or
+      // `quick_allow`, or another one if that was made into something else.
+      function quickSet(action) {
+        return ruleRecords.find(function (record) { return /^quick_(?:allow|block)(?:-\d+)?$/.test(record.key) && record.key.startsWith('quick_' + action) && ruleData(record).action === action && !ruleClients(record).length; }) || null;
+      }
+      function quickHas(action, name) {
+        const set = quickSet(action);
+        return !!set && ruleEnabled(set) && (set.data.domains || []).includes(name);
+      }
+      // What a click may do about a name: block it, or allow it when it is
+      // blocked. Nothing for names a rule set cannot hold.
+      function quickAction(entry) {
+        const name = String(entry.name || '');
+        if (entry.source === 'hosts' || name.length > 253 || !/^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*$/.test(name)) return '';
+        if (quickHas('allow', name)) return 'block';
+        if (quickHas('block', name)) return 'allow';
+        return entry.source === 'blocked' ? 'allow' : 'block';
+      }
+      function covers(entry, name) {
+        const exact = entry.startsWith('=');
+        const domain = entry.replace(/^=/, '').replace(/^\*?\./, '').replace(/\.$/, '').toLowerCase();
+        return name === domain || !exact && name.endsWith('.' + domain);
+      }
+      // The rule set that lets a name through all the same: for everyone, else
+      // for its clients. One for clients without domains and lists is for
+      // every name.
+      function stillAllowing(records, name) {
+        const allowing = records.filter(function (record) {
+          const data = ruleData(record), domains = data.domains || [];
+          return ruleEnabled(record) && data.action === 'allow' && (domains.some(function (domain) { return covers(domain, name); }) || !domains.length && !data.url && !data.file && ruleClients(record).length > 0);
+        });
+        return allowing.find(function (record) { return !ruleClients(record).length; }) || allowing[0];
+      }
+      async function quickRule(name, action) {
+        try {
+          ruleRecords = (await listResource('rules', MAX_RULE_SETS)).filter(function (record) { return record && record.key; });
+          const set = quickSet(action);
+          const other = quickSet(action === 'block' ? 'allow' : 'block');
+          const held = other && (other.data.domains || []).includes(name);
+          [set, held ? other : null].forEach(function (record) {
+            if (record && ruleEditing && ruleEditing.key === record.key) throw new Error(T('error.quickEditing', { name: ruleName(record) }));
+          });
+          if (set && !ruleEnabled(set)) throw new Error(T('error.quickDisabled', { name: ruleName(set) }));
+          const domains = set && set.data.domains || [];
+          if (!domains.includes(name) && domains.length >= MAX_DOMAINS) throw new Error(T('error.domainsMax'));
+          if (!set && ruleRecords.length >= MAX_RULE_SETS) throw new Error(T('error.rulesFull'));
+          if (held) {
+            const rest = other.data.domains.filter(function (domain) { return domain !== name; });
+            if (rest.length || other.data.url || other.data.file) await F.data.upsert('rules', other.key, withoutPassword(Object.assign({}, other.data, { domains: rest })), { enabled: ruleEnabled(other) });
+            else await F.data.delete('rules', other.key);
+          }
+          if (!domains.includes(name)) {
+            const key = set ? set.key : ruleKey('quick_' + action, function (candidate) { return ruleRecords.some(function (record) { return record.key === candidate; }); });
+            const data = set ? withoutPassword(Object.assign({}, set.data)) : { name: T('quick.' + action), action, enabled: true };
+            data.domains = domains.concat([name]);
+            await F.data.upsert('rules', key, data, { enabled: true });
+          }
+          const allowing = action === 'block' && stillAllowing(ruleRecords.filter(function (record) { return record !== other || (record.data.domains || []).some(function (domain) { return domain !== name && covers(domain, name); }); }), name);
+          if (allowing) notify(T(ruleClients(allowing).length ? 'toast.quickCoveredFor' : 'toast.quickCovered', { name, rule: ruleName(allowing) }));
+          else notify(T(action === 'block' ? 'toast.quickBlock' : 'toast.quickAllow', { name }));
+        } catch (e) {
+          notifyError(e);
+        }
+        await reloadGroupsAndRules();
+        loadStatus();
+      }
+      // One after the other: each reads the rule sets the one before has written.
+      let quickRules = Promise.resolve();
+      function queueQuickRule(name, action) {
+        quickRules = quickRules.then(function () { return quickRule(name, action); });
+        return quickRules;
+      }
+      // A record read from the host shows a placeholder for its password;
+      // left out, the host keeps the password.
+      function withoutPassword(data) {
+        delete data.proxy_password;
+        return data;
+      }
+      function logTime(value) {
+        const at = new Date(Number(value) || 0);
+        const locale = F.locale === 'en-US' ? 'en-US' : 'zh-CN';
+        const time = at.toLocaleTimeString(locale, { hour12: false });
+        return at.toDateString() === new Date().toDateString() ? time : at.toLocaleDateString(locale, { month: '2-digit', day: '2-digit' }) + ' ' + time;
+      }
+      function below(text) { return F.h('span', { className: 'dns-log-below', text }); }
+      function logRow(entry) {
+        const upstream = [];
+        if (entry.upstream && entry.upstream !== RECORD_KEY) upstream.push(exitOfGroup(entry.upstream) ? F.h('span', { text: groupName(entry.upstream) }) : mono(F.h('span', { text: String(entry.upstream) })));
+        if (entry.server) upstream.push(mono(below(String(entry.server))));
+        const exit = entry.exit;
+        if (exit && exit.addresses > 0) {
+          const params = { kept: count(exit.kept), count: count(exit.addresses) };
+          if (exit.kept >= exit.addresses) upstream.push(pill(T('log.exitKept'), 'live'));
+          else upstream.push(pill(T(exit.kept > 0 ? 'log.exitPartly' : 'log.exitMissed', params), 'warn'));
+        }
+        const action = quickAction(entry);
+        let button = null;
+        if (action) {
+          const target = quickSet(action);
+          button = rowButton('action.' + action + 'Name', function () { return queueQuickRule(String(entry.name), action); }, action === 'block');
+          if (!readOnly()) button.title = T('hint.quick', { name: entry.name, rule: target ? ruleName(target) : T('quick.' + action) });
+        }
+        return [
+          logTime(entry.time),
+          mono(F.h('span', { text: String(entry.client || '—') })),
+          F.h('span', { className: 'dns-server' }, [mono(F.h('span', { text: String(entry.name || '.') })), below(String(entry.type || ''))]),
+          F.h('span', { className: 'dns-server' }, [
+            pill(T('source.' + entry.source), SOURCE_TONES[entry.source] || 'off'),
+            entry.rcode && entry.rcode !== 'NOERROR' ? mono(F.h('span', { text: String(entry.rcode) })) : null,
+            entry.rule ? below(ruleNamed(entry.rule)) : null
+          ]),
+          upstream.length ? F.h('span', { className: 'dns-server' }, upstream) : '—',
+          Number(entry.elapsed_ms) < 0.1 ? T('unit.instant') : ms(entry.elapsed_ms),
+          F.h('div', { className: 'dns-row-actions' }, [button])
+        ];
+      }
+      function renderLog() {
+        const on = logOn();
+        logControls.hidden = !on;
+        logClear.hidden = logRefresh.hidden = !on;
+        const parts = [];
+        if (logError && on) parts.push(note(logError, true, function () { logError = ''; }));
+        const entries = on && logPage ? logPage.entries : [];
+        if (!on) parts.push(empty(T('log.off')));
+        else if (logPage && !logPage.enabled) parts.push(empty(T('empty.notRunning')));
+        else if (logPage && !entries.length) parts.push(empty(T(logPage.filtered ? 'log.noMatch' : 'log.none')));
+        if (entries.length) {
+          // A refresh keeps the rows already shown (and text selected in
+          // them); new queries come in above.
+          parts.push(nodeTable(
+            [T('col.time'), T('col.client'), T('col.query'), T('col.result'), T('col.upstream'), T('col.elapsed'), ''],
+            entries.map(logRow),
+            [null, 'mono wrap', 'wrap', 'wrap', 'wrap', null, 'actions'],
+            entries.map(function (entry) { return entry.sequence; })
+          ));
+        }
+        redraw(logBody, parts);
+        logFoot.hidden = !entries.length;
+        logMore.hidden = !(logPage && logPage.next);
+        logTotal.textContent = entries.length ? T('log.total', { total: count(logPage.total), capacity: count(logPage.capacity) }) : '';
+        F.requestResize();
+      }
+      const logControls = F.h('div', { className: 'dns-log-row' }, [field('field.logSearch', logSearchInput), field('field.logResult', logResultSelect)]);
+      const logFoot = F.h('div', { className: F.classes.toolbar + ' dns-log-foot' }, [logTotal, logMore]);
+      // Hidden as a whole: setButtonState shows the button it is given.
+      const logClear = F.h('div', null, [logClearButton]);
+      const logRefresh = F.h('div', null, [logRefreshButton]);
+      logSearchInput.addEventListener('input', loadLogSoon);
+      logSearchInput.addEventListener('keydown', function (event) { if (event.key === 'Enter') loadLog(); });
+      logResultSelect.addEventListener('change', function () { loadLog(); });
 
       // ---- page ---------------------------------------------------------
 
@@ -1698,21 +2955,28 @@
         renderGroupEditor();
         renderRuleEditor();
         syncRuleForm();
+        renderInterfaceChoices();
+        renderFileChoices();
         renderHosts();
         renderGroups();
         renderStatus();
         renderLookup();
+        renderLog();
+        upstreamEncrypted.sync();
+        groupEncrypted.sync();
       }
-      F.onLocaleChange(function () { rulesShape = ''; refreshI18n(); syncRuleForm(); });
-      if (F.onReadOnlyChange) F.onReadOnlyChange(function () { rulesShape = ''; syncButtons(); renderHosts(); renderGroups(); renderRules(); });
-      lookupNameInput.addEventListener('keydown', function (event) {
-        if (event.key === 'Enter') lookup();
+      F.onLocaleChange(function () { refreshI18n(); syncRuleForm(); });
+      if (F.onReadOnlyChange) F.onReadOnlyChange(function () { syncButtons(); renderHosts(); renderGroups(); renderRules(); renderLog(); });
+      [lookupNameInput, lookupClientInput].forEach(function (control) {
+        control.addEventListener('keydown', function (event) {
+          if (event.key === 'Enter') lookup();
+        });
       });
-      trackDirty('settings', [enabledInput, interfacesInput, numberInputs.port, numberInputs.cache_entries, numberInputs.min_ttl, numberInputs.max_ttl, numberInputs.negative_max_ttl, numberInputs.local_ttl, blockResponseSelect]);
-      trackDirty('upstreams', [serversInput, strategySelect, numberInputs.timeout_ms, upstreamInterfaceInput]);
+      trackDirty('settings', [enabledInput, interfacesInput, numberInputs.port, numberInputs.cache_entries, numberInputs.min_ttl, numberInputs.max_ttl, numberInputs.negative_max_ttl, numberInputs.local_ttl, blockResponseSelect, numberInputs.stale_seconds, prefetchInput, followInput]);
+      trackDirty('upstreams', [serversInput, strategySelect, numberInputs.timeout_ms, upstreamInterfaceInput, upstreamExitInput].concat(upstreamEncrypted.inputs));
       trackDirty('host', [hostNameInput, hostAddressesInput, hostEnabledInput]);
-      trackDirty('group', [groupKeyInput, groupServersInput, groupStrategySelect, numberInputs.group_timeout_ms, groupInterfaceInput]);
-      trackDirty('rule', [ruleNameInput, ruleActionSelect, ruleGroupSelect, ruleDomainsInput, ruleUrlInput, numberInputs.interval_hours, ruleInterfaceInput, ruleEnabledInput]);
+      trackDirty('group', [groupKeyInput, groupServersInput, groupStrategySelect, numberInputs.group_timeout_ms, groupInterfaceInput, groupExitInput].concat(groupEncrypted.inputs));
+      trackDirty('rule', [ruleNameInput, ruleActionSelect, ruleGroupSelect, ruleClientsInput, ruleDomainsInput, ruleUrlInput, ruleCategoryInput, numberInputs.interval_hours, ruleInterfaceInput, ruleEnabledInput, ruleSourceSelect, ruleFileSelect, ruleProxyInput, ruleProxyUserInput, ruleProxyPasswordInput]);
 
       const page = F.h('main', { className: F.classes.page + ' dns-page' }, [
         F.stack([
@@ -1734,20 +2998,25 @@
               field('field.maxTtl', numberInputs.max_ttl, '', 'help.maxTtl'),
               field('field.negativeTtl', numberInputs.negative_max_ttl, '', 'help.negativeTtl'),
               field('field.localTtl', numberInputs.local_ttl, '', 'help.localTtl'),
-              field('field.blockResponse', blockResponseSelect, 'dns-wide', 'help.blockResponse')
+              field('field.blockResponse', blockResponseSelect, 'dns-wide', 'help.blockResponse'),
+              field('field.staleSeconds', numberInputs.stale_seconds, '', 'help.staleSeconds'),
+              checkField('field.prefetch', prefetchInput, '', 'help.prefetch'),
+              checkField('field.followExits', followInput, 'dns-wide dns-top', 'help.followExits'),
+              followBody
             ]),
             F.h('div', { className: F.classes.toolbar }, [reloadButton, saveSettingsButton])
           ]),
           F.card([
             cardHead('upstreams.title', 'upstreams.desc', null, 'upstreams'),
             F.h('div', { className: 'dns-form-grid' }, [
-              field('field.servers', serversInput, 'dns-wide dns-top'),
+              field('field.servers', serversInput, 'dns-wide dns-fill', 'help.servers'),
               F.h('div', { className: F.classes.stack + ' dns-wide dns-top' }, [
                 field('field.strategy', strategySelect, '', ['hint.race', 'hint.order']),
                 field('field.timeout', numberInputs.timeout_ms, '', 'hint.timeout'),
-                field('field.upstreamInterface', upstreamInterfaceInput, '', 'hint.interface')
+                field('field.upstreamInterface', upstreamInterfaceInput, '', 'hint.interface'),
+                checkField('field.throughExit', upstreamExitInput, '', 'help.throughExit')
               ])
-            ]),
+            ].concat(upstreamEncrypted.nodes)),
             F.h('div', { className: F.classes.toolbar }, [saveUpstreamsButton])
           ]),
           F.card([
@@ -1758,7 +3027,9 @@
           F.card([
             cardHead('rules.title', 'rules.desc', F.h('div', { className: 'dns-head-actions' }, [refreshListsButton, addRuleButton])),
             ruleEditor,
-            rulesBody
+            rulesBody,
+            interfaceList,
+            proxyList
           ]),
           F.card([
             cardHead('hosts.title', ['hosts.desc', 'hosts.wildcard'], addHostButton),
@@ -1777,10 +3048,17 @@
             cardHead('lookup.title', 'lookup.desc'),
             F.h('div', { className: 'dns-lookup-row' }, [
               field('field.lookupName', lookupNameInput),
+              field('field.lookupClient', lookupClientInput, '', 'help.lookupClient'),
               field('field.lookupType', lookupTypeSelect),
               lookupButton
             ]),
             lookupBody
+          ]),
+          F.card([
+            cardHead('log.title', 'log.desc', F.h('div', { className: 'dns-head-actions' }, [logToggleButton, logClear, logRefresh])),
+            logControls,
+            logBody,
+            logFoot
           ])
         ])
       ]);
@@ -1793,14 +3071,17 @@
       renderGroups();
       renderRules();
       syncRuleForm();
+      syncListFields();
       renderStatus();
+      renderLog();
       if (F.headerActions) F.headerActions([saveSettingsButton]);
       setStatus('status.loading');
       loadRecords()
-        .then(function () { setStatus('status.idle'); })
+        .then(function () { setStatus('status.idle'); return loadLog(); })
         .catch(function (e) { setStatus('status.idle'); notifyError(e); })
         .finally(F.requestResize);
       loadStatus();
+      loadInterfaces();
       // The status is read every few seconds while the page is visible, at
       // once when it becomes visible again, and never while it is hidden.
       const statusTimer = window.setInterval(function () {
@@ -1811,6 +3092,8 @@
       });
       window.addEventListener('pagehide', function () {
         window.clearInterval(statusTimer);
+        window.clearTimeout(updatingTimer);
+        window.clearTimeout(logTimer);
       });
     })();
   </script>

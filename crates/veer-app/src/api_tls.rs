@@ -16,8 +16,13 @@
 //! http/1.1 like Go's `ServeTLS`. Key exchange is X25519MLKEM768 or P-384
 //! only (kx.rs; deviation: Go also offers X25519, P-256 and P-521). P-521
 //! keys, which ring lacks, are refused (deviation).
+//!
+//! The certificate can be replaced while the panel serves (manage.rs, the
+//! Settings page): the next handshake gets the new one, connections and
+//! sessions that are open go on.
 
 pub mod kx;
+pub mod manage;
 pub mod x509;
 
 use std::sync::Arc;
@@ -28,7 +33,7 @@ use rustls::sign::CertifiedKey;
 use veer_gocompat::time::{GoDuration, GoTime};
 
 use crate::config::normalize_web_bind;
-use crate::gosync::Mutex;
+use crate::gosync::{Mutex, RwLock};
 use crate::model::Config;
 pub use x509::{CertificateNames as PanelCertificateNameSet, KeyPair, Leaf};
 
@@ -42,39 +47,87 @@ pub const PANEL_TLS_RELOAD_GAP: GoDuration = GoDuration(30_000_000_000);
 /// Go `panelTLS`.
 pub struct PanelTls {
     pub config: Arc<rustls::ServerConfig>,
-    pub fingerprint: String,
-    pub self_signed: bool,
-    pub cert_path: String,
-    /// Serves a configured certificate; `None` for the self-signed one.
-    pub source: Option<Arc<ReloadingPanelCertificate>>,
-    self_cert: Option<KeyPair>,
+    served: Arc<RwLock<ServedCertificate>>,
+}
+
+/// The certificate the panel serves and where it is from.
+#[derive(Clone)]
+pub enum ServedCertificate {
+    /// The one Veer made itself.
+    SelfSigned { cert_path: String, pair: Box<KeyPair> },
+    /// The configured files, read again when they change.
+    Files(Arc<ReloadingPanelCertificate>),
+}
+
+impl ServedCertificate {
+    /// The pair as it was last read.
+    pub fn current(&self) -> Option<KeyPair> {
+        match self {
+            ServedCertificate::SelfSigned { pair, .. } => Some(KeyPair::clone(pair)),
+            ServedCertificate::Files(source) => source.current(),
+        }
+    }
+
+    pub fn cert_path(&self) -> &str {
+        match self {
+            ServedCertificate::SelfSigned { cert_path, .. } => cert_path,
+            ServedCertificate::Files(source) => &source.cert_file,
+        }
+    }
 }
 
 impl std::fmt::Debug for PanelTls {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PanelTls").field("fingerprint", &self.fingerprint).field("self_signed", &self.self_signed).field("cert_path", &self.cert_path).finish()
+        let served = self.served();
+        f.debug_struct("PanelTls")
+            .field("fingerprint", &self.fingerprint())
+            .field("self_signed", &self.self_signed())
+            .field("cert_path", &served.cert_path())
+            .finish()
     }
 }
 
 impl PanelTls {
+    fn new(served: ServedCertificate) -> Result<PanelTls> {
+        let served = Arc::new(RwLock::new(served));
+        let config = server_config(Arc::new(ServedResolver(Arc::clone(&served))))?;
+        Ok(PanelTls { config, served })
+    }
+
+    pub fn served(&self) -> ServedCertificate {
+        self.served.read().clone()
+    }
+
+    /// Serves `served` from the next handshake on.
+    pub fn serve(&self, served: ServedCertificate) {
+        *self.served.write() = served;
+    }
+
+    /// Whether the panel serves the certificate it made itself.
+    pub fn self_signed(&self) -> bool {
+        matches!(*self.served.read(), ServedCertificate::SelfSigned { .. })
+    }
+
+    /// The SHA-256 of the served certificate; empty without one.
+    pub fn fingerprint(&self) -> String {
+        self.current_certificate().map(|pair| panel_certificate_fingerprint(&pair.chain[0])).unwrap_or_default()
+    }
+
+    /// Before a handshake: reads configured files that changed. Blocking.
+    pub fn refresh(&self) {
+        if let ServedCertificate::Files(source) = self.served() {
+            let _ = source.get();
+        }
+    }
+
     /// Go `coversHost`: whether the served certificate names `host`.
     pub fn covers_host(&self, host: &str) -> bool {
-        if host.is_empty() {
-            return false;
-        }
-        let pair = match &self.source {
-            Some(source) => source.current(),
-            None => self.self_cert.clone(),
-        };
-        pair.map(|p| p.leaf.verify_hostname(host)).unwrap_or(false)
+        !host.is_empty() && self.current_certificate().is_some_and(|pair| pair.leaf.verify_hostname(host))
     }
 
     /// The certificate served now (the configured one's last load).
     pub fn current_certificate(&self) -> Option<KeyPair> {
-        match &self.source {
-            Some(source) => source.current(),
-            None => self.self_cert.clone(),
-        }
+        self.served().current()
     }
 }
 
@@ -89,31 +142,20 @@ pub fn panel_tls_paths(base_dir: &str) -> (String, String) {
     (veer_gocompat::filepath::join(&[&dir, PANEL_TLS_CERT_NAME]), veer_gocompat::filepath::join(&[&dir, PANEL_TLS_KEY_NAME]))
 }
 
-struct FixedResolver(Arc<CertifiedKey>);
+struct ServedResolver(Arc<RwLock<ServedCertificate>>);
 
-impl std::fmt::Debug for FixedResolver {
+impl std::fmt::Debug for ServedResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("FixedResolver")
+        f.write_str("ServedResolver")
     }
 }
 
-impl ResolvesServerCert for FixedResolver {
+impl ResolvesServerCert for ServedResolver {
     fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(Arc::clone(&self.0))
-    }
-}
-
-struct ReloadingResolver(Arc<ReloadingPanelCertificate>);
-
-impl std::fmt::Debug for ReloadingResolver {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ReloadingResolver")
-    }
-}
-
-impl ResolvesServerCert for ReloadingResolver {
-    fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        self.0.current().map(|p| p.certified)
+        match &*self.0.read() {
+            ServedCertificate::SelfSigned { pair, .. } => Some(Arc::clone(&pair.certified)),
+            ServedCertificate::Files(source) => source.current().map(|pair| pair.certified),
+        }
     }
 }
 
@@ -138,28 +180,19 @@ pub fn setup_panel_tls(cfg: Option<&Config>, base_dir: &str) -> Result<PanelTls>
         let source = Arc::new(ReloadingPanelCertificate::new(&cert_file, &key_file, Arc::new(GoTime::now)));
         let pair = source.load()?;
         log_p256_chain(&cert_file, &pair);
-        let config = server_config(Arc::new(ReloadingResolver(Arc::clone(&source))))?;
-        return Ok(PanelTls {
-            config,
-            fingerprint: panel_certificate_fingerprint(&pair.chain[0]),
-            self_signed: false,
-            cert_path: cert_file,
-            source: Some(source),
-            self_cert: None,
-        });
+        return PanelTls::new(ServedCertificate::Files(source));
     }
     let (cert_path, key_path) = panel_tls_paths(base_dir);
     let (pair, created) = load_or_create_self_signed_panel_certificate(&cert_path, &key_path, &panel_certificate_names(cfg), &GoTime::now())?;
-    let fingerprint = panel_certificate_fingerprint(&pair.chain[0]);
     if created {
+        let fingerprint = panel_certificate_fingerprint(&pair.chain[0]);
         veer_gocompat::log::printf!("web TLS: created a self-signed certificate {cert_path} (sha256 {fingerprint})");
     } else if pair.leaf.has_p256_key() {
         veer_gocompat::log::printf!(
             "web TLS: the self-signed certificate {cert_path} has an ECDSA P-256 key; new ones are P-384. `veer tls regenerate` and a restart replace it (the fingerprint changes)"
         );
     }
-    let config = server_config(Arc::new(FixedResolver(Arc::clone(&pair.certified))))?;
-    Ok(PanelTls { config, fingerprint, self_signed: true, cert_path, source: None, self_cert: Some(pair) })
+    PanelTls::new(ServedCertificate::SelfSigned { cert_path, pair: Box::new(pair) })
 }
 
 /// Logs a configured certificate whose chain has an ECDSA P-256 key
@@ -174,15 +207,21 @@ fn log_p256_chain(cert_file: &str, pair: &KeyPair) {
 /// trusting P-256 CA keys on 2027-03-15 and asks servers to move their own
 /// keys off P-256. None without one.
 fn p256_chain_note(pair: &KeyPair) -> Option<String> {
-    let p256 = |der: &Vec<u8>| x509::parse_certificate(der).is_ok_and(|leaf| leaf.has_p256_key());
+    let (own, issuer) = p256_chain_notes(pair);
     let mut notes = Vec::new();
-    if pair.chain.iter().skip(1).any(p256) {
+    if issuer {
         notes.push("an issuing CA certificate in it has an ECDSA P-256 key, which Chrome stops trusting on 2027-03-15: get the certificate from a CA with a P-384 or RSA key");
     }
-    if pair.chain.first().is_some_and(p256) {
+    if own {
         notes.push("its own key is ECDSA P-256, which Chrome asks servers to move off: prefer a P-384 or RSA-3072 key");
     }
     (!notes.is_empty()).then(|| notes.join("; "))
+}
+
+/// Whether the certificate's own key is ECDSA P-256, and an issuer's.
+fn p256_chain_notes(pair: &KeyPair) -> (bool, bool) {
+    let p256 = |der: &Vec<u8>| x509::parse_certificate(der).is_ok_and(|leaf| leaf.has_p256_key());
+    (pair.chain.first().is_some_and(p256), pair.chain.iter().skip(1).any(p256))
 }
 
 /// Go `resolvePanelTLSPath`.

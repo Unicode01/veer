@@ -19,9 +19,6 @@ use crate::plugin_secrets::{plugin_secret_store_for_request_db, unavailable_plug
 /// the store is Go's nil store: status `{"available":false}`, rotation
 /// unavailable (409).
 pub fn handle_plugin_secrets_api(w: &mut ResponseWriter, r: &mut Request, cfg: &Config, db: Option<&Db>, pm: Pm<'_>) {
-    if r.method != "GET" && !super::require_plugin_admin_request(w, r, Some(cfg)) {
-        return;
-    }
     let Some(pm) = pm else { return write_error(w, 503, "plugin secret runtime is unavailable") };
     let has_runtime = pm.plugin_control_runtime().and_then(|runtime| runtime.as_plugin_control_manager()).is_some();
     let secrets: Option<Arc<PluginSecretStore>> = match db {

@@ -22,6 +22,7 @@ use veer_gocompat::time::{GoDuration, GoTime};
 
 use crate::controlplane_reconcile::advance_worker_generation_locked;
 use crate::dataplane::RULE_ENGINE_KERNEL;
+use crate::edition;
 use crate::kernel_runtime::KernelRuleRuntime;
 use crate::model::{PortRange, RangeStatsReport, Rule, RuleStatsReport, Site};
 use crate::procmgr::{ProcessManager, WorkerInfo, WorkerState, KERNEL_USERSPACE_WARMUP_POLL, KERNEL_USERSPACE_WARMUP_TIMEOUT, WORKER_KIND_RANGE, WORKER_KIND_RULE, WORKER_KIND_SHARED};
@@ -68,9 +69,18 @@ pub fn stable_worker_slot_for_id(id: i64, slots: i64) -> i64 {
     (u % slots as u64) as i64
 }
 
+/// The userspace workers that `total_workers` (config `max_workers`) asks
+/// for: the CPU count for 0, and never less than one each for the rules, the
+/// ranges and the shared proxy.
+pub fn userspace_worker_total(total_workers: i64) -> i64 {
+    let total = if total_workers > 0 { total_workers } else { num_cpu() };
+    total.max(3)
+}
+
 /// Go `buildUserspaceAssignments`: the enabled rules and ranges the kernel
 /// does not carry (by id), and their slots. A kind without items gets no
-/// slots. `total_workers <= 0` uses the CPU count.
+/// slots. `total_workers <= 0` uses the CPU count. Without userspace
+/// forwarding nothing is assigned, whatever the kernel leaves.
 pub fn build_userspace_assignments(
     rules: &[Rule],
     ranges: &[PortRange],
@@ -78,17 +88,16 @@ pub fn build_userspace_assignments(
     range_plans: &Plans,
     total_workers: i64,
 ) -> (Vec<Rule>, Vec<PortRange>, Vec<Vec<Rule>>, Vec<Vec<PortRange>>) {
+    if !edition::USERSPACE_FORWARD {
+        return Default::default();
+    }
     let is_kernel = |plans: &Plans, id: i64| plans.get(&id).is_some_and(|plan| plan.effective_engine == RULE_ENGINE_KERNEL);
     let mut enabled_rules: Vec<Rule> = rules.iter().filter(|r| r.enabled && !is_kernel(rule_plans, r.id)).cloned().collect();
     enabled_rules.sort_by_key(|r| r.id);
     let mut enabled_ranges: Vec<PortRange> = ranges.iter().filter(|r| r.enabled && !is_kernel(range_plans, r.id)).cloned().collect();
     enabled_ranges.sort_by_key(|r| r.id);
 
-    let mut total_workers = total_workers;
-    if total_workers <= 0 {
-        total_workers = num_cpu();
-    }
-    let (mut rule_count, mut range_count) = compute_worker_counts(total_workers.max(3));
+    let (mut rule_count, mut range_count) = compute_worker_counts(userspace_worker_total(total_workers));
     if enabled_rules.is_empty() {
         rule_count = 0;
     }
@@ -404,6 +413,9 @@ impl ProcessManager {
         rule_plans: &mut Plans,
         range_plans: &mut Plans,
     ) -> Vec<KernelCandidateRule> {
+        if !edition::USERSPACE_FORWARD {
+            return candidates;
+        }
         let (Some(_), Some(cfg)) = (self.kernel_runtime.as_ref(), self.cfg.as_ref()) else { return candidates };
         let (previous_kernel_rules, previous_kernel_ranges) = {
             let st = self.state.lock();
@@ -463,6 +475,9 @@ impl ProcessManager {
     /// new slots claim a preserved worker or start one once ready, changed
     /// slots get their config. Blocks (stops, starts, sends).
     pub fn apply_rule_assignments_generation(&self, assignments: Vec<Vec<Rule>>, generation: u64) {
+        if !edition::USERSPACE_FORWARD {
+            return;
+        }
         let desired = assignments.len() as i64;
         let mut to_start = BTreeSet::new();
         let mut to_stop = Vec::new();
@@ -541,6 +556,9 @@ impl ProcessManager {
     /// Go `applyRangeAssignmentsGeneration` (see
     /// [`ProcessManager::apply_rule_assignments_generation`]).
     pub fn apply_range_assignments_generation(&self, assignments: Vec<Vec<PortRange>>, generation: u64) {
+        if !edition::USERSPACE_FORWARD {
+            return;
+        }
         let desired = assignments.len() as i64;
         let mut to_start = BTreeSet::new();
         let mut to_stop = Vec::new();
@@ -615,6 +633,9 @@ impl ProcessManager {
     /// (none: it stops). A new proxy claims a preserved worker; the monitor
     /// starts it otherwise.
     pub fn update_shared_proxy(&self, sites: Vec<Site>, generation: u64) {
+        if !edition::SITES {
+            return;
+        }
         let enabled_sites: Vec<Site> = sites.into_iter().filter(|s| s.enabled).collect();
         let (id, should_send) = {
             let mut st = self.state.lock();

@@ -207,6 +207,8 @@ pub struct PluginControlManagerExt {
     pub events: crate::plugin_control_events::PluginEventBus,
     /// Go `ringMu`, `ringSubscriptions`, `ringPendingBytes`.
     pub rings: crate::plugin_control_ring::PluginRingBus,
+    /// What plugins granted with `ebpf.mapShare`.
+    pub map_shares: crate::plugin_control_map_share::PluginMapShares,
     /// Go `metricMu`, `pluginMetrics`.
     pub metrics: crate::plugin_control_metrics::PluginMetrics,
     /// Go `secretStore` and `secretStoreErr` (the error as its text).
@@ -239,6 +241,7 @@ impl Default for PluginControlManagerExt {
             log_persistence: None,
             events: Default::default(),
             rings: Default::default(),
+            map_shares: Default::default(),
             metrics: Mutex::default(),
             secret_store: Ok(None),
             blob_store: Mutex::new(None),
@@ -271,21 +274,10 @@ impl PluginControlManagerExt {
             secret_store: crate::plugin_secrets::new_plugin_secret_store(db).map_err(|err| format!("{err:#}")),
             log_persistence: crate::plugin_control_log_persistence::new_plugin_log_persistence(db),
             net_admin: Mutex::new(Some(crate::plugin_control_net::new_plugin_control_net_admin())),
-            process_registry: Some(new_process_registry(cfg)),
+            process_registry: Some(crate::plugin_control_process::PluginProcessRegistry::empty(cfg.map(|cfg| Arc::new(cfg.clone())))),
             ..Default::default()
         }
     }
-}
-
-/// Go `newPluginProcessRegistry(cfg)`. Test runtimes do not adopt: unit
-/// tests run in parallel, and one runtime must not take the handoff file
-/// a hand-over test wrote (those tests adopt explicitly, as Go's do).
-fn new_process_registry(cfg: Option<&Config>) -> Arc<crate::plugin_control_process::PluginProcessRegistry> {
-    let cfg = cfg.map(|cfg| Arc::new(cfg.clone()));
-    if cfg!(test) {
-        return crate::plugin_control_process::PluginProcessRegistry::empty(cfg);
-    }
-    crate::plugin_control_process::new_plugin_process_registry(cfg)
 }
 
 /// The runtime's socket registry (Go `rt.socketRegistry`, possibly nil).
@@ -310,6 +302,20 @@ pub fn install_plugin_control_manager_ext(manager: &Arc<PluginControlManager>) {
     }));
 }
 
+impl PluginControlManager {
+    /// Takes over the managed processes the previous daemon handed off. Only
+    /// for the runtime of a starting daemon, before plugins reconcile and ask
+    /// for the processes. The control runtimes that live just for a
+    /// registration would take the handoff file as well, in the daemon that
+    /// has just written it too, and stop the processes when they close. (Go's
+    /// `newPluginProcessRegistry` adopted, and with it each of them.)
+    pub fn adopt_handed_off_processes(&self) {
+        if let Some(registry) = &self.ext.process_registry {
+            registry.adopt_handed_off_processes();
+        }
+    }
+}
+
 /// Go `rt.processRegistry.ClosePlugin`.
 fn close_plugin_processes(rt: &PluginControlManager, plugin_id: &str) {
     if let Some(registry) = &rt.ext.process_registry {
@@ -317,10 +323,19 @@ fn close_plugin_processes(rt: &PluginControlManager, plugin_id: &str) {
     }
 }
 
+/// The HTTP connections kept for a plugin's next request.
+fn close_plugin_connections(rt: &PluginControlManager, plugin_id: &str) {
+    let broker = rt.ext.network_broker.lock().clone();
+    if let Some(broker) = broker {
+        broker.close_plugin(plugin_id);
+    }
+}
+
 /// Go's per-plugin cleanup of `Reconcile` for a plugin no longer active:
-/// its processes, sockets and blob uploads.
+/// its processes, sockets, kept HTTP connections and blob uploads.
 pub fn close_plugin_external_state(rt: &PluginControlManager, plugin_id: &str) {
     close_plugin_processes(rt, plugin_id);
+    close_plugin_connections(rt, plugin_id);
     if let Some(registry) = socket_registry(rt) {
         registry.close_plugin(plugin_id);
     }
@@ -356,6 +371,7 @@ pub fn deactivate_plugin_external_state(rt: &PluginControlManager, plugin_id: &s
     rt.stop_plugin_ring_subscriptions(plugin_id);
     rt.ext.circuits.lock().retain(|_, circuit| circuit.plugin_id != plugin_id);
     close_plugin_processes(rt, plugin_id);
+    close_plugin_connections(rt, plugin_id);
     if let Some(registry) = socket_registry(rt) {
         registry.close_plugin(plugin_id);
     }

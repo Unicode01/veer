@@ -13,17 +13,17 @@ use crate::{Ddns, CLOCK_SHIFT_MS, EVENT_TIMER, PERIODIC_TIMER, SYNC_WORK_HANDLER
 
 const MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/plugin.json");
 
-struct TestEnv {
-    fake: Arc<FakeHost>,
+pub(crate) struct TestEnv {
+    pub(crate) fake: Arc<FakeHost>,
     secrets: Arc<Mutex<HashMap<String, Value>>>,
     links: Arc<Mutex<HashMap<String, Value>>>,
     wans: Arc<Mutex<HashMap<String, Value>>>,
-    http_requests: Arc<Mutex<Vec<Value>>>,
-    dispatched: Arc<Mutex<Vec<(String, String, Value)>>>,
+    pub(crate) http_requests: Arc<Mutex<Vec<Value>>>,
+    pub(crate) dispatched: Arc<Mutex<Vec<(String, String, Value)>>>,
 }
 
 impl TestEnv {
-    fn new(enable_worker: bool) -> Self {
+    pub(crate) fn new(enable_worker: bool) -> Self {
         let fake = FakeHost::new();
         let secrets = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
         let links = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
@@ -98,7 +98,7 @@ impl TestEnv {
         TestEnv { fake, secrets, links, wans, http_requests, dispatched }
     }
 
-    fn set_http(&self, mut responder: impl FnMut(&Value) -> Result<Value, String> + Send + 'static) {
+    pub(crate) fn set_http(&self, mut responder: impl FnMut(&Value) -> Result<Value, String> + Send + 'static) {
         let log = self.http_requests.clone();
         self.fake.adapter("net.http.request", move |args| {
             let req = args.first().cloned().unwrap_or(Value::Null);
@@ -107,18 +107,22 @@ impl TestEnv {
         });
     }
 
-    fn set_wan(&self, key: &str, data: Value) {
+    pub(crate) fn secrets_set(&self, key: &str, value: Value) {
+        self.secrets.lock().unwrap().insert(key.to_string(), value);
+    }
+
+    pub(crate) fn set_wan(&self, key: &str, data: Value) {
         self.wans.lock().unwrap().insert(key.to_string(), json!({"key": key, "enabled": true, "data": data}));
     }
 
-    fn set_link(&self, name: &str, addresses: &[&str], up: bool) {
+    pub(crate) fn set_link(&self, name: &str, addresses: &[&str], up: bool) {
         self.links.lock().unwrap().insert(
             name.to_string(),
             json!({"name": name, "up": up, "kind": "ether", "addresses": addresses}),
         );
     }
 
-    fn harness(&self) -> Harness<Ddns> {
+    pub(crate) fn harness(&self) -> Harness<Ddns> {
         Harness::<Ddns>::load(MANIFEST, self.fake.clone())
     }
 }
@@ -217,6 +221,35 @@ fn profile_validation_and_domain_splitting() {
     let p2 = Profile::from_record(&explicit).unwrap();
     assert_eq!(p2.split_domain(), ("example.com".to_string(), "@".to_string(), "example.com".to_string()));
 
+    // Without a record name the domain is the full name, or a zone of its own.
+    let split = |domain: &str| {
+        let (zone, rr, fqdn) = Profile::from_record(&json!({"key": "k", "data": {"provider": "aliyun", "domain": domain}})).unwrap().split_domain();
+        assert_eq!(fqdn, domain);
+        format!("{rr} {zone}")
+    };
+    assert_eq!(split("example.com"), "@ example.com");
+    assert_eq!(split("example.com.cn"), "@ example.com.cn");
+    assert_eq!(split("example.co.uk"), "@ example.co.uk");
+    assert_eq!(split("nas.example.com.cn"), "nas example.com.cn");
+    assert_eq!(split("nas.home.example.com"), "nas home.example.com");
+    assert_eq!(split("nas.ab.de"), "nas ab.de");
+    assert_eq!(split("com.cn"), "@ com.cn");
+
+    // The free plans of Aliyun and DNSPod refuse a shorter one.
+    let ttl = |provider: &str| Profile::from_record(&json!({"key": "k", "data": {"provider": provider, "domain": "a.com", "webhook_url": "https://x.test"}})).unwrap().ttl;
+    assert_eq!(["cloudflare", "aliyun", "dnspod", "huaweicloud", "webhook"].map(ttl), [1, 600, 600, 300, 300]);
+
+    // The host's schema counts characters.
+    let named = |field: &str, count: usize| {
+        let mut data = json!({"provider": "webhook", "webhook_url": "https://x.test"});
+        data[field] = json!("家".repeat(count));
+        Profile::from_record(&json!({"key": "k", "data": data})).is_ok()
+    };
+    for (field, most) in [("name", 64), ("line", 64), ("webhook_expect", 256), ("webhook_body", 4096)] {
+        assert!(named(field, most), "{field}");
+        assert!(!named(field, most + 1), "{field}");
+    }
+
     // Boundary rejections
     assert!(Profile::from_record(&json!({"key": "bad", "data": {"provider": "unknown", "domain": "a.com"}})).is_err());
     assert!(Profile::from_record(&json!({"key": "bad", "data": {"provider": "aliyun", "domain": "a.com", "ttl": 1}})).is_err());
@@ -232,6 +265,9 @@ fn ip_filtering_and_text_extraction() {
     assert!(is_global_v4(Ipv4Addr::new(1, 1, 1, 1)));
     assert!(!is_global_v4(Ipv4Addr::new(192, 168, 1, 1)));
     assert!(!is_global_v4(Ipv4Addr::new(100, 64, 0, 1)));
+    assert!(!is_global_v4(Ipv4Addr::new(192, 0, 0, 2)));
+    assert!(is_global_v4(Ipv4Addr::new(192, 0, 1, 2)));
+    assert!(is_usable_v4(Ipv4Addr::new(192, 0, 0, 2), true));
     assert!(!is_global_v4(Ipv4Addr::new(127, 0, 0, 1)));
     assert!(is_usable_v4(Ipv4Addr::new(192, 168, 1, 10), true));
     assert!(!is_usable_v4(Ipv4Addr::new(169, 254, 1, 1), true));
@@ -245,6 +281,38 @@ fn ip_filtering_and_text_extraction() {
     assert_eq!(extract_ip_from_text("198.51.100.42\n").unwrap().to_string(), "198.51.100.42");
     assert_eq!(extract_ip_from_text(r#"{"ip":"2606:4700::1"}"#).unwrap().to_string(), "2606:4700::1");
     assert!(extract_ip_from_text("not an ip").is_none());
+}
+
+/// Without a WAN of the WAN plugin to go by.
+#[test]
+fn the_line_with_a_carrier_is_the_one_to_go_out_by() {
+    let env = TestEnv::new(false);
+    let host = env.fake.host();
+    // In the order of the kernel.
+    let links = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let listed = links.clone();
+    env.fake.adapter("net.link.list", move |_args| Ok(Value::Array(listed.lock().unwrap().clone())));
+    let line = |name: &str, address: &str, up: bool, oper_state: &str| {
+        let link = json!({"name": name, "up": up, "oper_state": oper_state, "addresses": [address]});
+        let mut links = links.lock().unwrap();
+        match links.iter_mut().find(|link| link["name"] == name) {
+            Some(known) => *known = link,
+            None => links.push(link),
+        }
+    };
+    let chosen = || crate::ip::pick_default_egress_interface(&host).unwrap_or_default();
+    line("eth0", "192.168.7.2/24", true, "down");
+    assert_eq!(chosen(), "eth0", "the only address");
+    line("eth1", "192.168.8.2/24", true, "up");
+    assert_eq!(chosen(), "eth1", "behind a router");
+    line("wan1", "1.2.3.4/24", true, "down");
+    assert_eq!(chosen(), "wan1", "the only public address");
+    line("wan2", "1.2.4.4/24", true, "unknown");
+    assert_eq!(chosen(), "wan2");
+    line("wan1", "1.2.3.4/24", true, "up");
+    assert_eq!(chosen(), "wan1");
+    line("wan1", "1.2.3.4/24", false, "down");
+    assert_eq!(chosen(), "wan2");
 }
 
 #[test]
@@ -262,6 +330,28 @@ fn credential_redaction_strips_all_secret_fields() {
     assert!(!redacted.contains("aliyun-secret-999"));
     assert!(!redacted.contains("secret123"));
     assert!(redacted.contains("[redacted]"));
+
+    // A URL has a token in another form, and may have one as a part.
+    let creds = Credentials {
+        secret_token: "a+b/c=dd".to_string(),
+        webhook_url: "https://hooks.example.com/a+b/c=dd/SECRET99".to_string(),
+        ..Credentials::default()
+    };
+    assert_eq!(creds.redact("at ?token=a%2Bb%2Fc%3Ddd: refused"), "at ?token=[redacted]: refused");
+    assert_eq!(creds.redact("at https://hooks.example.com/a+b/c=dd/SECRET99"), "at [redacted]");
+
+    // What a service repeats of a request need not be the value as entered.
+    let creds = Credentials {
+        login_token: "12345, dnspod-token".to_string(),
+        auth_header_value: "Bearer header-token".to_string(),
+        basic_user: "me".to_string(),
+        basic_password: "pass word".to_string(),
+        ..Credentials::default()
+    };
+    let sent = format!("Basic {} / {} / header-token / dnspod-token / Bearer", base64_encode(b"me:pass word"), "pass word");
+    assert_eq!(creds.redact(&sent), "Basic [redacted] / [redacted] / [redacted] / [redacted] / Bearer");
+    let user_only = Credentials { basic_user: "someone".to_string(), ..Credentials::default() };
+    assert_eq!(user_only.redact("no user someone"), "no user someone");
 }
 
 // ---- Provider end-to-end flows
@@ -294,7 +384,7 @@ fn cloudflare_dual_stack_updates_on_wan_and_net_addr_events() {
         if method == "GET" && url.contains("type=AAAA&") {
             return Ok(json!({"status_code": 200, "body_text": r#"{"success":true,"result":[]}"#}));
         }
-        if method == "PUT" && url.contains("/dns_records/rec-v4") {
+        if method == "PATCH" && url.contains("/dns_records/rec-v4") {
             return Ok(json!({"status_code": 200, "body_text": r#"{"success":true,"result":{"id":"rec-v4"}}"#}));
         }
         if method == "POST" && url.ends_with("/zones/zone-1/dns_records") {
@@ -336,7 +426,7 @@ fn cloudflare_dual_stack_updates_on_wan_and_net_addr_events() {
     // Secret must never leak into status or profiles
     assert!(!st.to_string().contains("cf-token-123456"));
 
-    // Dry-run test_profile must not issue PUT/POST
+    // Dry-run test_profile must not issue PATCH/POST
     env.http_requests.lock().unwrap().clear();
     let test_res = h.query("test_profile", json!({"key": "cf_home"}));
     assert_eq!(test_res["ok"], true);
@@ -362,7 +452,7 @@ fn cloudflare_dual_stack_updates_on_wan_and_net_addr_events() {
     let st2 = env.fake.data("status", "cf_home");
     assert_eq!(st2["last_ipv4"], "5.6.7.8");
     assert_eq!(st2["last_ipv6"], "2606:4700::10");
-    assert!(env.http_requests.lock().unwrap().iter().any(|r| r["method"] == "PUT" && r["body_text"].as_str().unwrap_or("").contains("5.6.7.8")));
+    assert!(env.http_requests.lock().unwrap().iter().any(|r| r["method"] == "PATCH" && r["body_text"].as_str().unwrap_or("").contains("5.6.7.8")));
 }
 
 #[test]
@@ -465,6 +555,352 @@ fn dnspod_supports_both_tc3_and_classic_token_modes() {
     );
     h.action("set_credentials", json!({"key": "legacy", "login_token": "12345,abcdef012345"})).unwrap();
     assert_eq!(env.fake.data("status", "legacy")["state"], "synced");
+}
+
+/// The address is the same, but the new record does not have it yet.
+#[test]
+fn a_profile_pointed_at_another_record_updates_it() {
+    let env = TestEnv::new(false);
+    env.set_link("eth0", &["9.9.9.9/24"], true);
+    env.set_http(|_req| Ok(json!({"status_code": 200, "body_text": "ok"})));
+    let profile = |host: &str| {
+        json!({
+            "name": "Moved",
+            "provider": "webhook",
+            "domain": format!("{host}.example.com"),
+            "source_mode": "interface",
+            "interface": "eth0",
+            "webhook_url": "https://hook.example.test/update?host={fqdn}&ip={ip}",
+            "webhook_method": "GET"
+        })
+    };
+    let sent = || std::mem::take(&mut *env.http_requests.lock().unwrap()).iter().map(|req| req["url"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+
+    let mut h = env.harness();
+    env.fake.put_record("profiles", "moved", profile("old"), true);
+    h.reconcile().unwrap();
+    assert_eq!(sent(), ["https://hook.example.test/update?host=old.example.com&ip=9.9.9.9"]);
+    h.reconcile().unwrap();
+    assert!(sent().is_empty(), "nothing changed");
+
+    env.fake.put_record("profiles", "moved", profile("new"), true);
+    h.reconcile().unwrap();
+    assert_eq!(sent(), ["https://hook.example.test/update?host=new.example.com&ip=9.9.9.9"]);
+    h.reconcile().unwrap();
+    assert!(sent().is_empty(), "nothing changed since");
+}
+
+/// An answer that was taken for a success may be none, and the other way round.
+#[test]
+fn a_changed_expected_response_asks_the_server_again() {
+    let env = TestEnv::new(false);
+    env.set_link("eth0", &["9.9.9.9/24"], true);
+    env.set_http(|_req| Ok(json!({"status_code": 200, "body_text": "KO"})));
+    let mut h = env.harness();
+    let mut state_with = |expect: &str| {
+        let mut data = webhook("eth0", "ipv4", 0);
+        if !expect.is_empty() {
+            data["webhook_expect"] = json!(expect);
+        }
+        env.fake.put_record("profiles", "duck", data, true);
+        h.reconcile().unwrap();
+        let sent = std::mem::take(&mut *env.http_requests.lock().unwrap()).len();
+        (sent, env.fake.data("status", "duck")["state"].as_str().unwrap().to_string())
+    };
+    for (expect, sent, state) in [("", 1, "synced"), ("OK", 1, "error"), ("OK", 0, "error"), ("KO", 1, "synced"), ("KO", 0, "synced")] {
+        assert_eq!(state_with(expect), (sent, state.to_string()), "{expect}");
+    }
+
+    // The digest that versions without the expected response stored.
+    let plain = Profile::from_record(&json!({"key": "k", "data": webhook("eth0", "ipv4", 0)})).unwrap();
+    assert_eq!(plain.target(&Credentials::default()), "34407d34dd662004");
+}
+
+#[test]
+fn a_profile_changed_while_its_job_runs_is_updated_after_it() {
+    let env = TestEnv::new(true);
+    env.set_link("eth0", &["9.9.9.9/24"], true);
+    env.set_http(|_req| Ok(json!({"status_code": 200, "body_text": "ok"})));
+    let profile = |host: &str| {
+        json!({
+            "provider": "webhook",
+            "source_mode": "interface",
+            "interface": "eth0",
+            "interval_seconds": 0,
+            "webhook_url": format!("https://{host}.example.test/update?ip={{ip}}")
+        })
+    };
+    let jobs = || std::mem::take(&mut *env.dispatched.lock().unwrap());
+
+    let mut h = env.harness();
+    env.fake.put_record("profiles", "busy", profile("old"), true);
+    h.reconcile().unwrap();
+    let first = jobs();
+    assert_eq!(first.len(), 1);
+    h.run(MsgKind::Event, SYNC_WORK_HANDLER, json!({"payload": first[0].2})).unwrap();
+
+    env.fake.put_record("profiles", "busy", profile("new"), true);
+    h.reconcile().unwrap();
+    assert!(jobs().is_empty(), "one job at a time");
+    h.fire_timer(WORK_DONE_TIMER).unwrap();
+    h.fire_timer(EVENT_TIMER).unwrap();
+    let second = jobs();
+    assert_eq!(second.len(), 1);
+    h.run(MsgKind::Event, SYNC_WORK_HANDLER, json!({"payload": second[0].2})).unwrap();
+    h.fire_timer(WORK_DONE_TIMER).unwrap();
+    assert!(env.fake.timer(EVENT_TIMER).is_none(), "up to date");
+    let urls: Vec<String> = env.http_requests.lock().unwrap().iter().map(|req| req["url"].as_str().unwrap().to_string()).collect();
+    assert_eq!(urls, ["https://old.example.test/update?ip=9.9.9.9", "https://new.example.test/update?ip=9.9.9.9"]);
+}
+
+pub(crate) fn webhook(interface: &str, ip_version: &str, interval_seconds: u64) -> Value {
+    json!({
+        "provider": "webhook",
+        "source_mode": "interface",
+        "interface": interface,
+        "ip_version": ip_version,
+        "interval_seconds": interval_seconds,
+        "webhook_url": "https://hook.example.test/update?ip={ip}"
+    })
+}
+
+#[test]
+fn an_address_that_changes_while_a_job_runs_is_updated_after_it() {
+    let env = TestEnv::new(true);
+    env.set_link("eth0", &["9.9.9.9/24"], true);
+    env.set_http(|_req| Ok(json!({"status_code": 200, "body_text": "ok"})));
+    let jobs = || std::mem::take(&mut *env.dispatched.lock().unwrap());
+    let mut h = env.harness();
+    env.fake.put_record("profiles", "both", webhook("eth0", "both", 0), true);
+    h.reconcile().unwrap();
+    let first = jobs();
+    h.run(MsgKind::Event, SYNC_WORK_HANDLER, json!({"payload": first[0].2})).unwrap();
+
+    // The IPv6 address comes a moment after the IPv4 one.
+    env.set_link("eth0", &["9.9.9.9/24", "2606:4700::9/64"], true);
+    h.reconcile().unwrap();
+    assert!(jobs().is_empty(), "one job at a time");
+    h.fire_timer(WORK_DONE_TIMER).unwrap();
+    h.fire_timer(EVENT_TIMER).unwrap();
+    let second = jobs();
+    assert_eq!(second.len(), 1);
+    h.reconcile().unwrap();
+    h.run(MsgKind::Event, SYNC_WORK_HANDLER, json!({"payload": second[0].2})).unwrap();
+    h.fire_timer(WORK_DONE_TIMER).unwrap();
+    assert_eq!(env.fake.data("status", "both")["last_ipv6"], "2606:4700::9");
+    assert!(env.fake.timer(EVENT_TIMER).is_none(), "the second job had both addresses");
+
+    // Away and back again: the job sends the address in between.
+    env.set_link("eth0", &["9.9.9.8/24", "2606:4700::9/64"], true);
+    h.reconcile().unwrap();
+    let third = jobs();
+    h.run(MsgKind::Event, SYNC_WORK_HANDLER, json!({"payload": third[0].2})).unwrap();
+    env.set_link("eth0", &["9.9.9.9/24", "2606:4700::9/64"], true);
+    h.reconcile().unwrap();
+    h.fire_timer(WORK_DONE_TIMER).unwrap();
+    h.fire_timer(EVENT_TIMER).unwrap();
+    let fourth = jobs();
+    assert_eq!(fourth.len(), 1);
+    h.run(MsgKind::Event, SYNC_WORK_HANDLER, json!({"payload": fourth[0].2})).unwrap();
+    h.fire_timer(WORK_DONE_TIMER).unwrap();
+    assert_eq!(env.fake.data("status", "both")["last_ipv4"], "9.9.9.9");
+}
+
+/// Reconciles come for other reasons too, such as another profile's interval.
+#[test]
+fn a_failed_address_waits_for_its_retry() {
+    let env = TestEnv::new(false);
+    env.set_link("eth0", &["9.9.9.9/24"], true);
+    env.set_http(|_req| Ok(json!({"status_code": 403, "body_text": "no"})));
+    let sent = || std::mem::take(&mut *env.http_requests.lock().unwrap()).len();
+    let mut h = env.harness();
+    env.fake.put_record("profiles", "refused", webhook("eth0", "ipv4", 300), true);
+    h.reconcile().unwrap();
+    assert_eq!(sent(), 1);
+    h.reconcile().unwrap();
+    assert_eq!(sent(), 0, "tried a moment ago");
+    env.set_link("eth0", &["9.9.9.8/24"], true);
+    h.reconcile().unwrap();
+    assert_eq!(sent(), 1, "a new address does not wait");
+    env.fake.advance_ms(40_000);
+    h.reconcile().unwrap();
+    assert_eq!(sent(), 1, "the retry is due");
+    h = env.harness();
+    h.reconcile().unwrap();
+    assert_eq!(sent(), 0, "a new instance waits for it too");
+
+    // A router without a battery starts in the past until it has the time.
+    CLOCK_SHIFT_MS.with(|c| c.set(10 * 86_400_000));
+    h.action("trigger_update", json!({"key": "refused", "force": true})).unwrap();
+    assert_eq!(sent(), 1);
+    CLOCK_SHIFT_MS.with(|c| c.set(0));
+    env.harness().reconcile().unwrap();
+    assert_eq!(sent(), 1, "a retry in ten days is one of another clock");
+}
+
+/// The host makes a new instance for the next event when it lost the process.
+#[test]
+fn a_new_instance_does_not_miss_the_event_it_was_made_for() {
+    let env = TestEnv::new(false);
+    env.set_link("eth0", &["9.9.9.9/24"], true);
+    env.set_http(|_req| Ok(json!({"status_code": 200, "body_text": "ok"})));
+    let sent = || std::mem::take(&mut *env.http_requests.lock().unwrap()).len();
+    env.fake.put_record("profiles", "wh", webhook("eth0", "ipv4", 0), true);
+    env.harness().reconcile().unwrap();
+    assert_eq!(sent(), 1);
+
+    let mut h = env.harness();
+    env.set_link("eth0", &["9.9.9.8/24"], true);
+    h.emit("net.addr", json!({"operation": "add", "interface": "eth0", "cidr": "9.9.9.8/24"})).unwrap();
+    h.fire_timer(EVENT_TIMER).unwrap();
+    assert_eq!(sent(), 1);
+    h.emit("net.addr", json!({"operation": "add", "interface": "eth7", "cidr": "9.9.9.7/24"})).unwrap();
+    assert!(env.fake.timer(EVENT_TIMER).is_none(), "it knows now what to watch");
+}
+
+#[test]
+fn a_running_job_is_not_checked_on_again_and_again() {
+    let env = TestEnv::new(true);
+    env.set_link("eth0", &["9.9.9.9/24"], true);
+    env.set_http(|_req| Ok(json!({"status_code": 200, "body_text": "ok"})));
+    let jobs = || std::mem::take(&mut *env.dispatched.lock().unwrap());
+    let delay = || env.fake.timer(PERIODIC_TIMER).unwrap()["delay_ms"].as_u64().unwrap();
+    let mut h = env.harness();
+    env.fake.put_record("profiles", "wh", webhook("eth0", "ipv4", 300), true);
+    h.reconcile().unwrap();
+    let first = jobs();
+    h.run(MsgKind::Event, SYNC_WORK_HANDLER, json!({"payload": first[0].2})).unwrap();
+    h.fire_timer(WORK_DONE_TIMER).unwrap();
+    assert!((290_000..=300_000).contains(&delay()), "{}", delay());
+
+    env.fake.advance_ms(300_000);
+    env.set_link("eth0", &["9.9.9.8/24"], true);
+    for started in [1, 0] {
+        h.fire_timer(PERIODIC_TIMER).unwrap();
+        assert_eq!(jobs().len(), started);
+        assert!((290_000..=300_000).contains(&delay()), "{}", delay());
+    }
+
+    // The instance that started a job may be gone when the watchdog fires.
+    let mut fresh = env.harness();
+    fresh.fire_timer(WATCHDOG_TIMER).unwrap();
+    assert_eq!(jobs().len(), 1);
+}
+
+/// It can wait in the host's queue while the next job starts.
+#[test]
+fn the_watchdog_of_a_job_that_ended_does_not_stop_the_next_one() {
+    let env = TestEnv::new(true);
+    env.set_link("eth0", &["9.9.9.9/24"], true);
+    env.set_http(|_req| Ok(json!({"status_code": 200, "body_text": "ok"})));
+    let jobs = || std::mem::take(&mut *env.dispatched.lock().unwrap());
+    for key in ["a", "b"] {
+        env.fake.put_record("profiles", key, webhook("eth0", "ipv4", 0), true);
+    }
+    let mut h = env.harness();
+    h.reconcile().unwrap();
+    let late = env.fake.timer(WATCHDOG_TIMER).unwrap();
+    h.run(MsgKind::Event, SYNC_WORK_HANDLER, json!({"payload": jobs()[0].2})).unwrap();
+    h.fire_timer(WORK_DONE_TIMER).unwrap();
+    assert_eq!(jobs()[0].2["key"], "b");
+    h.run(MsgKind::Timer, "onTimer", json!({"timer": late})).unwrap();
+    assert_eq!(env.fake.data("status", "b")["state"], "running");
+    h.action("trigger_update", json!({"key": "b"})).unwrap();
+    assert!(env.http_requests.lock().unwrap().len() == 1, "one update at a time");
+
+    h.fire_timer(WATCHDOG_TIMER).unwrap();
+    let status = env.fake.data("status", "b");
+    assert!(status["last_error"].as_str().unwrap().contains("timed out"), "{status}");
+}
+
+#[test]
+fn a_retry_waits_from_the_end_of_the_failed_job() {
+    let env = TestEnv::new(true);
+    env.set_link("eth0", &["9.9.9.9/24"], true);
+    env.set_http(|_req| {
+        CLOCK_SHIFT_MS.with(|c| c.set(16_000));
+        Err("i/o timeout".into())
+    });
+    let jobs = || std::mem::take(&mut *env.dispatched.lock().unwrap());
+    let mut h = env.harness();
+    env.fake.put_record("profiles", "wh", webhook("eth0", "ipv4", 0), true);
+    h.reconcile().unwrap();
+    h.run(MsgKind::Event, SYNC_WORK_HANDLER, json!({"payload": jobs()[0].2})).unwrap();
+    h.fire_timer(WORK_DONE_TIMER).unwrap();
+    assert_eq!(env.fake.data("status", "wh")["state"], "error");
+    let delay = env.fake.timer(PERIODIC_TIMER).unwrap()["delay_ms"].as_u64().unwrap();
+    assert!((14_000..=15_000).contains(&delay), "{delay}");
+    CLOCK_SHIFT_MS.with(|c| c.set(0));
+}
+
+/// The host stops a plugin whose handler takes 20 s.
+#[test]
+fn requests_without_an_answer_leave_time_to_report_it() {
+    let env = TestEnv::new(false);
+    env.set_link("eth0", &["9.9.9.9/24", "2606:4700::9/64"], true);
+    let timeouts = Arc::new(Mutex::new(Vec::new()));
+    let (log, clock) = (timeouts.clone(), env.fake.clone());
+    env.set_http(move |req| {
+        let timeout = req["timeout_ms"].as_u64().unwrap();
+        log.lock().unwrap().push(timeout);
+        clock.advance_ms(timeout);
+        Err("i/o timeout".into())
+    });
+    let mut h = env.harness();
+    // In tenths of a second: the test's own time counts too.
+    let asked = || std::mem::take(&mut *timeouts.lock().unwrap()).iter().map(|ms| ms.div_ceil(100)).collect::<Vec<u64>>();
+    env.fake.put_record("profiles", "dead", webhook("eth0", "both", 300), true);
+    h.reconcile().unwrap();
+    assert_eq!(asked(), [100, 60]);
+    assert_eq!(env.fake.data("status", "dead")["last_error"], "ipv4: i/o timeout; ipv6: i/o timeout");
+
+    // A handler that waited for this one has only the rest of its time.
+    for left in [vec![40], vec![]] {
+        h.action("trigger_update", json!({"key": "dead", "force": true})).unwrap();
+        assert_eq!(asked(), left);
+    }
+
+    // Finding the address counts too. After a pause there is time again.
+    env.fake.advance_ms(1_000);
+    let mut data = webhook("eth0", "both", 300);
+    data["source_mode"] = json!("http");
+    env.fake.put_record("profiles", "dead", data.clone(), true);
+    for key in ["dead2", "dead3"] {
+        data["ip_check_url_v4"] = json!(format!("https://{key}.example.test/4"));
+        data["ip_check_url_v6"] = json!(format!("https://{key}.example.test/6"));
+        env.fake.put_record("profiles", key, data.clone(), true);
+    }
+    h.reconcile().unwrap();
+    assert_eq!(asked(), [50, 50, 50, 10]);
+    let status = env.fake.data("status", "dead3");
+    assert_eq!(status["state"], "waiting_ip");
+    assert!(status["last_error"].as_str().unwrap().contains("no time left for this request"), "{status}");
+
+    // The next pass follows at once and is for those that had no time.
+    let delay = env.fake.timer(PERIODIC_TIMER).unwrap()["delay_ms"].as_u64().unwrap();
+    assert!((900..=1_000).contains(&delay), "{delay}");
+    env.fake.advance_ms(1_000);
+    h.fire_timer(PERIODIC_TIMER).unwrap();
+    assert_eq!(asked(), [50, 50, 50, 10]);
+    let error = h.query("status", json!({}))["profiles"][2]["last_error"].to_string();
+    assert!(error.contains("IPv4 check failed: i/o timeout"), "{error}");
+}
+
+/// Versions before 0.1.5 did not note what an address was sent to.
+#[test]
+fn a_state_without_a_target_proves_no_address() {
+    let env = TestEnv::new(false);
+    env.set_link("eth0", &["9.9.9.9/24"], true);
+    env.set_http(|_req| Ok(json!({"status_code": 200, "body_text": "ok"})));
+    let sent = || std::mem::take(&mut *env.http_requests.lock().unwrap()).iter().map(|req| req["url"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    env.fake.put_record("profiles", "old", webhook("eth0", "both", 0), true);
+    env.fake.host().kv_set("ddns_state_old", &json!({"state": "synced", "last_ipv4": "9.9.9.9", "last_ipv6": "2606:4700::9"})).unwrap();
+    let mut h = env.harness();
+    h.reconcile().unwrap();
+    assert_eq!(sent(), ["https://hook.example.test/update?ip=9.9.9.9"]);
+    env.set_link("eth0", &["9.9.9.9/24", "2606:4700::9/64"], true);
+    h.reconcile().unwrap();
+    assert_eq!(sent(), ["https://hook.example.test/update?ip=2606%3A4700%3A%3A9"]);
 }
 
 #[test]

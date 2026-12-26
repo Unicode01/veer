@@ -676,12 +676,13 @@ impl Keeper {
 
     /// Admits connections from processes of this user; each then has
     /// ATTACH_TIMEOUT to present the token. Anything else in the network
-    /// namespace could otherwise reach the abstract socket.
+    /// namespace could otherwise reach the abstract socket, and keep this
+    /// from ending: a few at a time, and the poll reports the rest again.
     fn accept(&mut self) {
         let Some(listener) = &self.listener else {
             return;
         };
-        loop {
+        for _ in 0..2 * MAX_CANDIDATES {
             let fd = unsafe {
                 libc::accept4(
                     listener.as_raw_fd(),

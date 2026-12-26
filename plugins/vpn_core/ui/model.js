@@ -24,7 +24,7 @@
   const shapes = {
     wireguard: ['slot', 'mtu', 'listen_port', 'addresses', 'remote_routes', 'peers'],
     tun: ['slot', 'mtu', 'addresses', 'tun_interface', 'tun_alias'],
-    core: ['slot', 'mtu', 'addresses', ...core],
+    core: ['slot', 'mtu', 'addresses', 'kernel_tcp', ...core],
     service: ['role', ...core],
     server: ['role', 'listen_port', 'mtu', 'addresses', 'peers', 'endpoint_host', 'client_dns', 'client_allowed_ips', 'masquerade']
   };
@@ -86,6 +86,7 @@
     delete value.upstream_ip;
     if (driver === 'sing_box') upstreamIP(value, fields);
     controller(value, fields);
+    kernelTCP(value, fields);
     if (driver === 'wireguard') {
       value.listen_port=integer(fields.listen_port || '0',0,65535,t('field.listenPort'));
       value.remote_routes=list(fields.remote_routes);
@@ -124,6 +125,11 @@
   function controller(value, fields) {
     if (controllers.includes(value.driver)) value.controller=fields.controller !== false;
     else delete value.controller;
+  }
+  // The kernel hands TCP to the core of an exit; off unless turned on.
+  function kernelTCP(value, fields) {
+    if (controllers.includes(value.driver) && fields.kernel_tcp) value.kernel_tcp=true;
+    else delete value.kernel_tcp;
   }
   // A core with listeners only: no slot, WAN or TUN; the uplink is optional.
   function service(value, fields) {
@@ -239,7 +245,18 @@
     if (n.live && Array.isArray(n.path) && n.path.length) return text+' · '+t('list.byGroup',{path:n.path.join(' → ')});
     return Array.isArray(n.via) && n.via.length?text+' · '+t('list.via',{path:n.via.map(v=>v && v.name).filter(Boolean).join(' → ')}):text;
   }
-  const api={drivers,cores,controllers,roles,role,copy,list,identifier,allocation,profile,importWG,ruleFile,fileName,rulesetPath,rulesetSnippet,nodeLabel};
+  // Where a rule-set rule can send: the fixed three, the strategy groups and,
+  // next to groups, the nodes. A node called like one of the others is under
+  // another name in the core (src/coreconf.rs), so its name would mean the other.
+  function ruleTargets(driver,groups,nodes,t) {
+    const out=[['PROXY',t('ruleset.target.proxy')],['DIRECT',t('ruleset.target.direct')],['REJECT',t('ruleset.target.reject')]];
+    const taken=new Set(['PROXY','DIRECT','REJECT','direct',...(driver==='mihomo'?['REJECT-DROP','PASS','COMPATIBLE','GLOBAL']:[])]);
+    const add=(name,key)=>{ if (!taken.has(name)) {taken.add(name);out.push([name,t(key,{name})]);} };
+    groups.forEach(name=>add(name,'ruleset.target.group'));
+    if (groups.length) nodes.forEach(node=>add(node.name,'ruleset.target.node'));
+    return out;
+  }
+  const api={ruleTargets,drivers,cores,controllers,roles,role,copy,list,identifier,allocation,profile,importWG,ruleFile,fileName,rulesetPath,rulesetSnippet,nodeLabel};
   if (typeof module==='object' && module.exports) module.exports=api;
   else root.VPNConfig=api;
 })(typeof window==='object' ? window : globalThis);

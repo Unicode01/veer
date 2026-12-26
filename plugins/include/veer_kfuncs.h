@@ -23,9 +23,9 @@ extern int veer_skb_handoff_v1(struct __sk_buff *, const struct veer_handoff_v1 
 extern int veer_skb_handoff_ingress_v1(struct __sk_buff *, const struct veer_handoff_v1 *) __attribute__((section(".ksyms")));
 /* Always terminate afterwards so TC releases the original skb:
  * veer_tc_consumed() on success (required for local egress), TC_ACT_SHOT on
- * error. Ingress callers may also return TC_ACT_SHOT on success. Never fall
- * through to host routing, and never return TC_ACT_STOLEN: under tcx it lets
- * the original through.
+ * error. Ingress callers may also return TC_ACT_SHOT on success, which the
+ * kernel counts as a drop. Never fall through to host routing, and never
+ * return TC_ACT_STOLEN: under tcx it lets the original through.
  */
 /* The member port and VLAN tag of a next hop behind a bridge
  * (kernel/veer_kfuncs/veer_kfuncs.c veer_bridge_path_v1): ifindex and dmac

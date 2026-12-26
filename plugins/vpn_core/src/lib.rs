@@ -9,7 +9,8 @@
 //! checks the core, the tunnel, the boundary and the TC map entries of every
 //! exit and repairs what differs. An exit that is still negotiating its TUN
 //! offloads is checked again every PENDING_RETRY_MS, a failed repair with
-//! backoff from RETRY_MIN_MS to RETRY_MAX_MS, and REPAIR_TIMER checks
+//! backoff from RETRY_MIN_MS to RETRY_MAX_MS, a core that ended for good not
+//! before the next explicit apply, and REPAIR_TIMER checks
 //! everything every SAFETY_REPAIR_MS in case an event was lost. The TC map
 //! entries have no event: MAP_TIMER reads them every MAP_CHECK_MS and puts
 //! back what the last check or install wrote (two map reads per exit, no
@@ -23,20 +24,27 @@
 #![recursion_limit = "256"]
 
 pub mod api_page;
+mod bounds;
 pub mod coreconf;
+mod direct;
 pub mod drivers;
 pub mod files;
 pub mod health;
 pub mod inbounds;
 pub mod service;
-pub mod rulesrc;
+mod ipset;
+mod rulesrc;
 pub mod tproxy;
+mod proxy;
 pub mod share;
 pub mod steer;
 pub mod subs;
+mod webproxy;
 pub mod wgserver;
+mod zstd;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 
 use veer_plugin::js::{self, get as g, truthy};
 use veer_plugin::{bail, export_plugin, json, Error, Host, Map, Message, Outcome, Plugin, Result, Value};
@@ -53,12 +61,16 @@ const MAP: &str = "tunnel_links";
 const REPAIR_TIMER: &str = "tunnel_repair";
 const EVENT_TIMER: &str = "tunnel_event";
 const RETRY_TIMER: &str = "tunnel_retry";
+const STEER_TIMER: &str = "steer_retry";
 const MAP_TIMER: &str = "tunnel_maps";
 const HOOK_IN: &str = "tunnel-links";
 const HOOK_DIRECT_OUT: &str = "tunnel-direct-out";
 const SAFETY_REPAIR_MS: u64 = 300000;
 const EVENT_REPAIR_DELAY_MS: u64 = 250;
 const PENDING_RETRY_MS: u64 = 1000;
+/// How often a failed steering sync is tried again after that time; then it
+/// is left to the map check.
+const STEER_RETRIES: u32 = 10;
 const MAP_CHECK_MS: u64 = 5000;
 const RETRY_MIN_MS: u64 = 2000;
 const RETRY_MAX_MS: u64 = 60000;
@@ -69,6 +81,10 @@ const LARGE_HTTP_FEATURE: &str = "control.http_large_response.v1";
 const WORK_DIR_FEATURE: &str = "control.process.work_dir.v1";
 const LOGS_CURSOR_FEATURE: &str = "control.process.logs_cursor.v1";
 const IPV6_ROUTE_FEATURE: &str = "dataplane.egress_targets.ipv6_route.v1";
+/// `tcp_listener_port` of egress targets.
+const TCP_LISTENER_FEATURE: &str = "dataplane.egress_targets.tcp_listener.v1";
+/// A list for the `in_ifindex` of dataplane.flows.evict.
+const EVICT_LISTS_FEATURE: &str = "dataplane.flow_evict.interfaces.v1";
 const BINARY_INTERFACE_FEATURE: &str = "control.process_binaries.interface.v1";
 /// `resolvers` lists of net.http.request and process.binaryInstall.
 const DNS_RESOLVERS_FEATURE: &str = "control.dns_resolvers.v1";
@@ -83,9 +99,14 @@ struct HostFeatures {
     work_dir: bool,
     logs_cursor: bool,
     ipv6_route: bool,
+    tcp_listener: bool,
+    evict_lists: bool,
     files: bool,
     dns_resolvers: bool,
+    /// The host downloads through HTTP and SOCKS5 proxies.
+    http_proxy: bool,
     exec_work_dir: bool,
+    map_share: bool,
 }
 
 /// Errors the page can explain start with a stable [code]; the WebUI
@@ -110,15 +131,73 @@ pub struct VpnCore {
     expected_maps: BTreeMap<String, Expected>,
     /// Retry delay per exit key whose last repair failed.
     retry_delays: BTreeMap<String, u64>,
+    /// When the core of an exit or service started that ended for good: it
+    /// stays so until an explicit apply, and checking it again changes
+    /// nothing. Not taken from the status record, which an instance before
+    /// this one may have written about a core this one has yet to start.
+    ended: BTreeMap<String, Value>,
+    /// Exits whose check the host refused only because it holds the records
+    /// back: that says nothing about them, and they are not backed off.
+    held: BTreeSet<String>,
     /// The vpn_steer entries last written or found, or None when unknown.
     steer_written: Option<BTreeMap<(String, String), String>>,
     /// The generation written to steer_config with them.
     steer_generation: u64,
     /// Whether the steer hook is bound.
     steer_active: bool,
+    /// Why the last sync failed; the map check tries again.
+    steer_failed: Option<String>,
+    /// The interfaces whose addresses the hook knows as the router's own.
+    steer_holders: BTreeSet<String>,
+    /// The bridges that only switch, as far as is known: with an address one
+    /// is the router of its ports.
+    steer_switches: BTreeSet<String>,
+    /// How often the sync was tried again at once.
+    steer_retries: u32,
+    /// arm_repair failed after an apply.
+    unarmed: bool,
+    /// Clients whose entries were not in the maps; their flows still have to
+    /// move.
+    steer_lost: BTreeSet<String>,
+    /// What the maps have no room for, as last logged.
+    steer_overflow: Option<String>,
+    /// The proxied-address maps shared with dns_core, by kernel ID.
+    proxy_shared: Option<(u64, u64)>,
+    /// The steering assignments as last written; None until then.
+    steer_published: Option<Value>,
+    /// Whether the record has not been looked at since it was written, or
+    /// could not be written.
+    steer_unverified: bool,
+    /// MAP_TIMER was cleared: the host lists it until the handler ends.
+    map_timer_cleared: bool,
+    /// The direct table built while a new plan was checked.
+    direct_ready: Option<direct::Table>,
     /// Set while a reconcile or repair applies several exits: they sync the
     /// steering once at the end.
     steer_batch: bool,
+    /// Where the router's own connections start (`default_sources`).
+    default_sources: fn() -> Vec<IpAddr>,
+    /// The source address towards a proxy (`webproxy::source_for`).
+    source_for: fn(SocketAddr) -> Option<IpAddr>,
+}
+
+/// The source addresses the kernel gives a connection to a public IPv4 and
+/// IPv6 destination: those of the default uplink. Connecting a UDP socket
+/// looks the route up and sends nothing.
+fn default_sources() -> Vec<IpAddr> {
+    let source = |bind: &str, to: &str| {
+        let socket = UdpSocket::bind(bind).ok()?;
+        socket.connect(to).ok()?;
+        Some(socket.local_addr().ok()?.ip())
+    };
+    [source("0.0.0.0:0", "1.1.1.1:53"), source("[::]:0", "[2606:4700:4700::1111]:53")].into_iter().flatten().collect()
+}
+
+impl VpnCore {
+    /// Whether the map check has something to do for the steering.
+    fn steer_is_checked(&self) -> bool {
+        self.steer_active || self.steer_failed.is_some() || self.steer_unverified
+    }
 }
 
 impl Plugin for VpnCore {
@@ -128,10 +207,26 @@ impl Plugin for VpnCore {
             changing: false,
             expected_maps: BTreeMap::new(),
             retry_delays: BTreeMap::new(),
+            ended: BTreeMap::new(),
+            held: BTreeSet::new(),
             steer_written: None,
             steer_generation: 0,
             steer_active: false,
+            steer_failed: None,
+            steer_holders: BTreeSet::new(),
+            steer_switches: BTreeSet::new(),
+            steer_retries: 0,
+            unarmed: false,
+            steer_lost: BTreeSet::new(),
+            steer_overflow: None,
+            proxy_shared: None,
+            steer_published: None,
+            steer_unverified: false,
+            map_timer_cleared: false,
+            direct_ready: None,
             steer_batch: false,
+            default_sources,
+            source_for: webproxy::source_for,
         })
     }
 
@@ -151,9 +246,13 @@ impl Plugin for VpnCore {
                 work_dir: has(WORK_DIR_FEATURE),
                 logs_cursor: has(LOGS_CURSOR_FEATURE),
                 ipv6_route: has(IPV6_ROUTE_FEATURE),
+                tcp_listener: has(TCP_LISTENER_FEATURE),
+                evict_lists: has(EVICT_LISTS_FEATURE),
                 files: has(files::FEATURE),
                 dns_resolvers: has(DNS_RESOLVERS_FEATURE),
+                http_proxy: has(webproxy::FEATURE),
                 exec_work_dir: has(EXEC_WORK_DIR_FEATURE),
+                map_share: has(proxy::FEATURE),
             };
             self.features = Some(probed);
             probed
@@ -166,9 +265,13 @@ impl Plugin for VpnCore {
             work_dir: f.work_dir,
             logs_cursor: f.logs_cursor,
             ipv6_route: f.ipv6_route,
+            tcp_listener: f.tcp_listener,
+            evict_lists: f.evict_lists,
             files: f.files,
             dns_resolvers: f.dns_resolvers,
+            http_proxy: f.http_proxy,
             exec_work_dir: f.exec_work_dir,
+            map_share: f.map_share,
             st: self,
         };
         let c = &msg.ctx;
@@ -187,6 +290,12 @@ impl Plugin for VpnCore {
             }
             "onNetEvent" => {
                 ctx.arm_event_check()?;
+                Ok(Outcome::Done)
+            }
+            "onAddrEvent" => {
+                if veer_plugin::netconf::events(c).iter().any(|event| ctx.addresses_change(event)) {
+                    ctx.arm_event_check()?;
+                }
                 Ok(Outcome::Done)
             }
             "onProcessEvent" => {
@@ -222,9 +331,14 @@ pub struct Ctx<'a> {
     work_dir: bool,
     logs_cursor: bool,
     ipv6_route: bool,
+    tcp_listener: bool,
+    evict_lists: bool,
     files: bool,
     dns_resolvers: bool,
+    /// The host downloads through HTTP and SOCKS5 proxies.
+    http_proxy: bool,
     exec_work_dir: bool,
+    map_share: bool,
     st: &'a mut VpnCore,
 }
 
@@ -596,6 +710,37 @@ impl<'a> Ctx<'a> {
         Ok(())
     }
 
+    fn applied(&self, key: &str) -> Result<bool> {
+        Ok(self.status_record(key)?.map(|s| text(g(&s, "data"), "phase") == "applied").unwrap_or(false))
+    }
+
+    /// Whether the records offer the exit to clients: its status says applied
+    /// and WAN Core has its session up. A failed check withdraws both and
+    /// leaves links, core and lease as they are, so an exit that looks whole
+    /// again still has to be published again.
+    fn published(&self, key: &str, p: &Value) -> Result<bool> {
+        Ok(self.applied(key)?
+            && self.wan_record("sessions", p)?.map(|s| !js::is_false(g(&s, "enabled")) && !js::is_false(g(g(&s, "data"), "usable"))).unwrap_or(false))
+    }
+
+    /// The error of a repair on the exit's status. A refused write must not
+    /// end the check: the other exits and the retry come after it.
+    fn note_failure(&mut self, key: &str, p: &Value, err: &Error) {
+        self.note_failure_with(key, p, err, Value::Null);
+    }
+
+    fn note_failure_with(&mut self, key: &str, p: &Value, err: &Error, extra: Value) {
+        // The host takes no record from a timer or event while it brings all
+        // plugins up to date; the retry comes back when it does.
+        if held_back(err) {
+            self.st.held.insert(key.to_string());
+            return;
+        }
+        if let Err(write) = self.error_status(key, p, err, extra).and_then(|status| self.set_status(key, &status, true)) {
+            self.host.error(&format!("VPN status of {key} was not written: {write}"));
+        }
+    }
+
     fn proc_status(&self, key: &str) -> Result<Value> {
         self.host.call("process.status", json!([format!("vpn_{key}")]))
     }
@@ -659,28 +804,16 @@ impl<'a> Ctx<'a> {
 
     // -------------------------------------------------------- leases
 
-    pub fn all_leases(&self) -> Result<Leases> {
-        let mut out = Leases::new();
+    /// The KV records whose key starts with `prefix`, by the rest of the key.
+    fn kv_records(&self, prefix: &str) -> Result<Vec<(String, Value)>> {
+        let mut out = Vec::new();
         let mut offset = 0;
         while offset < 1024 {
             let page = self.kv_list(offset)?;
             for record in &page {
-                let key = js::string(g(record, "key"));
-                let Some(name) = key.strip_prefix("lease_") else {
-                    continue;
-                };
-                let mut lease = record.get("data").cloned().unwrap_or(Value::Null);
-                // Leases written before 0.9.1 call the tunnel ifindex wg_ifindex; the next write drops it.
-                if let Some(map) = lease.as_object_mut() {
-                    if let Some(old) = map.remove("wg_ifindex") {
-                        if old.is_null() {
-                            // A null wg_ifindex was never a tunnel ifindex.
-                        } else if map.get("tunnel_ifindex").map(Value::is_null).unwrap_or(true) {
-                            map.insert("tunnel_ifindex".into(), old);
-                        }
-                    }
+                if let Some(name) = js::string(g(record, "key")).strip_prefix(prefix) {
+                    out.push((name.to_string(), record.get("data").cloned().unwrap_or(Value::Null)));
                 }
-                out.insert(name.to_string(), lease);
             }
             if page.len() < 32 {
                 break;
@@ -690,8 +823,51 @@ impl<'a> Ctx<'a> {
         Ok(out)
     }
 
+    pub fn all_leases(&self) -> Result<Leases> {
+        let mut out = Leases::new();
+        for (name, mut lease) in self.kv_records("lease_")? {
+            // Leases written before 0.9.1 call the tunnel ifindex wg_ifindex; the next write drops it.
+            if let Some(map) = lease.as_object_mut() {
+                if let Some(old) = map.remove("wg_ifindex") {
+                    if old.is_null() {
+                        // A null wg_ifindex was never a tunnel ifindex.
+                    } else if map.get("tunnel_ifindex").map(Value::is_null).unwrap_or(true) {
+                        map.insert("tunnel_ifindex".into(), old);
+                    }
+                }
+            }
+            out.insert(name, lease);
+        }
+        Ok(out)
+    }
+
     fn set_lease(&self, key: &str, lease: &Value) -> Result<()> {
-        self.host.kv_set(&format!("lease_{key}"), lease)
+        let name = format!("lease_{key}");
+        // The host commits every write, also one that changes nothing.
+        if self.host.kv_get(&name)?.is_some_and(|stored| eq(g(&stored, "data"), lease)) {
+            return Ok(());
+        }
+        self.host.kv_set(&name, lease)
+    }
+
+    /// Whether nothing changed since the core of `key` ended for good: it is
+    /// still that one, the status says so (the host may have taken that
+    /// back), and the front it was started behind was not made anew.
+    fn core_ended(&mut self, key: &str, lease: &Value) -> Result<bool> {
+        let Some(started) = self.st.ended.get(key).cloned() else {
+            return Ok(false);
+        };
+        let proc = self.proc_status(key)?;
+        let mut ended = matches!(text(&proc, "state"), "exited" | "failed") && eq(g(&proc, "started_at"), &started);
+        ended = ended && self.status_record(key)?.is_some_and(|status| text(g(&status, "data"), "error_code") == "core_exited");
+        if ended && !g(lease, "upstream_ifindex").is_null() {
+            let front = self.link(text(g(lease, "plan"), "upstream_interface"))?;
+            ended = front.is_none_or(|front| eq(g(&front, "ifindex"), g(lease, "upstream_ifindex")));
+        }
+        if !ended {
+            self.st.ended.remove(key);
+        }
+        Ok(ended)
     }
 
     // -------------------------------------------------------- handlers
@@ -752,7 +928,15 @@ impl<'a> Ctx<'a> {
             "core_status" | "core_install" | "core_import" | "core_select" | "core_rollback" | "core_remove" => {
                 let driver = drivers::driver(g(&payload, "driver"))?;
                 match id.as_str() {
-                    "core_status" => self.host.call("process.binaryStatus", json!([driver])),
+                    "core_status" => {
+                        let mut status = self.host.call("process.binaryStatus", json!([driver]))?;
+                        // What the next download would use, for the page.
+                        let proxy = self.core_proxy()?;
+                        if proxy.is_set() && status.is_object() {
+                            status["download_proxy"] = json!({"proxy": proxy.url, "proxy_username": proxy.username, "has_proxy_password": !proxy.password.is_empty()});
+                        }
+                        Ok(status)
+                    }
                     "core_install" => {
                         let host = self.host.call("plugin.host", json!([]))?;
                         let mut request = drivers::install(&payload, &host)?;
@@ -769,6 +953,16 @@ impl<'a> Ctx<'a> {
                             }
                             self.exit_dns(&mut request, &via)?;
                         }
+                        let mut proxy = self.core_install_proxy(&payload, &js::array(g(&host, "available_features")))?;
+                        // The host wants to know where a proxy is reached.
+                        if proxy.is_set() && via.is_empty() {
+                            let interface = match self.proxy_interface(&mut proxy, "", "proxy_unreachable")? {
+                                Some(name) => name,
+                                None => self.direct_uplink()?.ok_or_else(|| fail("proxy_unreachable", "No uplink interface to reach the proxy through"))?,
+                            };
+                            request["interface"] = json!(interface);
+                        }
+                        proxy.put(&mut request);
                         self.host.call("process.binaryInstall", json!([request]))
                     }
                     "core_import" => self.core_import(&driver, &payload),
@@ -981,28 +1175,67 @@ impl<'a> Ctx<'a> {
         if self.st.changing {
             return Ok(());
         }
+        // First, because the exits take a while and their clients leave by the
+        // default uplink meanwhile.
+        if self.steer_maps_unsure() {
+            self.sync_steering();
+        }
         self.st.steer_batch = true;
         let outcome = self.reconcile_exits();
         self.st.steer_batch = false;
         self.sync_steering();
         self.arm_steer_check()?;
+        self.st.steer_retries = 0;
+        self.arm_steer_retry()?;
         self.arm_subscriptions()?;
         self.arm_rule_sources()?;
         outcome
     }
 
-    /// Steering without an applied exit still blackholes its devices, so its
-    /// maps are checked even when arm_repair stopped MAP_TIMER.
-    fn arm_steer_check(&mut self) -> Result<()> {
-        if self.st.steer_active && !self.host.timer_pending(MAP_TIMER)? {
-            self.host.timer_set_interval(MAP_TIMER, MAP_CHECK_MS, &json!({}))?;
+    /// In an update the host loads the new object, and the maps that come with
+    /// it, only after the reconcile pass.
+    fn arm_steer_retry(&mut self) -> Result<()> {
+        if self.st.steer_failed.is_some() && self.st.steer_retries < STEER_RETRIES {
+            self.st.steer_retries += 1;
+            self.host.timer_set_timeout(STEER_TIMER, PENDING_RETRY_MS, &json!({}))?;
         }
         Ok(())
     }
 
+    /// Steering without an applied exit still blackholes its devices, so its
+    /// maps are checked even when arm_repair stopped MAP_TIMER.
+    fn arm_steer_check(&mut self) -> Result<()> {
+        if self.st.steer_is_checked() && (self.st.map_timer_cleared || !self.host.timer_pending(MAP_TIMER)?) {
+            self.set_map_timer()?;
+        }
+        Ok(())
+    }
+
+    fn set_map_timer(&mut self) -> Result<()> {
+        self.st.map_timer_cleared = false;
+        self.host.timer_set_interval(MAP_TIMER, MAP_CHECK_MS, &json!({}))
+    }
+
+    fn clear_map_timer(&mut self) -> Result<()> {
+        self.st.map_timer_cleared = true;
+        self.host.timer_clear(MAP_TIMER)
+    }
+
+    /// Stops the map check when it has nothing left to look at.
+    fn rest_map_timer(&mut self) -> Result<()> {
+        if self.st.steer_is_checked() || !self.st.expected_maps.is_empty() || self.all_leases()?.values().any(|lease| flag(lease, "active") && is_exit_plan(g(lease, "plan"))) {
+            return Ok(());
+        }
+        self.clear_map_timer()
+    }
+
     /// Applies every active exit again; steering syncs once afterwards.
+    ///
+    /// An exit that cannot be applied says so on its status and is retried.
+    /// It does not fail the pass: the host would then take back what every
+    /// plugin stored in it, that status included, and refuse an update.
     fn reconcile_exits(&mut self) -> Result<()> {
-        let mut errors = Vec::new();
+        let mut unfinished = Vec::new();
         let mut failed = Vec::new();
         let leases = self.all_leases()?;
         for key in chain_order(&leases) {
@@ -1012,20 +1245,24 @@ impl<'a> Ctx<'a> {
                 continue;
             }
             if record.as_ref().map(|r| js::is_false(g(r, "enabled"))).unwrap_or(true) {
-                self.teardown(&key)?;
+                // Only another pass takes this one down.
+                if let Err(err) = self.teardown(&key) {
+                    unfinished.push(format!("{key}: {err}"));
+                }
                 continue;
             }
             if let Err(err) = self.apply(&key, g(lease, "settings"), false, &Value::Null) {
-                errors.push(format!("{key}: {err}"));
-                failed.push(key.clone());
-                let status = self.error_status(&key, g(lease, "plan"), &err, Value::Null)?;
-                self.set_status(&key, &status, true)?;
+                self.host.error(&format!("VPN profile {key} was not restored: {}", redact_keys(&err.to_string())));
+                self.note_failure(&key, g(lease, "plan"), &err);
+                failed.push(key);
             }
         }
         self.arm_repair()?;
-        if !errors.is_empty() {
+        if !failed.is_empty() {
             self.arm_retry(&failed)?;
-            bail!("{}", errors.join("; "));
+        }
+        if !unfinished.is_empty() {
+            bail!("{}", unfinished.join("; "));
         }
         Ok(())
     }
@@ -1036,9 +1273,11 @@ impl<'a> Ctx<'a> {
         if self.st.steer_batch {
             return;
         }
+        let before = self.st.steer_failed.take();
         if let Err(err) = self.steer_sync() {
-            self.st.steer_written = None;
-            self.host.error(&format!("Steering sync failed: {err}"));
+            if before != Some(err.to_string()) {
+                self.host.error(&format!("Steering sync failed: {err}"));
+            }
         }
     }
 
@@ -1052,9 +1291,20 @@ impl<'a> Ctx<'a> {
         if name == rulesrc::TIMER {
             return self.rule_sources_tick();
         }
+        if name == direct::TIMER {
+            self.direct_refresh(None)?;
+            return Ok(());
+        }
         if name == MAP_TIMER {
             self.check_maps()?;
-            return self.steer_check();
+            self.steer_check()?;
+            return self.rest_map_timer();
+        }
+        if name == STEER_TIMER {
+            if self.st.steer_failed.is_some() {
+                self.sync_steering();
+            }
+            return self.arm_steer_retry();
         }
         // Stop timers this version no longer arms, such as wg_repair from 0.9.0.
         if name != REPAIR_TIMER && name != EVENT_TIMER && name != RETRY_TIMER {
@@ -1063,10 +1313,22 @@ impl<'a> Ctx<'a> {
             }
             return Ok(());
         }
+        // As in on_reconcile.
+        if self.steer_maps_unsure() {
+            self.sync_steering();
+        }
         self.st.steer_batch = true;
         let outcome = self.repair_exits();
         self.st.steer_batch = false;
         self.sync_steering();
+        self.arm_steer_check()?;
+        if outcome.is_err() {
+            // Whatever armed this check fired once.
+            self.host.timer_set_timeout(RETRY_TIMER, RETRY_MIN_MS, &json!({}))?;
+        }
+        if std::mem::take(&mut self.st.unarmed) {
+            self.arm_after_apply();
+        }
         outcome
     }
 
@@ -1080,14 +1342,17 @@ impl<'a> Ctx<'a> {
             }
             let p = g(&lease, "plan").clone();
             if service::is_service(&p) || wgserver::is_server(&p) {
-                let repaired = if service::is_service(&p) { self.repair_service(&key, &lease)? } else { self.repair_server(&key, &lease)? };
-                if !repaired {
+                let repaired = if service::is_service(&p) { self.repair_service(&key, &lease) } else { self.repair_server(&key, &lease) };
+                if !repaired.unwrap_or_else(|err| {
+                    self.note_failure(&key, &p, &err);
+                    false
+                }) {
                     failed.push(key.clone());
                 }
                 continue;
             }
             if !is_wireguard(&p) {
-                if !self.repair_tun(&key, &lease)? {
+                if !self.repair_tun(&key, &lease) {
                     failed.push(key.clone());
                 }
                 continue;
@@ -1095,7 +1360,8 @@ impl<'a> Ctx<'a> {
             let outcome = (|| -> Result<()> {
                 let wg = self.owned_link(&p, Some(&lease))?;
                 let tunnel_ok = !flag(&lease, "pending")
-                    && wg.as_ref().map(|wg| is_up(wg) && eq(g(wg, "mtu"), g(&p, "mtu")) && eq(g(wg, "ifindex"), g(&lease, "tunnel_ifindex"))).unwrap_or(false);
+                    && wg.as_ref().map(|wg| is_up(wg) && eq(g(wg, "mtu"), g(&p, "mtu")) && eq(g(wg, "ifindex"), g(&lease, "tunnel_ifindex"))).unwrap_or(false)
+                    && self.published(&key, &p)?;
                 let boundary = if tunnel_ok { self.boundary_links(&p, false)? } else { None };
                 match (&wg, &boundary) {
                     (Some(wg), Some(b)) if tunnel_ok && eq(g(&b.local, "ifindex"), g(&lease, "local_ifindex")) && eq(g(&b.peer, "ifindex"), g(&lease, "pipeline_ifindex")) => {
@@ -1114,8 +1380,7 @@ impl<'a> Ctx<'a> {
                 if let Err(cleanup) = self.clear_maps(&lease) {
                     self.host.error(&format!("Tunnel map cleanup failed: {cleanup}"));
                 }
-                let status = self.error_status(&key, &p, &err, Value::Null)?;
-                self.set_status(&key, &status, true)?;
+                self.note_failure(&key, &p, &err);
             }
         }
         self.arm_retry(&failed)
@@ -1162,20 +1427,28 @@ impl<'a> Ctx<'a> {
         Ok(())
     }
 
-    /// An exit still negotiating its TUN offloads is checked again soon; a
-    /// failed repair waits longer each time, since no event may follow it.
-    /// Each exit backs off on its own.
+    /// Whether an exit is on its way up: it waits for its core, or for the
+    /// offloads of its TUN.
+    fn is_starting(&self, key: &str, lease: &Value) -> bool {
+        flag(lease, "active") && flag(lease, "pending") && !self.st.ended.contains_key(key)
+    }
+
+    /// An exit on its way up is checked again soon, and so is one the host
+    /// held back; a failed repair waits longer each time, since no event may
+    /// follow it. Each exit backs off on its own.
     fn arm_retry(&mut self, failed: &[String]) -> Result<()> {
+        let held = std::mem::take(&mut self.st.held);
+        let (held, failed): (Vec<&String>, Vec<&String>) = failed.iter().partition(|key| held.contains(*key));
         let leases = self.all_leases()?;
-        let pending = leases.values().any(|lease| flag(lease, "active") && flag(lease, "pending"));
+        let pending = !held.is_empty() || leases.iter().any(|(key, lease)| self.is_starting(key, lease) && !failed.contains(&key));
         let mut next = BTreeMap::new();
         let mut delay = if pending { PENDING_RETRY_MS } else { 0 };
         for key in failed {
-            let value = match self.st.retry_delays.get(key) {
+            let value = match self.st.retry_delays.get(key.as_str()) {
                 Some(previous) if *previous > 0 => (previous * 2).min(RETRY_MAX_MS),
                 _ => RETRY_MIN_MS,
             };
-            next.insert(key.clone(), value);
+            next.insert(key.to_string(), value);
             delay = if delay > 0 { delay.min(value) } else { value };
         }
         self.st.retry_delays = next;
@@ -1188,9 +1461,10 @@ impl<'a> Ctx<'a> {
 
     fn on_deactivate(&mut self) -> Result<()> {
         self.health_stop()?;
-        for name in [REPAIR_TIMER, EVENT_TIMER, RETRY_TIMER, MAP_TIMER, subs::SUB_TIMER, rulesrc::TIMER] {
+        for name in [REPAIR_TIMER, EVENT_TIMER, RETRY_TIMER, STEER_TIMER, subs::SUB_TIMER, rulesrc::TIMER, direct::TIMER] {
             self.host.timer_clear(name)?;
         }
+        self.clear_map_timer()?;
         self.st.expected_maps.clear();
         let mut failures = Vec::new();
         // Chained exits first, so no core keeps dialing through a removed front.
@@ -1203,32 +1477,49 @@ impl<'a> Ctx<'a> {
         }
         self.st.steer_batch = false;
         self.sync_steering();
+        // The object goes with this instance.
+        self.proxy_share(false, &direct::Direct::default());
+        self.withdraw_assignments();
         if !failures.is_empty() {
             bail!("VPN cleanup incomplete: {}", failures.join("; "));
         }
         Ok(())
     }
 
+    /// arm_repair after an apply. That it failed says nothing about the exit,
+    /// which must not be withdrawn for it: the next check arms the rest.
+    fn arm_after_apply(&mut self) {
+        if let Err(err) = self.arm_repair() {
+            self.host.error(&format!("VPN checks were not armed: {err}"));
+            self.st.unarmed = true;
+            let _ = self.host.timer_set_timeout(RETRY_TIMER, RETRY_MIN_MS, &json!({}));
+        }
+    }
+
     fn arm_repair(&mut self) -> Result<()> {
         self.health_arm()?;
         let leases = self.all_leases()?;
         self.st.expected_maps.retain(|k, _| leases.get(k).map(|lease| flag(lease, "active")).unwrap_or(false));
+        self.st.ended.retain(|k, _| leases.contains_key(k));
         if leases.values().any(|lease| flag(lease, "active")) {
             self.host.timer_set_interval(REPAIR_TIMER, SAFETY_REPAIR_MS, &json!({}))?;
             // A service has no TC map entries; steering re-arms the check itself.
             if leases.values().any(|lease| flag(lease, "active") && is_exit_plan(g(lease, "plan"))) {
-                self.host.timer_set_interval(MAP_TIMER, MAP_CHECK_MS, &json!({}))?;
-            } else if !self.st.steer_active {
-                self.host.timer_clear(MAP_TIMER)?;
+                self.set_map_timer()?;
+            } else if !self.st.steer_is_checked() {
+                self.clear_map_timer()?;
             }
             // Whatever was just applied gets one check soon: a TUN that is
             // still negotiating or an apply that failed is then retried from there.
-            if leases.values().any(|lease| flag(lease, "active") && flag(lease, "pending")) {
+            if leases.iter().any(|(key, lease)| self.is_starting(key, lease)) {
                 self.host.timer_set_timeout(RETRY_TIMER, PENDING_RETRY_MS, &json!({}))?;
             }
         } else {
-            for name in [REPAIR_TIMER, EVENT_TIMER, RETRY_TIMER, MAP_TIMER] {
+            for name in [REPAIR_TIMER, EVENT_TIMER, RETRY_TIMER] {
                 self.host.timer_clear(name)?;
+            }
+            if !self.st.steer_is_checked() {
+                self.clear_map_timer()?;
             }
         }
         Ok(())
@@ -1288,10 +1579,8 @@ impl<'a> Ctx<'a> {
     /// Before (re)starting a chained core: the front must be published, and
     /// its boundary must accept replies addressed to the core's own sockets.
     fn upstream_ready(&self, front: &(String, Value), p: &Value) -> Result<Value> {
-        let status = self.status_record(&front.0)?;
         let boundary = self.link(text(p, "upstream_interface"))?;
-        let applied = status.as_ref().map(|s| text(g(s, "data"), "phase") == "applied").unwrap_or(false);
-        if flag(&front.1, "pending") || !applied || boundary.is_none() {
+        if flag(&front.1, "pending") || !self.applied(&front.0)? || boundary.is_none() {
             return Err(fail("upstream_exit_down", &format!("Upstream VPN exit {} is not ready", front.0)));
         }
         self.loosen_reverse_path(text(p, "upstream_interface"))?;
@@ -1506,6 +1795,15 @@ impl<'a> Ctx<'a> {
         if !controller && !external && driver != "xray" {
             settings["controller"] = json!(false);
         }
+        // The kernel's TCP takes the LAN's connections for the core, which
+        // listens for them instead of reading them from its TUN.
+        let kernel_tcp = js::is_true(g(raw, "kernel_tcp"));
+        if kernel_tcp && !matches!(driver.as_str(), "mihomo" | "sing_box") {
+            return Err(fail("kernel_tcp_driver", "Only Mihomo and sing-box take connections from the kernel"));
+        }
+        if kernel_tcp {
+            settings["kernel_tcp"] = json!(true);
+        }
         if external {
             settings["tun_interface"] = json!(interface);
             settings["tun_alias"] = json!(owner);
@@ -1515,7 +1813,9 @@ impl<'a> Ctx<'a> {
             "handoff_mode": if self.direct { "direct" } else { "segmented_veth" },
             "addresses": addresses, "remote_routes": [], "upstream_interface": upstream, "upstream_ip": upstream_ip,
             "core_path": core_path, "config_secret": config_secret, "max_restarts": max_restarts,
-            "startup_timeout_seconds": startup_timeout, "controller": controller, "settings": settings}))
+            "startup_timeout_seconds": startup_timeout, "controller": controller, "settings": settings,
+            // An older host would leave the listener without connections.
+            "tcp_port": if kernel_tcp && self.tcp_listener { json!(inbounds::tcp_port(slot as u16)) } else { Value::Null }}))
     }
 
     /// An outbound source address already owned by the selected uplink;
@@ -1810,6 +2110,8 @@ impl<'a> Ctx<'a> {
         if explicit {
             self.health_invalidate(key)?;
         }
+        // Whether its core ended for good is found out anew.
+        self.st.ended.remove(key);
         let before = self.st.changing;
         self.st.changing = true;
         let outcome = (|| -> Result<Value> {
@@ -1987,6 +2289,7 @@ impl<'a> Ctx<'a> {
                     && is_up(wg)
                     && eq(g(&stable.local, "ifindex"), g(&old, "local_ifindex"))
                     && eq(g(&stable.peer, "ifindex"), g(&old, "pipeline_ifindex"))
+                    && self.published(key, &p)?
                 {
                     self.bindings(None)?;
                     self.repair_maps(&p, wg, stable)?;
@@ -2031,17 +2334,17 @@ impl<'a> Ctx<'a> {
             self.install_maps(&p, wg, &boundary, &old)?;
             let usable = self.wan_payload(&p, true)?;
             self.host.call("plugins.resources.set", json!(["wan_core", "sessions", p["wan_id"], usable, true, true]))?;
-            self.set_lease(key, &json!({"active": true, "settings": Self::settings_of(&p), "plan": p, "tunnel_ifindex": wg["ifindex"],
-                "local_ifindex": boundary.local["ifindex"], "pipeline_ifindex": boundary.peer["ifindex"]}))?;
             let result = json!({"phase": "applied", "interface": p["interface"], "wan_id": p["wan_id"], "local_interface": p["local"],
                 "pipeline_interface": wan_pipeline(&p), "handoff_mode": p["handoff_mode"], "egress_nat_interface": p["local"],
                 "egress_nat_source_ip": usable["ipv4"], "egress_nat_redirect_mode": "prepared_l2", "tc_ready": true, "mtu": p["mtu"],
                 "dataplane": self.dataplane(), "boundary_gso": true});
             self.set_status(key, &result, true)?;
-            self.arm_repair()?;
+            // Last, as for a TUN.
+            self.set_lease(key, &json!({"active": true, "settings": Self::settings_of(&p), "plan": p, "tunnel_ifindex": wg["ifindex"],
+                "local_ifindex": boundary.local["ifindex"], "pipeline_ifindex": boundary.peer["ifindex"]}))?;
             Ok(result)
         })();
-        match outcome {
+        let result = match outcome {
             Ok(result) => Ok(result),
             Err(err) => {
                 let cleanup = (|| -> Result<()> {
@@ -2057,11 +2360,12 @@ impl<'a> Ctx<'a> {
                 if let Err(cleanup) = cleanup {
                     self.host.error(&format!("Tunnel map cleanup failed: {cleanup}"));
                 }
-                let status = self.error_status(key, &p, &err, Value::Null)?;
-                self.set_status(key, &status, true)?;
+                self.note_failure(key, &p, &err);
                 Err(err)
             }
-        }
+        };
+        self.arm_after_apply();
+        result
     }
 
     fn configuration(&self, p: &Value) -> Result<String> {
@@ -2178,6 +2482,16 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// Clears what is left of a core that stopped or is about to, so that it
+    /// can be started again; waits for one that is still stopping. An exited
+    /// or failed entry stays, with its restart budget.
+    fn clear_stopped(&self, key: &str) -> Result<()> {
+        if matches!(text(&self.proc_status(key)?, "state"), "stopped" | "stopping") {
+            self.host.call("process.stop", json!([format!("vpn_{key}")]))?;
+        }
+        Ok(())
+    }
+
     fn start_core(&self, key: &str, p: &Value, spec: &Value) -> Result<Value> {
         let driver = text(p, "driver");
         let args = if self.work_dir { drivers::args_for(driver, true) } else { spec["args"].clone() };
@@ -2208,7 +2522,16 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
-        self.host.call("process.start", json!([req]))
+        match self.host.call("process.start", json!([req])) {
+            // What an instance before this one left of its core: this one
+            // cannot use it, whatever its state, and starts its own. A core
+            // that still runs is not stopped for that.
+            Err(err) if err.to_string().contains("already owned by another") && !matches!(text(&self.proc_status(key)?, "state"), "running" | "starting" | "restarting" | "backoff") => {
+                self.host.call("process.stop", json!([format!("vpn_{key}")]))?;
+                self.host.call("process.start", json!([req]))
+            }
+            outcome => outcome,
+        }
     }
 
     fn apply_tun_profile(&mut self, key: &str, raw: &Value, explicit: bool) -> Result<Value> {
@@ -2250,17 +2573,7 @@ impl<'a> Ctx<'a> {
         }
         // Build and validate before changing any network state. Active core
         // configs are encrypted separately so draft edits do not change recovery.
-        let mut spec = Value::Null;
-        let mut controller_port = Value::Null;
-        let mut ctl = None;
-        if managed {
-            (spec, controller_port, ctl) = self.core_spec(key, &p, &old, &leases, explicit)?;
-            if !explicit {
-                if let Some(s) = &ctl {
-                    self.secret_set(&service::ctl_secret(key), s)?;
-                }
-            }
-        }
+        let core = if managed { self.core_spec(key, &p, &old, &leases, explicit)? } else { service::CoreStart::default() };
         // Reconciliation of a healthy WAN must not withdraw it or reprepare
         // the boundary: that would disturb unrelated live flows on every
         // inventory event.
@@ -2276,10 +2589,11 @@ impl<'a> Ctx<'a> {
                     && eq(g(&stable.local, "ifindex"), g(&old, "local_ifindex"))
                     && eq(g(&stable.peer, "ifindex"), g(&old, "pipeline_ifindex"))
                     && (!managed || (text(&stable_process, "state") == "running" && eq(g(&stable_process, "started_at"), g(&old, "process_started_at"))))
-                    && (front.is_none() || front_link.as_ref().map(|l| eq(g(l, "ifindex"), g(&old, "upstream_ifindex"))).unwrap_or(false));
+                    && (front.is_none() || front_link.as_ref().map(|l| eq(g(l, "ifindex"), g(&old, "upstream_ifindex"))).unwrap_or(false))
+                    && self.published(key, &p)?;
                 if healthy {
                     if managed {
-                        self.start_core(key, &p, &spec)?;
+                        self.start_core(key, &p, &core.spec)?;
                     }
                     self.bindings(None)?;
                     self.install_maps(&p, cur, stable, &old)?;
@@ -2296,8 +2610,11 @@ impl<'a> Ctx<'a> {
             ("tunnel_ifindex", g(&old, "tunnel_ifindex").clone()), ("pipeline_ifindex", g(&old, "pipeline_ifindex").clone()),
             ("local_ifindex", g(&old, "local_ifindex").clone()), ("process_started_at", g(&old, "process_started_at").clone()),
         ]);
-        lease["upstream_ifindex"] = front_link.as_ref().filter(|_| front.is_some()).map(|l| l["ifindex"].clone()).unwrap_or(Value::Null);
-        lease["controller_port"] = controller_port.clone();
+        // The front the core was started behind. It is the present one only
+        // once a core behind an earlier one was stopped.
+        let upstream = front_link.as_ref().filter(|_| front.is_some()).map(|l| l["ifindex"].clone()).unwrap_or(Value::Null);
+        lease["upstream_ifindex"] = if truthy(&old) { g(&old, "upstream_ifindex").clone() } else { upstream.clone() };
+        lease["controller_port"] = core.port.clone();
         self.set_lease(key, &lease)?;
         let outcome = (|| -> Result<Value> {
             self.suspend_tun(&p, &old)?;
@@ -2311,20 +2628,25 @@ impl<'a> Ctx<'a> {
                     if self.link(&interface)?.is_some() {
                         return Err(fail("tun_external_remains", "TUN remains after core stop; refusing to take over an external interface"));
                     }
-                    self.store_active(key, &spec, &ctl)?;
                 }
                 // A rebuilt front boundary has a new ifindex: restart the
                 // chained core so no socket stays bound to the old one.
                 // Stopping costs no restart budget.
-                if !explicit && front.is_some() && truthy(&old) && !eq(g(&old, "upstream_ifindex"), front_link.as_ref().map(|l| &l["ifindex"]).unwrap_or(&Value::Null)) {
+                if !explicit && front.is_some() && truthy(&old) && !eq(g(&old, "upstream_ifindex"), &upstream) {
                     self.host.call("process.stop", json!([id]))?;
                 }
-                // A stopped owner generation can be restored; exited/failed entries retain their budget.
-                if !explicit && text(&self.proc_status(key)?, "state") == "stopped" {
-                    self.host.call("process.stop", json!([id]))?;
+                if lease["upstream_ifindex"] != upstream {
+                    lease["upstream_ifindex"] = upstream.clone();
+                    self.set_lease(key, &lease)?;
+                }
+                if !explicit {
+                    self.clear_stopped(key)?;
+                }
+                if core.fresh {
+                    self.store_active(key, &core)?;
                 }
                 // An exhausted restart budget remains exhausted until an explicit apply.
-                proc = self.start_core(key, &p, &spec)?;
+                proc = self.start_core(key, &p, &core.spec)?;
                 current = self.link(&interface)?;
                 // Some cores keep running after their TUN is deleted. Restart
                 // only a previously published generation, with the
@@ -2345,7 +2667,9 @@ impl<'a> Ctx<'a> {
                         waiting["error"] = json!(format!("Core exited with code {} after {} start(s)", js::string(g(&proc, "exit_code")), js::string(g(&proc, "starts"))));
                     }
                     self.set_status(key, &waiting, true)?;
-                    self.arm_repair()?;
+                    if stopped {
+                        self.st.ended.insert(key.to_string(), g(&proc, "started_at").clone());
+                    }
                     return Ok(json!({"phase": "starting", "driver": p["driver"], "wan_id": p["wan_id"], "wan_addresses": p["addresses"], "process": proc}));
                 }
                 let cur = current.as_ref().unwrap();
@@ -2388,7 +2712,6 @@ impl<'a> Ctx<'a> {
                 let starting = json!({"phase": "starting", "driver": p["driver"], "interface": p["interface"], "wan_id": p["wan_id"],
                     "wan_addresses": p["addresses"], "process": proc});
                 self.set_status(key, &starting, true)?;
-                self.arm_repair()?;
                 return Ok(starting);
             }
             p["tun_gso"] = json!(enabled);
@@ -2425,18 +2748,19 @@ impl<'a> Ctx<'a> {
             }
             let usable = self.wan_payload(&p, true)?;
             self.host.call("plugins.resources.set", json!(["wan_core", "sessions", p["wan_id"], usable, true, true]))?;
-            lease["pending"] = json!(false);
-            lease["process_started_at"] = if truthy(&proc) { proc["started_at"].clone() } else { Value::Null };
-            self.set_lease(key, &lease)?;
             let result = json!({"phase": "applied", "driver": p["driver"], "interface": p["interface"], "wan_id": p["wan_id"],
                 "local_interface": p["local"], "pipeline_interface": wan_pipeline(&p), "handoff_mode": p["handoff_mode"], "egress_nat_interface": p["local"],
                 "wan_addresses": p["addresses"], "egress_nat_source_ip": usable["ipv4"], "egress_nat_redirect_mode": "prepared_l2", "tc_ready": true,
                 "process": if truthy(&proc) { process_summary(&proc) } else { proc.clone() }, "dataplane": self.dataplane(), "tun_gso": enabled, "boundary_gso": enabled});
             self.set_status(key, &result, true)?;
-            self.arm_repair()?;
+            // Last: whatever fails before it leaves a pending lease, and with
+            // it a retry.
+            lease["pending"] = json!(false);
+            lease["process_started_at"] = if truthy(&proc) { proc["started_at"].clone() } else { Value::Null };
+            self.set_lease(key, &lease)?;
             Ok(result)
         })();
-        match outcome {
+        let result = match outcome {
             Ok(result) => Ok(result),
             Err(err) => {
                 if self.suspend_tun(&p, &lease).is_err() {
@@ -2444,18 +2768,21 @@ impl<'a> Ctx<'a> {
                 }
                 // Core diagnostics may include credentials; never publish their output.
                 let process = if managed { process_summary(&self.proc_status(key).unwrap_or(Value::Null)) } else { Value::Null };
-                let status = self.error_status(key, &p, &err, json!({"process": process}))?;
-                self.set_status(key, &status, true)?;
-                self.arm_repair()?;
+                self.note_failure_with(key, &p, &err, json!({"process": process}));
                 Err(err)
             }
-        }
+        };
+        self.arm_after_apply();
+        result
     }
 
     /// Returns false when the exit could not be repaired.
-    fn repair_tun(&mut self, key: &str, lease: &Value) -> Result<bool> {
+    fn repair_tun(&mut self, key: &str, lease: &Value) -> bool {
         let p = g(lease, "plan").clone();
         let outcome = (|| -> Result<()> {
+            if self.core_ended(key, lease)? {
+                return Ok(());
+            }
             let current = self.link(text(&p, "interface"))?;
             let proc = if text(&p, "driver") == "tun" { Value::Null } else { self.proc_status(key)? };
             let mut tunnel_ok = !flag(lease, "pending")
@@ -2475,6 +2802,7 @@ impl<'a> Ctx<'a> {
                 let front = self.link(text(&p, "upstream_interface"))?;
                 tunnel_ok = front.map(|f| eq(g(&f, "ifindex"), g(lease, "upstream_ifindex"))).unwrap_or(false);
             }
+            tunnel_ok = tunnel_ok && self.published(key, &p)?;
             let boundary = if tunnel_ok { self.boundary_links(&p, false)? } else { None };
             match (&current, boundary) {
                 (Some(cur), Some(b)) if tunnel_ok && eq(g(&b.local, "ifindex"), g(lease, "local_ifindex")) && eq(g(&b.peer, "ifindex"), g(lease, "pipeline_ifindex")) => {
@@ -2487,17 +2815,13 @@ impl<'a> Ctx<'a> {
             }
             Ok(())
         })();
-        match outcome {
-            Ok(()) => Ok(true),
-            Err(err) => {
-                if self.suspend_tun(&p, lease).is_err() {
-                    self.host.error("VPN suspension failed");
-                }
-                let status = self.error_status(key, &p, &err, Value::Null)?;
-                self.set_status(key, &status, true)?;
-                Ok(false)
+        if let Err(err) = &outcome {
+            if self.suspend_tun(&p, lease).is_err() && !held_back(err) {
+                self.host.error("VPN suspension failed");
             }
+            self.note_failure(key, &p, err);
         }
+        outcome.is_ok()
     }
 
     // -------------------------------------------------------- teardown
@@ -2582,6 +2906,7 @@ impl<'a> Ctx<'a> {
         self.host.kv_delete(&format!("lease_{key}"))?;
         self.host.kv_delete(&format!("applied_{key}"))?;
         self.secret_delete(&format!("active_{key}"))?;
+        self.clear_due(key, false)?;
         self.set_status(key, &json!({"phase": "down", "driver": p["driver"]}), false)?;
         self.arm_repair()
     }
@@ -2685,6 +3010,16 @@ impl<'a> Ctx<'a> {
         base["public_key"] = json!(self.command(WG, &["show", text(&p, "interface"), "public-key"], "")?.trim());
         base["peers"] = self.wg_peers(&p)?;
         Ok(base)
+    }
+
+    /// The interface a download without an exit leaves by: the one with the
+    /// address the kernel picks for a public destination. Failing that, the
+    /// first one offered as an upstream, which may be a LAN's.
+    fn direct_uplink(&self) -> Result<Option<String>> {
+        let items = self.upstream_interfaces()?;
+        let has = |item: &Value, ip: &IpAddr| js::array(g(item, "addresses")).iter().any(|a| js::string(a).split('/').next().and_then(|a| a.parse::<IpAddr>().ok()) == Some(*ip));
+        let by_route = (self.st.default_sources)().iter().find_map(|ip| items.iter().find(|item| g(item, "exit").is_null() && has(item, ip)));
+        Ok(by_route.or(items.first()).map(|item| js::text(g(item, "name"))).filter(|name| !name.is_empty()))
     }
 
     fn upstream_interfaces(&self) -> Result<Vec<Value>> {
@@ -2933,6 +3268,10 @@ impl<'a> Ctx<'a> {
         }
         Ok(out)
     }
+}
+
+fn held_back(err: &Error) -> bool {
+    err.to_string().contains("plugin resource migration is pending")
 }
 
 fn is_str(value: &Value, text: &str) -> bool {

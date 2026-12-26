@@ -43,7 +43,7 @@ pub mod subscribe;
 #[cfg(target_os = "linux")]
 pub use handle::*;
 #[cfg(target_os = "linux")]
-pub use ioctl::{ethtool_value, tun_set_iff_fd};
+pub use ioctl::{ethtool_tx_generic, ethtool_value, tun_set_iff_fd};
 
 pub use addr::{parse_addr, parse_ipnet, Addr, AddrUpdate};
 pub use genl::{GenlFamily, GenlMulticastGroup, GenlOp};

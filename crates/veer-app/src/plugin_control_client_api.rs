@@ -12,6 +12,7 @@ use veer_gocompat::json::{GoMap, GoValue};
 
 use crate::config::go_trim_space;
 use crate::plugin_control::PluginControlNetEndpointPolicy;
+use crate::plugin_control_client::proxy::PluginControlHTTPProxy;
 use crate::plugin_control_client::{
     parse_plugin_control_resolver, plugin_control_http_remote_port, plugin_control_http_response_object_for, sorted_plugin_control_dns_records,
     validate_plugin_control_dns_request, validate_plugin_control_http_request, PluginControlDNSRequest, PluginControlHTTPRequest, PluginControlNetworkBroker,
@@ -116,6 +117,8 @@ impl PluginControlHost {
             max_response_bytes: self.optional_int_object_field(&obj, PLUGIN_CONTROL_HTTP_DEFAULT_RESPONSE_BYTES, &["max_response_bytes"]),
             response_body: optional_string(&obj, "response_body"),
             server_name: optional_string(&obj, "server_name"),
+            reuse_connection: field(&obj, "reuse_connection").to_boolean(),
+            plugin: self.plugin().id().to_string(),
             ..Default::default()
         };
         let raw = field(&obj, "follow_redirects");
@@ -148,6 +151,16 @@ impl PluginControlHost {
         req.ca_pem = optional_string(&obj, "ca_pem").into_bytes();
         req.client_cert_pem = optional_string(&obj, "client_cert_pem").into_bytes();
         req.client_key_pem = optional_string(&obj, "client_key_pem").into_bytes();
+        let proxy = optional_string(&obj, "proxy");
+        let (proxy_username, proxy_password) = (optional_string(&obj, "proxy_username"), optional_string(&obj, "proxy_password"));
+        if !proxy.is_empty() {
+            match PluginControlHTTPProxy::parse(&proxy, &proxy_username, &proxy_password) {
+                Ok(proxy) => req.proxy = Some(proxy),
+                Err(err) => throwf!("{API}: {err:#}"),
+            }
+        } else if !proxy_username.is_empty() || !proxy_password.is_empty() {
+            throwf!("{API}: proxy_username and proxy_password need a proxy");
+        }
         let parsed = match validate_plugin_control_http_request(&mut req) {
             Ok(parsed) => parsed,
             Err(err) => throwf!("{API}: {err:#}"),
@@ -156,14 +169,27 @@ impl PluginControlHost {
         let remote_ip = veer_sys::goip::parse_ip(&remote_host);
         let policy_host = if remote_ip.is_some() { String::new() } else { remote_host.clone() };
         req.endpoint_policy = require_net_endpoint_access(self, "http", &interface_name, &policy_host, remote_ip, plugin_control_http_remote_port(&parsed), API)?;
+        // The name the host itself resolves: the target's, or the proxy's.
+        let mut resolved_host = remote_host.clone();
+        if let Some(proxy) = &req.proxy {
+            // The proxy resolves the target: its address is never seen here
+            // and cannot be held against remote_cidrs.
+            if remote_ip.is_none() && !req.endpoint_policy.allows_any_ip() {
+                throwf!("{API}: {remote_host} is resolved by the proxy and cannot be checked against remote_cidrs");
+            }
+            let proxy_ip = veer_sys::goip::parse_ip(&proxy.host);
+            let policy_host = if proxy_ip.is_some() { String::new() } else { proxy.host.clone() };
+            req.proxy_policy = require_net_endpoint_access(self, "http", &interface_name, &policy_host, proxy_ip, proxy.port, API)?;
+            resolved_host = proxy.host.clone();
+        }
         if req.resolver_ip.is_some() {
             self.require_permission("net.dns")?;
             require_net_access(self, "dns", &interface_name, API)?;
-            req.resolver_policy = require_net_endpoint_access(self, "dns", &interface_name, &remote_host, req.resolver_ip, req.resolver_port, API)?;
+            req.resolver_policy = require_net_endpoint_access(self, "dns", &interface_name, &resolved_host, req.resolver_ip, req.resolver_port, API)?;
         } else if !req.resolvers.is_empty() {
             self.require_permission("net.dns")?;
             require_net_access(self, "dns", &interface_name, API)?;
-            req.resolver_policy = self.resolvers_policy(&interface_name, &remote_host, &req.resolvers, API)?;
+            req.resolver_policy = self.resolvers_policy(&interface_name, &resolved_host, &req.resolvers, API)?;
         }
         let broker = self.network_broker_or_throw(API)?;
         let response_body = req.response_body.clone();

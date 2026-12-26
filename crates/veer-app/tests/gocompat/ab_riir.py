@@ -10,8 +10,8 @@ to start in the host's. ab_riir_box.sh drives it; it grew out of
   ab_riir.py summary            medians, Go's spread and the §3 verdicts
   ab_riir.py handover FROM TO   5b: hot restart FROM -> TO with live traffic
   ab_riir.py handover-summary   5b: the hand-overs against the go -> go one
-  ab_riir.py rehearsal          5b: release upgrade v0.4.2 -> candidate ->
-                                v0.4.2 with bootstrap.sh/deploy.sh
+  ab_riir.py rehearsal          5b: release upgrade old -> candidate -> old ->
+                                candidate with bootstrap.sh/deploy.sh
   ab_riir.py apidump VERSION TAG
                                 5e: the raw answers of every read-only API
                                 route and CLI command on the 5a workload
@@ -113,14 +113,22 @@ ExecStartPre runs inside the wrapper; start, stop, restart, is-active and
 is-failed go to the transient unit, enable/disable/daemon-reload are
 recorded only. Not reproduced: the unit's sandboxing (ProtectSystem,
 ReadWritePaths, capabilities), which nsenter's namespaces replace.
-Steps: v0.4.2's own bootstrap.sh installs v0.4.2 in release mode from a
+Steps: the old release's own bootstrap.sh installs it (AB_REL_OLD, v0.4.2
+unless set; the stage names it v042 whatever it is) in release mode from a
 file:// mirror (VEER_INSTALL_PLUGINS=1), the harness sets the 5a plugin and
 kernel settings, adds vpn_core, restarts once (setup), enables the
 plugins and configures the 5a workload; live traffic as in a hand-over;
-then the candidate's bootstrap.sh upgrades to the Rust release package and
-rolls back to v0.4.2 (VEER_VERSION=v0.4.2), each time in release mode
-from a file:// mirror. Each step is checked with snapshots, the daemon log,
-the bootstrap/deploy output and the streams.
+then the candidate's bootstrap.sh upgrades to the Rust release package,
+rolls back to the old release (VEER_VERSION) after the API key got its
+former name back in config.json, as the release notes ask, and upgrades
+again, each time in release mode from a file:// mirror. Each step is checked
+with snapshots, the daemon log, the bootstrap/deploy output, the streams and
+the API key: one key throughout, the former plugin administrator token
+refused where it is retired. Going back to a release before v0.8.0 is a cold
+restart (AB_REL_COLD_BACK=0 for one that is not): the pre-check has to say
+so, and the streams start again after it. Last, what happens to somebody who
+does not rename the key: a rollback, the refused upgrade after it, and one
+with the second key deleted (rel_unprepared).
 
 5e, `apidump VERSION TAG` (docs/riir/phase5.md §9), on a fresh copy of the
 prepared install: VERSION starts and converges as in a run, $AB_DUMP_SETTLE
@@ -213,7 +221,7 @@ RESOURCE_KINDS = {"firewall": ["policies", "sets", "settings", "snapshots", "hoo
                   "wan_core": ["profiles", "sessions"], "vpn_core": ["profiles", "hook_bindings"]}
 PORT = 18080
 TOKEN = "ab-riir-web-token-0123456789abcdef0123"
-ADMIN = "ab-riir-plugin-admin-0123456789abcdef"
+ADMIN = FIRST_ADMIN = "ab-riir-plugin-admin-0123456789abcdef"
 PLUGINS = ("firewall", "wan_core", "lan_core", "vpn_core")
 BPF_STATE = "/sys/fs/bpf/veer-ab"
 CLK = os.sysconf("SC_CLK_TCK")
@@ -653,6 +661,7 @@ class Topology:
     def __init__(self, keys, http_log=None):
         self.keys = keys
         self.procs = []
+        self.traffic = []  # those of start_traffic and udp_server
         self.http_log = http_log  # 5e: kit httpd (request heads logged) instead of http.server
 
     def up(self):
@@ -699,7 +708,8 @@ class Topology:
 
     def udp_server(self):
         """5b: the UDP echo server outside, for the stream through the NAT."""
-        self.spawn("abx", ["python3", "-I", SELF, "kit", "udpecho", "0.0.0.0", str(UDP_PORT), RUN + "/peers-udp"])
+        self.traffic.append(self.spawn("abx", ["python3", "-I", SELF, "kit", "udpecho", "0.0.0.0", str(UDP_PORT),
+                                               RUN + "/peers-udp"]))
 
     def spawn(self, netns, args, out=None):
         env = dict(os.environ, TMPDIR=RUN + "/tmp")
@@ -717,7 +727,7 @@ class Topology:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     pass
-        self.procs = []
+        self.procs, self.traffic = [], []
         for name in ("abl", "abx"):
             for pid in sh("ip", "netns", "pids", name, check=False).split():
                 try:
@@ -1645,9 +1655,24 @@ def converge(topo, t0):
 def start_traffic(topo, stop):
     """The long TCP streams through the 7080 forward and the egress NAT, and
     the UDP stream through the NAT."""
-    topo.spawn("abx", ["python3", "-I", SELF, "kit", "stream", "192.0.2.1", "7080", RUN + "/stream-fwd.json", stop])
-    topo.spawn("abl", ["python3", "-I", SELF, "kit", "stream", "192.0.2.2", "9001", RUN + "/stream-nat.json", stop])
-    topo.spawn("abl", ["python3", "-I", SELF, "kit", "udp", "192.0.2.2", str(UDP_PORT), RUN + "/udp-nat.json", stop])
+    for netns, args in (("abx", ["stream", "192.0.2.1", "7080", RUN + "/stream-fwd.json"]),
+                        ("abl", ["stream", "192.0.2.2", "9001", RUN + "/stream-nat.json"]),
+                        ("abl", ["udp", "192.0.2.2", str(UDP_PORT), RUN + "/udp-nat.json"])):
+        topo.traffic.append(topo.spawn(netns, ["python3", "-I", SELF, "kit"] + args + [stop]))
+
+
+def restart_traffic(topo, stop):
+    """New connections in place of those a cold restart ended."""
+    for proc in topo.traffic:
+        proc.kill()
+        proc.wait(timeout=5)
+    topo.traffic = []
+    for name in [name + ".json" for name in TRAFFIC] + ["peers-udp"]:
+        if os.path.exists(RUN + "/" + name):
+            os.remove(RUN + "/" + name)
+    topo.udp_server()
+    time.sleep(0.5)
+    start_traffic(topo, stop)
 
 
 def read_words(path):
@@ -2150,6 +2175,13 @@ def handover_summary():
 REL_INSTALL = "/opt/veer"
 REL_UNIT = os.environ.get("AB_SHIM_UNIT", "veer-ab-rel")
 REL_BPF = "/sys/fs/bpf/forward"
+REL_OLD = os.environ.get("AB_REL_OLD", "v0.4.2")
+# Releases before v0.8.0 cannot take over the connection tables of a later one.
+REL_COLD_BACK = os.environ.get("AB_REL_COLD_BACK", "1") == "1"
+# The API key's members in config.json, and what they were called before
+# v0.8.0, which also had a token of its own for managing plugins.
+KEY_NAMES = (("web_token", "api_key"), ("web_token_sha256", "api_key_sha256"))
+RETIRED_KEYS = ("plugin_admin_token", "plugin_admin_token_sha256")
 # Private tmpfs in the wrapper's mount namespace over everything deploy.sh
 # writes outside the install (and /opt for /opt/forward): (path, mode, size).
 REL_PRIVATE_DIRS = (("/opt", "0755", "400m"), ("/etc/systemd/system", "0755", "8m"), ("/etc/sysctl.d", "0755", "8m"),
@@ -2161,7 +2193,7 @@ REL_CONFIG_KEYS = ("plugins_enabled", "plugins_dataplane_enabled", "plugins_isol
 SHIM_UNIT_FILE = "/etc/systemd/system/veer.service"
 SHIM_PROPS = ("Delegate", "KillMode", "UMask", "Restart", "RestartSec", "LimitNOFILE", "LimitNPROC", "LimitMEMLOCK",
               "TasksMax", "TimeoutStopSec")
-BOOTSTRAP_LINES = re.compile(r"热更新|hot|cold|插件|plugin|\[(替换|更新|保留|相同|重装|注意|不兼容)\]|失败|错误|"
+BOOTSTRAP_LINES = re.compile(r"热更新|hot|cold|插件|plugin|\[(替换|更新|保留|相同|重装|注意|不兼容)\]|失败|错误|api_key|"
                              r"ERROR|回滚|rollback|verdict|readyz|FAIL|WARN|已备份|SHA-256|部署完成|就绪", re.I)
 
 
@@ -2398,8 +2430,103 @@ def dict_changes(a, b):
     return {k: [a.get(k), b.get(k)] for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)}
 
 
-def rel_step(label, script, env, topo, service, previous, report):
-    """One bootstrap.sh run on the running install, then the checks."""
+def rel_config():
+    with open(REL_INSTALL + "/config.json") as f:
+        return json.load(f)
+
+
+def rel_status(key, admin=""):
+    """The answer to one read of the API with this key."""
+    import ab_state  # noqa: E402 - next to this file
+    code, _ = ab_state.Api("http://127.0.0.1:%d" % PORT, key, admin).call("GET", "/api/rules", timeout=10)
+    return code
+
+
+def rel_key_checks():
+    """Which key config.json holds and whom the API lets in."""
+    cfg = rel_config()
+    new = bool(cfg.get("api_key") or cfg.get("api_key_sha256"))
+    plain, hashed = ("api_key", "api_key_sha256") if new else ("web_token", "web_token_sha256")
+    checks = {"key: the one of the install": cfg.get(plain) == TOKEN
+              or cfg.get(hashed) == hashlib.sha256(TOKEN.encode()).hexdigest(),
+              "key: the API takes it": rel_status(TOKEN) == 200,
+              "key: no other gets in": rel_status(TOKEN[:-1] + "x") == 401 and rel_status(FIRST_ADMIN) == 401,
+              "config.json: for root only": os.stat(REL_INSTALL + "/config.json").st_mode & 0o077 == 0}
+    if new:
+        checks["config.json: former key names gone"] = not any(
+            key in cfg for key in RETIRED_KEYS + tuple(old for old, _ in KEY_NAMES))
+    return checks
+
+
+def rel_former_key_names():
+    """What the release notes ask for before going back by hand."""
+    former = {new: old for old, new in KEY_NAMES}
+    cfg = {former.get(key, key): value for key, value in rel_config().items()}
+    with open(REL_INSTALL + "/config.json", "w") as f:
+        json.dump(cfg, f, indent=2)
+
+
+def rel_new_admin():
+    """An old release that finds no plugin administrator token makes one."""
+    global ADMIN
+    ADMIN = rel_config().get("plugin_admin_token") or ADMIN
+
+
+def rel_unprepared(topo, service, report, stop):
+    """Back to the old release without the former key names: it makes a key
+    of its own, and the candidate then refuses a config.json with two. With
+    the new one deleted, as its message asks, the upgrade goes through and
+    the first key is good again."""
+    global TOKEN
+    first = TOKEN
+    for label, env in (("5-rollback-unprepared", {"VEER_VERSION": REL_OLD, "VEER_RELEASE_BASE_URL": "file://%s/rel-v042" % AB}),
+                       ("6-upgrade-refused", {"VEER_RELEASE_BASE_URL": "file://%s/rel-rust" % AB})):
+        back = label.startswith("5")
+        t0 = time.time()
+        before = version_line(REL_INSTALL + "/veer")
+        step = {"label": label, "bootstrap": run_bootstrap(AB + "/bootstrap.sh", label, rel_env(**env))}
+        boot = step["bootstrap"]
+        cfg = rel_config()
+        step["config_keys"] = sorted(key for key in cfg if key in RETIRED_KEYS or any(key in pair for pair in KEY_NAMES))
+        step["first_key"] = rel_status(first)
+        TOKEN = cfg.get("web_token") or first
+        rel_new_admin()
+        step["config_key"] = rel_status(TOKEN)
+        step["version"] = version_line(REL_INSTALL + "/veer")
+        service.attach()
+        converged, checks = wait_converged(topo, 150)
+        step["converged_s"] = None if converged is None else round(time.time() - t0, 2)
+        if back:
+            restart_traffic(topo, stop)
+            time.sleep(HO_AFTER)
+        step["traffic"] = traffic_check(window=None if back else (t0, time.time()))
+        step["checks"] = {"something runs and forwards": converged is not None,
+                          "a key of config.json works": step["config_key"] == 200}
+        if back:
+            step["checks"].update({"bootstrap exit 0": boot["rc"] == 0, "the old release runs": step["version"] != before})
+        else:
+            step["checks"].update({"refused for its two keys": boot["rc"] != 0 and any("api_key_sha256" in line for line in boot["lines"]),
+                                   "nothing changed": step["version"] == before})
+        step["checks"].update({"%s alive" % name: bool((step["traffic"].get(name) or {}).get("alive")) for name in TRAFFIC})
+        log(label, "rc", boot["rc"], boot["tail"], "; now", step["version"], "; key members",
+            step["config_keys"], "; first key", step["first_key"], "; key in config.json", step["config_key"],
+            "; checks", step["checks"], [line for line in boot["lines"] if re.search("失败|密钥|web_token|api_key", line)][:6])
+        report["steps"].append(step)
+    cfg = rel_config()
+    del cfg["web_token"]
+    with open(REL_INSTALL + "/config.json", "w") as f:
+        json.dump(cfg, f, indent=2)
+    # The daemon still takes the key it started with.
+    before = snapshot(service, RESULTS + "/snap-rel-6-refused.json", pins=REL_BPF, resources=RESOURCE_KINDS, unit=REL_UNIT)
+    TOKEN = first
+    rel_step("7-upgrade-one-key", AB + "/bootstrap.sh", rel_env(VEER_RELEASE_BASE_URL="file://%s/rel-rust" % AB), topo,
+             service, before, report)
+
+
+def rel_step(label, script, env, topo, service, previous, report, cold=None):
+    """One bootstrap.sh run on the running install, then the checks. One that
+    is known to end in a cold restart names the stop file of the streams:
+    they start again after it."""
     log_path = RUN + "/veer.log"
     step = {"label": label}
     digests0, config0 = plugin_digests(REL_INSTALL + "/plugins"), config_view(REL_INSTALL + "/config.json")
@@ -2411,6 +2538,7 @@ def rel_step(label, script, env, topo, service, previous, report):
     step["bootstrap"] = run_bootstrap(script, label, env)
     step["readyz"] = watch.finish(t0)
     step["version"] = version_line(REL_INSTALL + "/veer")
+    rel_new_admin()
     log(label, "bootstrap rc", step["bootstrap"]["rc"], "in", step["bootstrap"]["seconds"], "s; verdict",
         step["bootstrap"]["check_verdict"], "; now", step["version"], "; readyz", step["readyz"])
     try:
@@ -2421,6 +2549,8 @@ def rel_step(label, script, env, topo, service, previous, report):
     conv_s, checks = wait_converged(topo, 150)
     step["converged_s"] = None if conv_s is None else round(time.time() - t0, 2)
     step["checks_converge"] = checks
+    if cold:
+        restart_traffic(topo, cold)
     time.sleep(HO_AFTER)
     after = snapshot(service, "%s/snap-rel-%s-after.json" % (RESULTS, label), pins=REL_BPF, resources=RESOURCE_KINDS,
                      unit=REL_UNIT)
@@ -2428,7 +2558,7 @@ def rel_step(label, script, env, topo, service, previous, report):
     step["probe_7081"] = topo.probe("abx", "192.0.2.1", 7081, timeout=2)
     later = snapshot(service, "%s/snap-rel-%s-later.json" % (RESULTS, label), pins=REL_BPF, resources=RESOURCE_KINDS,
                      unit=REL_UNIT)
-    step["traffic"] = traffic_check(window=(t0, time.time()))
+    step["traffic"] = traffic_check(window=None if cold else (t0, time.time()))
     step["log"] = scan_segment(log_path, offset, None)
     try:
         with open(RUN + "/shim.log", "rb") as f:
@@ -2447,7 +2577,7 @@ def rel_step(label, script, env, topo, service, previous, report):
     step["counters_handover"] = counter_change(previous, after)
     step["counters_after"] = counter_change(after, later)
     step["diff"] = state_diff(previous, after)
-    step["checks"] = rel_checks(step)
+    step["checks"] = dict(rel_checks(step, bool(cold)), **rel_key_checks())
     failed = [k for k, ok in step["checks"].items() if not ok]
     log(label, "plugins", step["plugin_dirs"], "processes",
         {k: v.get("fate") if isinstance(v, dict) else v for k, v in step["processes"].items()})
@@ -2457,35 +2587,59 @@ def rel_step(label, script, env, topo, service, previous, report):
     return later
 
 
-def rel_checks(step):
+def rel_taken_back(lines):
+    """Whether the closing daemon took the processes it had handed over back
+    and stopped them. Releases up to v0.7.0 do when a health check of vpn_core
+    ends meanwhile."""
+    events = lines.get("handover") or []
+    at = {name: next((i for i, line in enumerate(events) if name in line), None)
+          for name in ("plugin processes: adopted", "preserved tc session state")}
+    return None not in at.values() and at["plugin processes: adopted"] < at["preserved tc session state"]
+
+
+def rel_checks(step, cold):
     boot = step.get("bootstrap") or {}
+    verdict = "cold" if cold else "hot"
     checks = {"bootstrap exit 0": boot.get("rc") == 0,
               "deploy: hot updated and ready": bool(boot.get("hot_updated")),
-              "hot-restart check: hot": boot.get("check_verdict") == "hot",
+              "hot-restart check: %s" % verdict: boot.get("check_verdict") == verdict,
               "plugins active": "plugins_error" not in step,
               "converged": step.get("converged_s") is not None}
     traffic = step.get("traffic") or {}
     for name in TRAFFIC:
         s = traffic.get(name) or {}
-        checks["%s alive, no reset" % name] = bool(s.get("alive"))
-        checks["%s no stall over 1 s in this step" % name] = (s.get("window_gap_ms") or 0) <= 1000
+        checks["%s alive, %s" % (name, "started again" if cold else "no reset")] = bool(s.get("alive"))
+        if not cold:
+            checks["%s no stall over 1 s in this step" % name] = (s.get("window_gap_ms") or 0) <= 1000
     checks["udp NAT mapping kept (one peer)"] = len(traffic.get("udp_peers") or []) == 1
     lines = step.get("log") or {}
-    checks["tc maps adopted"] = any("adopting pinned tc maps" in line for line in lines.get("adopted") or [])
-    checks["no cold restart"] = not lines.get("cold")
+    if cold:
+        checks["announced: connections and counters are lost"] = any("冷启动" in line for line in boot.get("lines") or [])
+    else:
+        checks["tc maps adopted"] = any("adopting pinned tc maps" in line for line in lines.get("adopted") or [])
+        checks["no cold restart"] = not lines.get("cold")
+        checks["counters not reset"] = bool(step.get("counters_handover")) and not step["counters_handover"].get("went_down")
     checks["no panic"] = not lines.get("panic")
-    checks["no error line"] = not lines.get("errors")
-    checks["counters not reset"] = bool(step.get("counters_handover")) and not step["counters_handover"].get("went_down")
+    known = not cold and re.match(r"v0\.[5-7]\.", REL_OLD) and rel_taken_back(lines)
+    errors = lines.get("errors") or []
+    if known:
+        errors = [line for line in errors if not re.search(r"timer vpn_core/\S+ failed: plugin runtime target is not loaded", line)]
+    checks["no error line"] = not errors
     checks["counters keep counting"] = bool((step.get("counters_after") or {}).get("keep_counting"))
     procs = step.get("processes") or {}
     for role in ("keeper", "managed"):
-        checks["%s kept" % role] = (procs.get(role) or {}).get("fate") == "kept"
+        fate = (procs.get(role) or {}).get("fate")
+        if known:
+            checks["%s started again (a fault of %s)" % (role, REL_OLD)] = fate == "replaced"
+        else:
+            checks["%s kept" % role] = fate == "kept"
     return checks
 
 
 def rehearsal():
-    """5b part 2 (docs/riir/phase5.md §7): v0.4.2 -> the Rust candidate ->
-    v0.4.2 with bootstrap.sh's release mode and the packages' deploy.sh."""
+    """5b part 2 (docs/riir/phase5.md §7): the old release -> the Rust
+    candidate -> the old release -> the candidate with bootstrap.sh's release
+    mode and the packages' deploy.sh."""
     refuse_host_namespace()
     os.makedirs(RESULTS, exist_ok=True)
     fresh_run_dir()
@@ -2514,15 +2668,15 @@ def rehearsal():
         topo.up()
         topo.udp_server()
 
-        # 1. v0.4.2 from scratch, its own bootstrap.sh, with the bundled plugins
-        env = rel_env(VEER_VERSION="v0.4.2", VEER_RELEASE_BASE_URL="file://%s/rel-v042" % AB, VEER_INSTALL_PLUGINS="1",
+        # 1. the old release from scratch, its own bootstrap.sh, with the bundled plugins
+        env = rel_env(VEER_VERSION=REL_OLD, VEER_RELEASE_BASE_URL="file://%s/rel-v042" % AB, VEER_INSTALL_PLUGINS="1",
                       WEB_PORT=str(PORT), WEB_TOKEN=TOKEN, PLUGIN_ADMIN_TOKEN=ADMIN, WEB_TLS="false",
                       WEB_AUTH_REALMS="token")
-        log("1-install-v042: bootstrap.sh of v0.4.2")
+        log("1-install-v042: bootstrap.sh of", REL_OLD)
         report["install"] = run_bootstrap(AB + "/bootstrap-v042.sh", "1-install-v042", env)
         log("1-install-v042: rc", report["install"]["rc"], "in", report["install"]["seconds"], "s", report["install"]["tail"])
         if report["install"]["rc"] != 0:
-            raise RuntimeError("the v0.4.2 install failed: %s" % report["install"]["tail"])
+            raise RuntimeError("the first install failed: %s" % report["install"]["tail"])
         report["installed"] = {"version": version_line(REL_INSTALL + "/veer"),
                                "plugins": plugin_digests(REL_INSTALL + "/plugins")}
 
@@ -2552,16 +2706,24 @@ def rehearsal():
         snaps["v042"] = snapshot(service, RESULTS + "/snap-rel-0-v042.json", pins=REL_BPF, resources=RESOURCE_KINDS,
                                  unit=REL_UNIT)
 
-        # 3. upgrade to the candidate, 4. roll back to v0.4.2: the candidate's bootstrap.sh both times
+        # 3. upgrade to the candidate, roll back, upgrade again: the candidate's bootstrap.sh each time
         snaps["rust"] = rel_step("2-upgrade-rust", AB + "/bootstrap.sh",
                                  rel_env(VEER_RELEASE_BASE_URL="file://%s/rel-rust" % AB), topo, service,
                                  snaps["v042"], report)
+        rel_former_key_names()
         snaps["back"] = rel_step("3-rollback-v042", AB + "/bootstrap.sh",
-                                 rel_env(VEER_VERSION="v0.4.2", VEER_RELEASE_BASE_URL="file://%s/rel-v042" % AB),
-                                 topo, service, snaps["rust"], report)
+                                 rel_env(VEER_VERSION=REL_OLD, VEER_RELEASE_BASE_URL="file://%s/rel-v042" % AB),
+                                 topo, service, snaps["rust"], report, cold=stop if REL_COLD_BACK else None)
         report["diff_first_last"] = state_diff(snaps["v042"], snaps["back"])
-        log("v0.4.2 before -> v0.4.2 after the round trip: diff", len(report["diff_first_last"]),
+        log(REL_OLD, "before -> after the round trip: diff", len(report["diff_first_last"]),
             report["diff_first_last"][:20])
+        snaps["again"] = rel_step("4-upgrade-again", AB + "/bootstrap.sh",
+                                  rel_env(VEER_RELEASE_BASE_URL="file://%s/rel-rust" % AB), topo, service,
+                                  snaps["back"], report)
+        report["diff_candidates"] = state_diff(snaps["rust"], snaps["again"])
+        log("candidate -> candidate after the second round: diff", len(report["diff_candidates"]),
+            report["diff_candidates"][:20])
+        rel_unprepared(topo, service, report, stop)
     except Exception as err:  # noqa: BLE001 - recorded, then the run fails
         report["errors"].append("%s: %s" % (type(err).__name__, err))
         log("rehearsal FAILED:", err)

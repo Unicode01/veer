@@ -48,6 +48,9 @@ fn egress_nat_stays_on_tc_while_the_device_table_is_on() {
     let opts = XdpPrepareOptions { device_table: true, ..Default::default() };
     let err = prepare_xdp_egress_nat_rule(&rule, &opts, &veth(1), &veth(2)).unwrap_err();
     assert_eq!(format!("{err:#}"), XDP_EGRESS_NAT_DEVICE_TABLE_REASON);
+    let opts = XdpPrepareOptions { tcp_latency: true, ..Default::default() };
+    let err = prepare_xdp_egress_nat_rule(&rule, &opts, &veth(1), &veth(2)).unwrap_err();
+    assert_eq!(format!("{err:#}"), XDP_EGRESS_NAT_TCP_LATENCY_REASON);
 }
 
 fn addr(literal: &str, family: &str) -> KernelPreparedAddr {
@@ -205,7 +208,7 @@ fn embedded_spec() -> Option<CollectionSpec> {
         eprintln!("skipped: forward-xdp-bpf.o was not embedded");
         return None;
     }
-    Some(CollectionSpec::from_bytes(EMBEDDED_FORWARD_XDP_OBJECT).expect("parse the embedded xdp object"))
+    Some(CollectionSpec::from_bytes(&EMBEDDED_FORWARD_XDP_OBJECT.get()).expect("parse the embedded xdp object"))
 }
 
 /// A spec holding the named programs and maps only, like Go's
@@ -377,7 +380,7 @@ fn embedded_xdp_object_folds_the_setting_and_matches_the_map_abis() {
         return;
     }
     for enable in [false, true] {
-        let mut spec = CollectionSpec::from_bytes(EMBEDDED_FORWARD_XDP_OBJECT).unwrap();
+        let mut spec = CollectionSpec::from_bytes(&EMBEDDED_FORWARD_XDP_OBJECT.get()).unwrap();
         let settings = crate::kernel_load_settings_linux::KernelLoadSettings::traffic_stats(enable);
         let folded = spec.set_kernel_load_settings(settings).unwrap();
         assert!(folded > 0, "no read of the setting was folded");
@@ -516,9 +519,9 @@ fn new_xdp_kernel_rule_runtime_takes_the_experimental_paths_and_limits() {
     cfg.experimental.insert(EXPERIMENTAL_FEATURE_BRIDGE_XDP.into(), true);
     cfg.experimental.insert(EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC.into(), true);
     let rt = new_xdp_kernel_rule_runtime(Some(&cfg));
-    assert_eq!(rt.conf.prepare_options, XdpPrepareOptions { enable_bridge: true, enable_traffic_stats: true, device_table: false });
-    let rt = new_xdp_kernel_rule_runtime(Some(&Config { device_table: true, ..cfg.clone() }));
-    assert!(rt.conf.prepare_options.device_table);
+    assert_eq!(rt.conf.prepare_options, XdpPrepareOptions { enable_bridge: true, enable_traffic_stats: true, device_table: false, tcp_latency: false });
+    let rt = new_xdp_kernel_rule_runtime(Some(&Config { device_table: true, tcp_latency: true, ..cfg.clone() }));
+    assert!(rt.conf.prepare_options.device_table && rt.conf.prepare_options.tcp_latency);
     assert_eq!((rt.conf.rules_map_limit, rt.conf.flows_map_limit, rt.conf.nat_map_limit), (11, 22, 33));
     assert!(rt.as_engine_view().is_some() && rt.as_rule_support().is_some() && rt.as_reconcile_progress().is_some());
     assert!(rt.as_path_hold_releaser().is_none() && rt.as_with_plugin_catalog().is_none());
@@ -1134,8 +1137,9 @@ fn root_resolve_xdp_direct_target_follows_routes_and_neighbors() {
 #[test]
 #[ignore = "needs root and a private network namespace"]
 fn root_resolve_xdp_bridge_target_through_the_fdb() {
-    run(&["ip", "link", "add", "xbr0", "type", "bridge"]);
-    run(&["ip", "link", "set", "xbr0", "address", "02:00:00:00:20:01"]);
+    // The MAC from the start: gocompat/bridge_mac_pin.sh pins the one a new
+    // bridge has, which may undo a MAC set right after.
+    run(&["ip", "link", "add", "xbr0", "address", "02:00:00:00:20:01", "type", "bridge"]);
     veth_pair("xbm0", "xbm1");
     run(&["ip", "link", "set", "xbm0", "master", "xbr0"]);
     run(&["ip", "link", "set", "xbr0", "up"]);
@@ -1170,6 +1174,24 @@ fn root_resolve_xdp_bridge_target_through_the_fdb() {
         format!("{err:#}"),
         "resolve bridge neighbor for 10.66.0.10 on \"xbr0\": no learned IPv4 neighbor entry was found; ensure the backend has recent traffic or ARP state"
     );
+}
+
+#[test]
+fn transparent_backends_meet_the_egress_nat_of_their_interface() {
+    let nat = Rule { id: 1, in_interface: "lan-x".into(), protocol: "tcp".into(), kernel_mode: "egress_nat".into(), ..Default::default() };
+    let forward = Rule { id: 2, out_interface: "lan-x".into(), out_ip: "192.0.2.9".into(), protocol: "tcp".into(), transparent: true, ..Default::default() };
+    assert!(TransparentBackends::of([&forward]).meet(&nat));
+    assert!(TransparentBackends::of([&forward]).meet(&Rule { protocol: "tcp+udp".into(), ..nat.clone() }));
+    for (what, nat, forward) in [
+        ("another interface", nat.clone(), Rule { out_interface: "lan-y".into(), ..forward.clone() }),
+        ("another protocol", Rule { protocol: "udp".into(), ..nat.clone() }, forward.clone()),
+        ("full NAT answers this host", nat.clone(), Rule { transparent: false, ..forward.clone() }),
+        ("IPv6 is not translated", nat.clone(), Rule { out_ip: "2001:db8::9".into(), ..forward.clone() }),
+        ("two forwards", Rule { kernel_mode: String::new(), ..nat.clone() }, forward.clone()),
+        ("two egress NATs", nat.clone(), Rule { kernel_mode: "egress_nat".into(), ..forward.clone() }),
+    ] {
+        assert!(!TransparentBackends::of([&forward]).meet(&nat), "{what}");
+    }
 }
 
 // The whole preparation on veth pairs: a full NAT forward with prepared L2
@@ -1266,6 +1288,16 @@ fn root_prepare_xdp_kernel_rules_on_veth_pairs() {
     assert_eq!(v6.value_v6.nat_addr, addr("2001:db8:55::1", IP_FAMILY_IPV6).0);
     assert_eq!(v6.value_v6.flags, XDP_RULE_FLAG_FULL_NAT | XDP_RULE_FLAG_PREPARED_L2);
     assert_eq!(v6.value_v6.dst_mac, [2, 0, 0, 0, 0x30, 6]);
+
+    // A transparent forward XDP cannot run (no neighbour) leaves the egress
+    // NAT its backend's replies meet to TC, and only that one.
+    let refused = Rule { id: 12, out_ip: "10.55.0.3".into(), transparent: true, ..forward.clone() };
+    let inside = |id: i64, protocol: &str| Rule { id, in_interface: "xpr0".into(), out_interface: "xpi0".into(), protocol: protocol.into(), ..egress.rule.clone() };
+    let out = prepare_xdp_kernel_rules(&[inside(13, "tcp"), inside(14, "udp"), forward.clone(), refused], &XdpPrepareOptions::default(), &[], false);
+    assert_eq!(out.results.keys().copied().collect::<Vec<_>>(), vec![12, 13], "{:?}", out.results);
+    assert_eq!(out.results[&13].error, XDP_EGRESS_NAT_TRANSPARENT_FORWARD_REASON);
+    assert_eq!(out.prepared.iter().map(|item| item.rule.id).collect::<BTreeSet<_>>(), BTreeSet::from([7, 14]));
+    assert_eq!(out.forward_if_rules[&out_index], vec![14]);
 
     let rt = new_xdp_kernel_rule_runtime(Some(&Config::default()));
     assert_eq!(rt.supports_rule(&forward), (true, String::new()));

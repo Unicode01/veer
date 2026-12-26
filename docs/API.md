@@ -1,90 +1,93 @@
-# API 文档
+# API Reference
 
-这份文档面向需要把 Veer 接入其他系统的开发者，例如：
+English | [简体中文](API.zh-CN.md)
 
-- 自定义运维平台
-- CMDB / 资源编排系统
-- 虚拟机开通脚本
-- 工单系统、自动化脚本、内部控制台
-- n8n / Dify / Flowise / 自建 Agent
+This document is for developers who connect Veer to other systems, for example:
 
-Veer 当前不只是规则转发 API，还包含：
+- your own operations platform
+- a CMDB or resource orchestration system
+- scripts that provision virtual machines
+- ticket systems, automation scripts, internal consoles
+- n8n, Dify, Flowise or agents of your own
 
-- 规则、站点、端口范围
+Veer's API is more than rule forwarding. It also covers:
+
+- rules, sites and port ranges
 - Egress NAT
-- 托管网络
-- 托管网络固定 DHCPv4 保留
+- managed networks
+- fixed DHCPv4 reservations of managed networks
 - IPv6 Assignment
-- Worker / Stats / Kernel Runtime 观测
+- observing workers, statistics and the kernel runtime
 
-## 基本信息
+## Basics
 
 - Base URL: `http://<host>:<web_port>`
-- 默认端口: `8080`
-- API 前缀: `/api`
-- 认证方式: `Authorization: Bearer <web_token>`（脚本与集成）；WebUI 用登录换来的会话 Cookie，见[网页登录与会话](#网页登录与会话)
-- 插件高权限操作额外要求: `X-Veer-Plugin-Admin: <plugin_admin_token>`
-- 写操作默认使用 `application/json`
-- 探活端点: `/healthz`、`/readyz` 不使用 `/api` 前缀
-- Prometheus 端点: `/metrics` 不使用 `/api` 前缀，但仍需要 Bearer Token
-- 性能剖析端点: `/debug/pprof/` 不使用 `/api` 前缀，但仍需要 Bearer Token
-- 本机 API socket: 安装目录下的 `api.sock`，只服务本机 root，`veer` 命令用它，见[本机 API socket 与命令行](#本机-api-socket-与命令行)
-- 只读模式: 开启后经网络的所有写操作返回 `423`，见[只读模式](#只读模式)
+- Default port: `8080`
+- API prefix: `/api`
+- Authentication: `Authorization: Bearer <api_key>` (scripts and integrations); the WebUI uses the session cookie it gets by signing in, see [Web sign-in and sessions](#web-sign-in-and-sessions)
+- One key for everything: the API Key also covers plugin administration and backups with secrets; there is no second token of that kind
+- Read-only keys: up to 64 named keys for monitoring and scripts, each revoked on its own; they read a fixed list of endpoints and change nothing, see [Read-only keys](#read-only-keys)
+- Writes use `application/json` by default
+- Health endpoints: `/healthz` and `/readyz`, without the `/api` prefix
+- Prometheus endpoint: `/metrics`, without the `/api` prefix but still with a Bearer token
+- Profiling endpoint: `/debug/pprof/`, without the `/api` prefix but still with a Bearer token
+- Local API socket: `api.sock` in the install directory, for root on the host only; the `veer` command uses it, see [Local API socket and command line](#local-api-socket-and-command-line)
+- Read-only mode: while it is on, every write over the network returns `423`, see [Read-only mode](#read-only-mode)
+- Compression: when the client sends `Accept-Encoding: gzip`, text responses such as JSON, HTML, CSS and JavaScript are returned with gzip (`Content-Encoding: gzip`); responses below about 1.4 KB and the local API socket are not compressed
 
-`web_token` 来自 `config.json`：
+The API Key comes from `config.json`:
 
 ```json
 {
   "web_port": 8080,
-  "web_token": "replace-with-a-real-token",
-  "plugin_admin_token": "use-a-different-plugin-admin-token"
+  "api_key": "replace-with-a-real-random-key"
 }
 ```
 
-注意：
+Note:
 
-- `web_token` 不能为空
-- 程序会拒绝使用示例占位值 `change-me-to-a-secure-token`
-- `web_token` 和非空的 `plugin_admin_token` 都不能包含空白或控制字符
-- `plugin_admin_token` 可留空以禁用插件高权限 API；非空时必须与 `web_token` 不同
-- `plugins_remote_install_enabled` 默认 `false`，只能通过本机配置修改并重启生效。关闭时拒绝远程包安装、应用、回滚、卸载、仓库、信任管理和代码 reload；插件页面、资源、动作、启停及诊断访问保留。开启后仍需原有独立管理员令牌和签名审核，同时禁止插件 `process.exec`，拒绝声明 `exec` 权限的远程包。
-- 部署脚本在新建远程监听、首次从回环监听改为远程监听，或在远程监听下显式轮换 Token 时，要求相应 Token 至少 24 个字符
-- 升级已有远程部署时，较短的旧 Token 会为兼容继续生效并产生安全告警，不会仅因升级被强制替换
-- `config.json` 可以只保存令牌的 SHA-256：用 `web_token_sha256` / `plugin_admin_token_sha256`（64 位十六进制）代替 `web_token` / `plugin_admin_token`，同一个令牌只能用其中一种写法。客户端照样发送令牌本身，服务端对收到的令牌算 SHA-256 再比较；存的哈希值本身不能当令牌用。`deploy.sh` 新安装就这样写，已有安装保持原样
-- `veer token hash` 把现有配置里的明文令牌换成 SHA-256（令牌不变）；`veer token reset --web` / `--plugin-admin` 生成新令牌、只保存它的 SHA-256 并只打印这一次。两者都在重启服务后生效，令牌登录的网页会话需要重新登录
+- `api_key` must not be empty
+- The program refuses the example placeholders `change-me-to-a-secure-api-key` and `change-me-to-a-secure-token`
+- `api_key` may not contain whitespace or control characters
+- Configurations of earlier versions name the key `web_token` / `web_token_sha256`: they load as they are (the same key, nothing to change in clients), and holding both names with different keys is refused. A `plugin_admin_token` / `plugin_admin_token_sha256` left there is ignored; `veer token hash`, `veer token reset` and the next deployment write the key under its present name and delete them
+- Plugins are installed only on the host. Over TCP, installing, applying, rolling back and uninstalling packages, repositories, trusted publishers and code reloads answer `403`, whatever the configuration and with the API Key too; plugin pages, resources, actions, enabling/disabling, the package history and diagnostics stay available. Root on the host uses `veer plugin install` and the other commands below, through the local socket. `plugins_remote_install_enabled` of earlier versions is retired: it opens nothing, and `veer config check` warns while it is set.
+- The deployment script requires the token concerned to have at least 24 characters when it creates a remote listener, changes a loopback listener to a remote one for the first time, or rotates the key explicitly while listening remotely
+- When an existing remote deployment is upgraded, a shorter old key stays valid for compatibility and causes a security warning; it is not replaced just because of the upgrade
+- `config.json` can store only the SHA-256 of the key: use `api_key_sha256` (64 hexadecimal digits) instead of `api_key`, one of the two only. Clients still send the key itself, and the server computes the SHA-256 of what it receives and compares; the stored hash cannot be used as a key. New installations by `deploy.sh` are written this way, existing ones stay as they are
+- `veer token hash` replaces the plaintext key of an existing configuration with its SHA-256 (the key does not change); `veer token reset` creates a new key, stores only its SHA-256 and prints it this one time. Both take effect after the service is restarted, and web sessions signed in with the key have to sign in again
 
-## 认证与错误约定
+## Authentication and errors
 
-所有 `/api/*` 端点以及 `/metrics`、`/debug/pprof/` 都需要 Bearer Token 或有效的网页会话；`/api/auth/session`、`/api/auth/login`、`/api/auth/logout` 例外（见[网页登录与会话](#网页登录与会话)）。`/healthz` 和 `/readyz` 用于本机或负载均衡探活，不需要 Bearer Token。脚本和集成照旧只用 Bearer Token，不需要 Cookie，也不需要 CSRF 头。
+All `/api/*` endpoints as well as `/metrics` and `/debug/pprof/` need a Bearer token or a valid web session; `/api/auth/session`, `/api/auth/login` and `/api/auth/logout` are the exceptions (see [Web sign-in and sessions](#web-sign-in-and-sessions)). `/healthz` and `/readyz` are for probes on the host or by a load balancer and need no Bearer token. Scripts and integrations use just the Bearer token as before, without cookies or a CSRF header.
 
-认证失败按客户端限流：IPv4 按地址，IPv6 按 /64 前缀（一台主机通常拥有整个 /64），1 分钟窗口内允许 10 次失败，之后返回 `429 Too Many Requests`，并通过 `Retry-After` 告知剩余等待秒数。错误的 Bearer Token 和失败的网页登录（系统账户或访问令牌）计入同一组；网页登录在校验凭据之前就先占用一次额度、成功后清零，所以并发请求也只能校验 10 次；在校验前就被拒绝的登录（请求体错误、登录方式未启用、连接不安全、账户文件读不到）不占额度；没有凭据的请求和过期的会话 Cookie 不计入，以免页面开着过期后把自己的地址锁住。一次成功的认证会清除该客户端的失败记录；插件管理员 Token 错误返回 `403`，不单独计入这组限流。配置了 `web_trusted_proxies` 时，经可信代理的请求按代理报告的客户端地址计数。失败记录最多保存 4096 个客户端；记满时遗忘窗口开始最早的那个，不会因此拒绝新的客户端。日志里的 `client=` 始终是完整地址。
+Failed authentication is limited per client: by address for IPv4 and by /64 prefix for IPv6 (one host usually owns a whole /64). 10 failures are allowed within a window of 1 minute; after that `429 Too Many Requests` is returned, with the seconds left to wait in `Retry-After`. Wrong Bearer keys and failed web sign-ins (system account or API Key) count together. A web sign-in takes one attempt before its credentials are checked and resets the count when it succeeds, so concurrent requests cannot have more than 10 checks either. Sign-ins refused before the check (a malformed body, a sign-in method that is not enabled, an insecure connection, account files that cannot be read) take no attempt; requests without credentials and expired session cookies are not counted, so that a page left open does not lock out its own address. A successful authentication clears the client's failures. The right Bearer key is accepted over the limit too, so that a tool with a wrong key does not lock out the others behind the same address; what protects the key is its length, so replace a short one you chose yourself (`veer token reset`). [Read-only keys](#read-only-keys) are counted apart: wrong ones do not use up these attempts, and one that works clears nothing. With `web_trusted_proxies` configured, requests through a trusted proxy are counted by the client address the proxy reports. Failures are kept for at most 4096 clients; when that is full, the one whose window started earliest is forgotten, so new clients are never refused because of it. `client=` in the log is always the full address.
 
-请求头示例：
+Example request headers:
 
 ```http
 Authorization: Bearer your-token-here
 Content-Type: application/json
 ```
 
-以下插件运维操作除 Bearer Token 外还需要插件管理员 Token：插件目录 reload，插件包 stage/apply/apply-batch/rollback/uninstall，插件启停，信任键、仓库和仓库策略变更，仓库 refresh/stage/plan，Secret 轮换，以及死信 retry/discard。
+Plugin operations (reloading the plugin directory; stage/apply/apply-batch/rollback/uninstall of plugin packages; enabling and disabling plugins; trusted keys, repositories and repository policies; rotating secrets; dead letters) take the same API Key or session as everything else. Requests from earlier clients that still send `X-Veer-Plugin-Admin` work; the header is ignored.
 
 ```http
-X-Veer-Plugin-Admin: your-separate-plugin-admin-token
+X-Veer-CSRF: <csrf from the sign-in, for writes with the session cookie>
 ```
 
-常见状态码：
+Common status codes:
 
-- `200 OK`: 成功
-- `400 Bad Request`: 参数错误或请求体非法
-- `401 Unauthorized`: Token 错误或缺失，或会话已失效（响应头 `X-Veer-Auth-Reason` 说明原因）
-- `403 Forbidden`: 插件管理员 Token 缺失、错误或该 API 未配置启用；会话请求缺少或带错 `X-Veer-CSRF`、来源不符（`code` 为 `csrf` / `cross_origin`）
-- `404 Not Found`: 资源不存在
-- `405 Method Not Allowed`: 请求方法不支持
-- `423 Locked`: 只读模式下的写操作（`code` 为 `read_only`），见[只读模式](#只读模式)
-- `429 Too Many Requests`: 同一客户端的认证失败次数超过限制
-- `500 Internal Server Error`: 服务端内部错误
+- `200 OK`: success
+- `400 Bad Request`: wrong parameters or an invalid body
+- `401 Unauthorized`: the token is wrong or missing, or the session is no longer valid (the header `X-Veer-Auth-Reason` gives the reason)
+- `403 Forbidden`: a policy of the host refuses the operation (installing plugins over the network, for example); or a session request has no or a wrong `X-Veer-CSRF`, or comes from another origin (`code` is `csrf` / `cross_origin`); or a read-only key asks for something it may not (`code` is `read_only_key`)
+- `404 Not Found`: the resource does not exist
+- `405 Method Not Allowed`: the method is not supported
+- `423 Locked`: a write in read-only mode (`code` is `read_only`), see [Read-only mode](#read-only-mode)
+- `429 Too Many Requests`: the client has had too many failed authentications
+- `500 Internal Server Error`: an internal error of the server
 
-大多数业务错误会返回 JSON，例如：
+Most application errors return JSON, for example:
 
 ```json
 {
@@ -92,7 +95,7 @@ X-Veer-Plugin-Admin: your-separate-plugin-admin-token
 }
 ```
 
-字段校验类错误通常返回：
+Validation errors usually return:
 
 ```json
 {
@@ -108,46 +111,82 @@ X-Veer-Plugin-Admin: your-separate-plugin-admin-token
 }
 ```
 
-`issues` 中常见字段：
+Common fields in `issues`:
 
 - `scope`: `create` / `update` / `toggle` / `delete` / `persist`
-- `index`: 批量请求里的条目序号
-- `id`: 相关对象 ID
-- `field`: 出错字段
-- `message`: 原始错误信息
+- `index`: the number of the entry in a batch request
+- `id`: the id of the object concerned
+- `field`: the field with the error
+- `message`: the original error message
 
-需要注意：
+The length of texts is limited: `remark` to 500 characters, the `tag` of rules, sites and port ranges and the `name` of managed networks to 100 characters. Longer texts are refused with an error in the format above, not cut off. Longer texts that are already stored keep working; they have to be shortened the next time the entry is changed.
 
-- `401` 和部分 `405` 仍可能是纯文本响应
-- `Kernel Runtime` 的调试字段会随版本演进增加，外部解析时应按“已知字段尽量读取，未知字段忽略”处理
+Note that:
 
-## 网页登录与会话
+- `401` and some `405` may still be plain text responses
+- The debugging fields of the kernel runtime grow with the versions; parse them by reading the fields you know and ignoring the rest
 
-WebUI 不再保存 `web_token`：登录时把凭据交给服务端，换一个会话 Cookie。登录方式由 `config.json` 的 `web_auth_realms` 决定：
+### Read-only keys
 
-- `token`（访问令牌）：输入 `web_token` 登录，身份显示为 `token`。明文 HTTP 下照常可用，但日志和登录页会提示令牌以明文传输。
-- `system`（系统账户）：输入宿主机账户和密码，身份显示为 `root@system`、`alice@system`。只接受 uid 0 账户（`web_root_login: false` 时不接受）和 `web_admin_groups`（默认 `sudo`、`wheel`）的成员。连接必须是 TLS（`web_tls`）、本机回环，或来自 `web_trusted_proxies` 且代理声明客户端使用 HTTPS；否则返回 `403`、`code: insecure_channel`。
+A read-only key is a second kind of Bearer token for whatever only has to look: Prometheus, a dashboard, a script. Every user of the API can have a key of its own, and each is revoked without touching the others or the API Key.
 
-老配置没有 `web_auth_realms` 时只启用 `token`，行为不变。
+```bash
+veer token create prometheus      # prints the key this one time: veer_ro_...
+veer token list
+veer token revoke prometheus      # by name or by id
+curl -H "Authorization: Bearer $VEER_READ_ONLY_KEY" http://127.0.0.1:8080/metrics
+```
 
-系统账户由守护进程直接读 `/etc/passwd`、`/etc/shadow`、`/etc/group` 校验（发布版是不链接 libpam 的静态二进制）：支持 yescrypt（`$y$`）、sha512-crypt（`$6$`）、sha256-crypt（`$5$`）、md5-crypt（`$1$`）和 bcrypt（`$2a$`、`$2b$`、`$2y$`）；锁定（`!`、`*`）、空密码、按 shadow 字段已过期的账户和密码一律拒绝。LDAP、SSSD 等 NSS 账户和 PAM 里配置的策略（faillock、二次验证、pam_access 等）都不生效。
+The panel does the same under "Settings → General & access", and so do the endpoints in [12.6](#126-read-only-keys).
 
-### 会话
+What such a key reads is a fixed list; anything else, any other method and any other spelling of a path gets `403` with `"code": "read_only_key"`. Endpoints of later versions are not readable until they are added to the list:
 
-- Cookie `veer_session`：HttpOnly、SameSite=Strict、`Path=/`，TLS 下（含可信代理声明的 HTTPS）带 Secure；不设过期时间，关闭浏览器即丢弃。
-- 内容是用 `auth/session.key`（安装目录下，0600，首次启动生成）签名的票据，所以重启和热重启后会话仍然有效。删除该文件并重启会让所有会话失效。
-- 空闲 `web_session_idle_minutes`（默认 30）分钟没有用户操作、或登录满 `web_session_max_hours`（默认 12）小时，会话结束。带 `X-Veer-Background: 1` 的请求（WebUI 的自动刷新）不算操作，不延长空闲时间；其他请求每分钟最多刷新一次 Cookie。
-- 每个请求都重新检查：登出的会话被撤销（记录在数据库，重启后仍有效）；系统账户被锁定、过期、移出管理组或改了密码，访问令牌会话在 `web_token` 轮换后，都立即失效；从 `web_auth_realms` 去掉某种登录方式，该方式的会话也失效。系统账户的会话同样只在安全连接上有效。
+- `GET /metrics`, `GET /api/auth/session`
+- `GET /api/workers`, `/api/rules`, `/api/rules/stats`, `/api/ranges`, `/api/ranges/stats`, `/api/sites`, `/api/sites/stats`, `/api/egress-nats`, `/api/egress-nats/stats`, `/api/stats/current-conns`
+- `GET /api/managed-networks`, `/api/managed-networks/runtime-status`, `/api/managed-network-reservations`, `/api/ipv6-assignments`, `/api/devices`
+- `GET /api/interfaces`, `/api/host-network`, `/api/egress-targets`, `/api/tags`, `/api/kernel/runtime`, `/api/kernel/memory`, `/api/dataplane/accounting`, `/api/dataplane/latency`
+- `GET /api/settings/system`, `/api/settings/certificate`
 
-会话失效时，需要认证的接口返回 `401`，并在 `X-Veer-Auth-Reason` 说明原因：`session_idle`、`session_expired`、`session_revoked`、`session_credentials_changed`、`session_account_refused`、`session_realm_disabled`、`session_insecure_channel`、`session_invalid`。
+Not on it, among others: backups and their files, `config.json`, the pages, records, logs, files and packages of plugins, profiling, and the list of read-only keys itself. In `/api/workers` the error texts of plugins (`last_error`) are left empty for these keys, because a plugin may have written anything there.
+
+What is readable still describes the network: interfaces, addresses, MAC addresses and names of devices, rules, the host name, the versions of Veer and of the kernel, the installed plugins with their versions and metrics, the installation directory and the path of the certificate. Give a key only to those who may know that.
+
+- **Stored:** only the SHA-256 of a key, with its name, id (the first 12 hexadecimal digits of that hash) and time, in `auth/read-only-keys.json` in the install directory (owned by root, `0600`). At most 64 keys; names have 1 to 64 characters and are unique without regard to case.
+- **Takes effect at once:** a new key works and a revoked one stops within 1 second, without a restart; connections that are kept open are checked at every request.
+- **Independent of the API Key:** `veer token reset` changes nothing for read-only keys. They are in no backup, with secrets or without, and a restore neither brings any back nor removes any: after moving to a new host, make new ones.
+- **Not a sign-in:** `POST /api/auth/login` refuses such a key with `403`, and it never becomes a session.
+- **Failures** have a limit of their own, 10 per minute and client: an unknown or revoked key gets `401` with `X-Veer-Auth-Reason: read_only_key_invalid`, then `429`. They are not counted with wrong API Keys, so that a monitoring system with a revoked key does not lock its address out of the panel. The log line (`auth: unknown or revoked read-only key client=...`) does not match the fail2ban example below for the same reason.
+- **With read-only mode on,** keys are neither made nor revoked over the network (`423`); `veer token` on the host still does both. `X-Veer-Read-Only` tells the mode of the host, for these keys as for everyone else.
+- **An unusable file** (wrong owner or mode, a link, unknown content) turns every read-only key off, is logged and is never overwritten. Repair it, or delete it to start over.
+- Versions before this one do not know these keys: they answer `401` and count the attempts as wrong API Keys.
+
+## Web sign-in and sessions
+
+The WebUI does not store the API Key: signing in hands the credentials to the server and gets a session cookie in return. `web_auth_realms` in `config.json` sets the ways to sign in:
+
+- `token` (API Key): sign in with the API Key; the identity shows as `token`. It works over plain HTTP too, but the log and the sign-in page warn that the key is sent in plaintext.
+- `system` (system account): enter an account of the host and its password; the identity shows as `root@system` or `alice@system`. Only accounts with uid 0 (not when `web_root_login: false`) and members of `web_admin_groups` (`sudo` and `wheel` by default) are accepted. The connection must use TLS (`web_tls`), be loopback on the host, or come from `web_trusted_proxies` with the proxy stating that the client uses HTTPS; otherwise `403` with `code: insecure_channel` is returned.
+
+An old configuration without `web_auth_realms` has only `token` enabled and behaves as before.
+
+System accounts are checked by the daemon itself, which reads `/etc/passwd`, `/etc/shadow` and `/etc/group` (the release is a static binary that does not link libpam). yescrypt (`$y$`), sha512-crypt (`$6$`), sha256-crypt (`$5$`), md5-crypt (`$1$`) and bcrypt (`$2a$`, `$2b$`, `$2y$`) are supported; locked accounts (`!`, `*`), empty passwords, and accounts and passwords that have expired according to the shadow fields are always refused. NSS accounts such as LDAP or SSSD, and policies configured in PAM (faillock, second factors, pam_access and so on), have no effect.
+
+### Sessions
+
+- Cookie `veer_session`: HttpOnly, SameSite=Strict, `Path=/`, and Secure under TLS (including HTTPS stated by a trusted proxy); it has no expiry time and is dropped when the browser is closed. Browsers do not separate cookies by port: whatever else is served under the panel's host name, such as a forwarded port or a site, receives this cookie as well and can read with it until the session ends. Give services you do not trust another host name.
+- Its content is a ticket signed with `auth/session.key` (in the install directory, 0600, created at the first start), so sessions stay valid across restarts and hot restarts. Deleting that file and restarting ends all sessions.
+- A session ends after `web_session_idle_minutes` (30 by default) minutes without user activity, or `web_session_max_hours` (12 by default) hours after signing in. Requests with `X-Veer-Background: 1` (the automatic refresh of the WebUI and of plugin pages) do not count as activity and do not extend the idle time; other requests refresh the cookie at most once per minute.
+- Every request is checked again. A session that was signed out is revoked (recorded in the database, so also after a restart, and also when `web_session_max_hours` is raised later). Sessions of a system account end at once when the account is locked, expires, leaves the administrator groups or changes its password, and API Key sessions when the key is rotated. Removing a method from `web_auth_realms` ends the sessions of that method. Sessions of system accounts, too, are valid only on a secure connection.
+
+When a session is no longer valid, endpoints that need authentication return `401` with the reason in `X-Veer-Auth-Reason`: `session_idle`, `session_expired`, `session_revoked`, `session_credentials_changed`, `session_account_refused`, `session_realm_disabled`, `session_insecure_channel` or `session_invalid`. For a read-only key that is unknown or revoked it is `read_only_key_invalid`.
 
 ### CSRF
 
-带会话 Cookie 的 `POST`、`PUT`、`PATCH`、`DELETE` 请求必须带 `X-Veer-CSRF: <csrf_token>`（登录响应和 `GET /api/auth/session` 返回，用途与 PVE 的 `CSRFPreventionToken` 相同），否则返回 `403`、`code: csrf`。浏览器发了 `Origin` 时，它的主机和端口必须与请求的 `Host` 一致（经可信代理时与 `X-Forwarded-Host` 一致）；`Sec-Fetch-Site` 为 `cross-site` 或 `same-site` 的请求也被拒绝（`code: cross_origin`）。反向代理请保留 `Host` 或设置 `X-Forwarded-Host`。Bearer 请求不受这些限制。
+`POST`, `PUT`, `PATCH` and `DELETE` requests with a session cookie must carry `X-Veer-CSRF: <csrf_token>` (returned by the sign-in; it has the same purpose as PVE's `CSRFPreventionToken`), otherwise `403` with `code: csrf` is returned. When the browser sends `Origin`, its host and port must match the `Host` of the request (or `X-Forwarded-Host` behind a trusted proxy); requests whose `Sec-Fetch-Site` is `cross-site` or `same-site` are refused as well (`code: cross_origin`). A reverse proxy should keep `Host` or set `X-Forwarded-Host`. These limits do not apply to Bearer requests.
 
 ### `GET /api/auth/session`
 
-不需要凭据。返回当前身份（若有）、可用的登录方式和本次连接的情况：
+No credentials needed. Returns the current identity (if any), the ways to sign in and the state of this connection:
 
 ```json
 {
@@ -164,43 +203,46 @@ WebUI 不再保存 `web_token`：登录时把凭据交给服务端，换一个�
 }
 ```
 
-- 未登录时 `authenticated` 为 `false`，没有 `identity`、`csrf_token`、`session`；带着失效 Cookie 访问时 `refused` 给出上面的原因。
-- `methods.system.available` 为 `false` 时 `reason` 是 `disabled`（未在 `web_auth_realms` 启用）、`insecure_channel`（需要 HTTPS 或本机访问）或 `accounts_unreadable`（读不到账户文件）。`default_user` 在禁止 root 登录时为空。
-- 用 Bearer Token 调用时 `identity.via` 为 `bearer`，没有 `csrf_token`。
-- 已登录且处于[只读模式](#只读模式)时多一项 `"read_only": true`；未登录时不返回。
+- `csrf_token` is there only when the request itself carries it in `X-Veer-CSRF`, so the cookie alone does not yield it. Whoever signs in keeps the token of that answer; the WebUI has it in `localStorage`, which belongs to one port.
+- When not signed in, `authenticated` is `false` and there is no `identity`, `csrf_token` or `session`; with an invalid cookie, `refused` gives one of the reasons above.
+- When `methods.system.available` is `false`, `reason` is `disabled` (not enabled in `web_auth_realms`), `insecure_channel` (HTTPS or access from the host is needed) or `accounts_unreadable` (the account files cannot be read). `default_user` is empty when root may not sign in.
+- When called with a Bearer token, `identity.via` is `bearer` and there is no `csrf_token`. With a [read-only key](#read-only-keys) `identity.realm` is `read_only_key` and `read_only` is always `true`.
+- When signed in and in [read-only mode](#read-only-mode), there is also `"read_only": true`; it is not returned when not signed in.
+- When signed in and this veer is [trimmed](EDITIONS.md), `missing_parts` lists what is missing of `userspace-forward`, `sites`, `managed-networks` and `ipv6-assignments` (the last two together, without managed networks), and the panel hides the pages concerned; when none is missing the field is left out.
 
 ### `POST /api/auth/login`
 
-请求体必须是 `application/json`；浏览器带 `Origin` 时须与本面板同源。
+The body must be `application/json`; when a browser sends `Origin`, it must be the panel's own origin.
 
 ```json
 { "realm": "system", "username": "root", "password": "…" }
 ```
 
 ```json
-{ "realm": "token", "token": "<web_token>" }
+{ "realm": "token", "token": "<api_key>" }
 ```
 
-成功返回 `200`、设置 `veer_session`，响应体同 `GET /api/auth/session`。失败：
+On success it returns `200`, sets `veer_session`, and has the same body as `GET /api/auth/session`, always with `csrf_token`. Failures:
 
-| 状态 | `code` | 含义 |
+| Status | `code` | Meaning |
 | --- | --- | --- |
-| `400` | `bad_request` | 请求体不合法或 `realm` 未知 |
-| `401` | `invalid_credentials` | 用户名、密码或令牌不对。账户不存在、不是管理员、被锁定、已过期都返回同样的结果，原因只写进日志 |
-| `403` | `realm_disabled` | 该登录方式没有在 `web_auth_realms` 启用 |
-| `403` | `insecure_channel` | 系统账户登录需要 TLS、本机回环或可信代理的 HTTPS |
-| `403` | `cross_origin` | `Origin` 与面板不一致 |
-| `415` | `bad_request` | 不是 JSON 请求体 |
-| `429` | — | 失败次数超过限制，见 `Retry-After` |
-| `503` | `unavailable` | 读不到账户文件，或同时校验的系统账户登录过多 |
+| `400` | `bad_request` | The body is invalid or `realm` is unknown |
+| `401` | `invalid_credentials` | The user name, password or token is wrong. An account that does not exist, is not an administrator, is locked or has expired gives the same result; the reason is only written to the log |
+| `403` | `realm_disabled` | This way to sign in is not enabled in `web_auth_realms` |
+| `403` | `read_only_key` | A [read-only key](#read-only-keys) does not sign in to the panel. Not counted as a failure |
+| `403` | `insecure_channel` | Signing in with a system account needs TLS, loopback on the host, or HTTPS at a trusted proxy |
+| `403` | `cross_origin` | `Origin` does not match the panel |
+| `415` | `bad_request` | The body is not JSON |
+| `429` | — | Too many failures, see `Retry-After` |
+| `503` | `unavailable` | The account files cannot be read, or too many system account sign-ins are being checked at the same time |
 
 ### `POST /api/auth/logout`
 
-带会话 Cookie 和 `X-Veer-CSRF`。撤销当前会话并清除 Cookie，返回 `{"ok": true}`。没有有效会话时只清除 Cookie。
+With the session cookie and `X-Veer-CSRF`. Revokes the current session, clears the cookie and returns `{"ok": true}`. Without a valid session it only clears the cookie. A request from another origin gets `403` with `code: cross_origin` and leaves the cookie alone.
 
-### 日志
+### Logs
 
-登录结果写入服务日志，不含密码和令牌，用户名中空格、引号等字符替换为 `?`：
+Results of sign-ins are written to the service log without passwords or tokens; characters such as spaces and quotes in user names are replaced with `?`:
 
 ```text
 auth: login accepted client=203.0.113.9 realm=system user=root session=Zk3x9Q2a
@@ -210,82 +252,114 @@ auth: bearer token rejected client=203.0.113.9
 auth: logout client=203.0.113.9 realm=system user=root session=Zk3x9Q2a
 ```
 
-fail2ban 过滤规则示例（`client=` 写在用户名之前，用户名无法伪造它）：
+Example of a fail2ban filter (`client=` comes before the user name, so a user name cannot forge it):
 
 ```ini
 [Definition]
 failregex = auth: (?:login failed|bearer token rejected) client=<HOST>\b
 ```
 
-经 `web_trusted_proxies` 中的代理访问时，`client=` 是代理报告的客户端地址；fail2ban 需要在代理所在主机上封禁。
+When access goes through a proxy of `web_trusted_proxies`, `client=` is the client address the proxy reports; fail2ban then has to ban on the host where the proxy runs.
 
-## 只读模式
+## Read-only mode
 
-只读模式让面板和经网络的 API 只能读、不能改。在主机上用 root 开关：
+In read-only mode the panel and the API over the network can read but not change anything. Switch it on the host as root:
 
 ```bash
-veer readonly on              # 开启
-veer readonly off --for 30m   # 临时放开 30 分钟，到时自动恢复只读（s/m/h/d，最长 7d）
-veer readonly off             # 关闭
-veer readonly                 # 查看状态
+veer readonly on              # turn it on
+veer readonly off --for 30m   # allow changes for 30 minutes, then read-only again (s/m/h/d, up to 7d)
+veer readonly off             # turn it off
+veer readonly                 # show the state
 ```
 
-- 默认关闭，关闭时面板和 API 与以前完全一样。状态保存在安装目录的 `read-only.json`（root 所有，0600），daemon 每秒至多读一次，改动 1 秒内生效，不用重启，重启和升级后保持。文件存在但无法使用（格式错误、不是 root 所有、其他用户可写）时按开启处理并写日志。
-- 开启后，已登录的请求中 `GET`/`HEAD`/`OPTIONS` 照常；其余方法返回 `423`：`{"error":"Veer is in read-only mode: ...","code":"read_only"}`。例外：`POST /api/auth/login`、`POST /api/auth/logout`、`POST /api/rules/validate`（只校验不写入）。未登录的请求照旧返回 `401`，不透露是否只读。
-- 已登录请求的 `/api/*` 响应都带 `X-Veer-Read-Only: 1` 或 `0`，`GET /api/auth/session` 带 `read_only`。面板据此在左下角显示“只读”标记，写操作的报错来自服务端。
-- 插件动作（`POST /api/plugins/<id>/actions/<action>`）：`runtime_query` 照常执行；manifest 里声明 `"read_only": "plugin"` 的 `runtime_apply` 动作照常转给插件，由插件根据 `ctx.request.read_only` 自己决定；其余动作返回 `423`。插件资源的增删改是宿主写操作，返回 `423`。插件页面通过 `VeerPluginHost.readOnly` 得知状态，见 [PLUGIN.md](PLUGIN.md#只读模式)。
-- 不受影响：本机 API socket 上的 `veer` 命令，daemon 和插件自己的运行（重连、续租、定时任务等）。
-- 它防的是面板会话或 API 令牌被盗用、误操作，以及“需要修改时才放开”的运维习惯；拿到主机 root 的人可以随时关掉它。
+- Off by default, and the panel and the API then work exactly as before. The state is stored in `read-only.json` in the install directory (owned by root, 0600). The daemon reads it at most once per second, so a change takes effect within 1 second without a restart and survives restarts and upgrades. A file that exists but cannot be used (wrong format, not owned by root, writable for other users) counts as on and is logged.
+- While it is on, `GET`/`HEAD`/`OPTIONS` of signed-in requests work as usual; other methods return `423`: `{"error":"Veer is in read-only mode: ...","code":"read_only"}`. Exceptions: `POST /api/auth/login`, `POST /api/auth/logout`, `POST /api/rules/validate` (checks only, writes nothing), `POST /api/settings/backup/export` and `POST`/`DELETE /api/diagnostics/drops` (counts packets, changes nothing). Requests that are not signed in still get `401`, which does not reveal whether the mode is on.
+- `/api/*` responses to signed-in requests carry `X-Veer-Read-Only: 1` or `0`, and `GET /api/auth/session` has `read_only`. The panel uses this to show a read-only mark at the bottom left; the errors of write operations come from the server.
+- Plugin actions (`POST /api/plugins/<id>/actions/<action>`): `runtime_query` runs as usual; a `runtime_apply` action with `"read_only": "plugin"` in the manifest is passed to the plugin, which decides by `ctx.request.read_only`; other actions return `423`. Creating, changing and deleting plugin resources are writes of the host and return `423`. Plugin pages learn the state through `VeerPluginHost.readOnly`, see [PLUGIN.md](PLUGIN.md#read-only-mode).
+- Not affected: `veer` commands on the local API socket, and the daemon's and the plugins' own work (reconnecting, renewing leases, scheduled tasks and so on).
+- It protects against a stolen panel session or API token and against mistakes, and suits the habit of allowing changes only when they are needed. Whoever has root on the host can turn it off at any time.
 
-## 本机 API socket 与命令行
+## Local API socket and command line
 
-daemon 在安装目录下监听 `api.sock`（Unix socket，0600），提供与 TCP 相同的全部路由，只接受 root（或 daemon 自身用户）的连接（`SO_PEERCRED`），身份为 `local` 下的该用户。它不受只读模式和 `plugins_remote_install_enabled` 限制，插件管理员路由也不需要 `X-Veer-Plugin-Admin`。写操作在日志里记为 `local api: <方法> <路径> by root pid <pid>`。
+The daemon listens on `api.sock` in the install directory (a Unix socket, 0600) and offers all the routes of TCP there. It accepts only connections of root (or of the daemon's own user), checked with `SO_PEERCRED`; the identity is that user under `local`. The socket is not restricted by read-only mode, and it is the only way to install plugins: over TCP the routes of packages, repositories, trusted publishers and `/api/plugins/reload` answer `403`. Writes are logged as `local api: <method> <path> by root pid <pid>`. A veer built [without the network API](EDITIONS.md#without-the-network-api) serves the API here only.
 
-`veer` 命令通过它调用 API（需要 root；`--install-dir`、`--socket` 可指定位置，`--json` 输出原始 JSON）：
+The `veer` command calls the API through it (needs root; `--install-dir` and `--socket` set the place, `--json` prints the raw JSON):
 
 ```bash
-veer rule list                                   # 也有 site、range、egress-nat、network、reservation、ipv6
-veer rule add --set in_port=8080 --set out_ip=192.0.2.10 --set out_port=80
-veer rule update 3 --set remark=web              # 只改给出的字段
-veer rule disable 3                              # enable、toggle、delete、show 同理
-veer site add --file site.json                   # 或 --data '{...}'，- 读标准输入
+veer rule list                                   # also site, range, egress-nat, network, reservation, ipv6
+veer rule add --set in_ip=0.0.0.0 --set in_port=8080 --set out_ip=192.0.2.10 --set out_port=80
+veer rule update 3 --set remark=web              # changes only the fields given
+veer rule disable 3                              # enable, toggle, delete and show work the same way
+veer site add --file site.json                   # or --data '{...}'; - reads standard input
 veer network repair                              # network status / reload / persist-bridge ID
-veer plugin list                                 # show、enable、disable、logs
-veer plugin action wan_core refresh --data '{}'
-veer plugin records wan_core profiles            # record-set、record-delete
-veer show workers                                # interfaces、runtime、kernel-memory、egress-targets、devices、stats rules ...
+veer plugin list                                 # show, enable, disable, logs
+veer plugin action dns_core lookup --data '{"name":"example.org"}'
+veer plugin records wan_core profiles            # record-set, record-delete
+veer plugin install vpn_core-0.24.0.veerpkg      # shows the package and asks; --yes skips the question
+veer plugin updates                              # update ID, history ID, rollback ID HISTORY_ID, uninstall ID
+veer plugin repos add official --metadata-url https://example.org/metadata/ --targets-url https://example.org/targets/ --root root.json
+veer show workers                                # interfaces, runtime, kernel-memory, egress-targets, devices, latency, stats rules ...
 veer flows evict --client-ip 192.168.1.0/24
-veer api POST /api/rules/toggle?id=3             # 任意路由
+veer drops --seconds 30                          # which packets the kernel drops, and why; --json for scripts
+veer api POST /api/rules/toggle?id=3             # any route
 ```
 
-`--set 字段=值` 对文本字段按原样取值，其他字段按 JSON 解析（`true`、`false`、数字）；`veer <命令> help` 列出每类对象的字段。错误信息和状态码来自服务端，与 API 一致。
+`--set field=value` takes the value as it is for text fields and parses it as JSON for the others (`true`, `false`, numbers); `veer <command> help` lists the fields of each kind of object with an example, and `--help` after any command only prints its usage. Objects are added enabled, so `add` refuses `enabled=false` (an IPv6 assignment can be added disabled); `update ID --set enabled=false` does the same as `disable ID`. Error messages and status codes come from the server and are the same as in the API. A command that fails exits with a code other than 0; so do `veer rule validate` for rules that are not valid and `veer drops --json` for a watch that failed, after printing the answer.
 
-## 接口总览
+Plugins are installed, updated, rolled back and removed only here. `veer plugin install` stages the package, shows its signature, its permissions (new ones marked) and dependencies, and applies it after a `y` (or with `--yes`); `--remember-publisher` trusts a publisher seen for the first time for its later updates. `veer plugin reload [ID...]` applies changes in the plugin source directory. Trusted publishers and repository policies have no command of their own: `veer api GET /api/plugin-trust`, `veer api PUT /api/plugin-repository-policies --data '{...}'`.
 
-### 登录与会话
+## Overview of the endpoints
 
-- `GET /api/auth/session`（无需凭据）
-- `POST /api/auth/login`（无需凭据）
-- `POST /api/auth/logout`（会话 + `X-Veer-CSRF`）
+### Sign-in and sessions
 
-### 健康检查
+- `GET /api/auth/session` (no credentials needed)
+- `POST /api/auth/login` (no credentials needed)
+- `POST /api/auth/logout` (session + `X-Veer-CSRF`)
+
+### Health
 
 - `GET /healthz`
 - `GET /readyz`
-- `GET /metrics`（需要 Bearer Token）
-- `GET /debug/pprof/`（需要 Bearer Token）
+- `GET /metrics` (needs a Bearer token)
+- `GET /debug/pprof/` (needs a Bearer token)
 
-### 基础发现
+### Settings
+
+- `GET /api/settings/system`
+- `GET /api/settings/config`
+- `POST /api/settings/config/check`
+- `PUT /api/settings/config`
+- `POST /api/settings/restart`
+- `GET /api/settings/certificate`
+- `GET /api/settings/certificate/download`
+- `POST /api/settings/certificate/check`
+- `POST /api/settings/certificate/upload`
+- `POST /api/settings/certificate/self-signed`
+- `GET /api/settings/backup`
+- `POST /api/settings/backup/export`
+- `GET /api/settings/backup/download/{id}`
+- `POST /api/settings/backup/upload?name=`
+- `DELETE /api/settings/backup/upload`
+- `POST /api/settings/backup/restore`
+- `DELETE /api/settings/backup/restore`
+- `POST /api/settings/backup/saved/{name}/download`
+- `POST /api/settings/backup/saved/{name}/open`
+- `DELETE /api/settings/backup/saved/{name}`
+- `GET /api/settings/read-only-keys`
+- `POST /api/settings/read-only-keys`
+- `DELETE /api/settings/read-only-keys/{id}`
+
+### Discovery
 
 - `GET /api/interfaces`
 - `GET /api/host-network`
 - `GET /api/tags`
 - `GET /api/plugins`
 - `GET /api/plugin-sdk-contract`
-- `POST /api/plugins/reload`（插件管理员）
+- `POST /api/plugins/reload`
 - `GET /api/plugins/<id>/logs`
 - `GET /api/plugins/<id>/state`
-- `POST|PUT /api/plugins/<id>/state`（插件管理员）
+- `POST|PUT /api/plugins/<id>/state`
 - `GET|HEAD /api/plugins/<id>/assets/<path>`
 - `GET /api/plugins/<id>/resources/<resource>`
 - `GET /api/plugins/<id>/resources/<resource>/<key>`
@@ -295,35 +369,39 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 - `POST /api/plugins/<id>/actions/<action>`
 - `GET /api/plugins/<id>/files[/<area>]`
 - `GET|HEAD|PUT|DELETE /api/plugins/<id>/files/<area>/<name>`
-- `GET /api/plugin-admin/status`
-- `POST /api/plugin-packages/stage`（插件管理员）
-- `POST /api/plugin-packages/apply`（插件管理员）
-- `POST /api/plugin-packages/apply-batch`（插件管理员）
+- `GET /api/plugin-admin/status` (policy only)
+- `POST /api/plugin-packages/stage`
+- `POST /api/plugin-packages/apply`
+- `POST /api/plugin-packages/apply-batch`
 - `GET /api/plugin-packages/history`
 - `GET /api/plugin-packages/provenance`
 - `GET /api/plugin-packages/probations`
 - `GET /api/plugin-packages/probation-groups`
-- `POST /api/plugin-packages/rollback`（插件管理员）
-- `POST /api/plugin-packages/uninstall`（插件管理员）
+- `POST /api/plugin-packages/rollback`
+- `POST /api/plugin-packages/uninstall`
 - `GET /api/plugin-trust`
-- `POST|DELETE /api/plugin-trust`（插件管理员）
+- `POST|DELETE /api/plugin-trust`
 - `GET /api/plugin-secrets`
-- `POST /api/plugin-secrets`（插件管理员）
+- `POST /api/plugin-secrets`
 - `GET /api/plugin-repositories`
-- `POST|DELETE /api/plugin-repositories`（插件管理员）
+- `POST|DELETE /api/plugin-repositories`
 - `GET /api/plugin-repositories/catalog`
-- `POST /api/plugin-repositories/refresh`（插件管理员）
-- `POST /api/plugin-repositories/stage`（插件管理员）
-- `POST /api/plugin-repositories/plan`（插件管理员）
+- `POST /api/plugin-repositories/refresh`
+- `POST /api/plugin-repositories/stage`
+- `POST /api/plugin-repositories/plan`
 - `GET /api/plugin-repository-policies`
-- `PUT|DELETE /api/plugin-repository-policies`（插件管理员）
+- `PUT|DELETE /api/plugin-repository-policies`
 - `GET /api/plugin-repositories/updates`
 - `GET /api/plugin-audit`
 - `GET /api/plugin-event-dead-letters`
-- `POST /api/plugin-event-dead-letters/retry`（插件管理员）
-- `POST /api/plugin-event-dead-letters/discard`（插件管理员）
+- `POST /api/plugin-event-dead-letters/retry`
+- `POST /api/plugin-event-dead-letters/discard`
 
-### 规则
+A veer built [without the plugin host](EDITIONS.md) cannot install plugins: on the local socket `/api/plugins/reload`, `/api/plugin-packages/…`, `/api/plugin-trust` and `/api/plugin-repositories…` return `501` (over TCP `403`, as in every build), and only the four queries `history`, `provenance`, `probations` and `probation-groups` still return empty lists. `runtime.manifest_discovery=false` in `GET /api/plugins` marks such a build.
+
+A veer built [without sites](EDITIONS.md) returns `501` for every `/api/sites…` request, with the body `{"error":"this build of veer has no sites: …"}`; wrong credentials still give `401`. One built [without managed networks](EDITIONS.md#without-managed-networks) does the same for `/api/managed-networks…`, `/api/managed-network-reservations…`, `/api/managed-network-reservation-candidates` and `/api/ipv6-assignments`.
+
+### Rules
 
 - `GET /api/rules`
 - `POST /api/rules`
@@ -334,7 +412,7 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 - `POST /api/rules/validate`
 - `POST /api/rules/batch`
 
-### 站点
+### Sites
 
 - `GET /api/sites`
 - `POST /api/sites`
@@ -343,7 +421,7 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 - `POST /api/sites/toggle?id=<site_id>`
 - `POST /api/sites/enabled?id=<site_id>&enabled=<true|false>`
 
-### 端口范围
+### Port ranges
 
 - `GET /api/ranges`
 - `POST /api/ranges`
@@ -359,7 +437,7 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 - `DELETE /api/egress-nats?id=<egress_nat_id>`
 - `POST /api/egress-nats/toggle?id=<egress_nat_id>`
 
-### 托管网络
+### Managed networks
 
 - `GET /api/managed-networks`
 - `POST /api/managed-networks`
@@ -371,7 +449,7 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 - `POST /api/managed-networks/repair`
 - `GET /api/managed-networks/runtime-status`
 
-### 托管网络固定保留
+### Fixed reservations of managed networks
 
 - `GET /api/managed-network-reservations`
 - `POST /api/managed-network-reservations`
@@ -386,33 +464,38 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 - `PUT /api/ipv6-assignments`
 - `DELETE /api/ipv6-assignments?id=<assignment_id>`
 
-### Worker 与运行时
+### Workers and runtime
 
 - `GET /api/workers`
 - `GET /api/kernel/runtime`
 - `POST /api/kernel/runtime/dismiss-note`
 - `GET /api/kernel/memory`
+- `GET /api/diagnostics/drops`
+- `POST /api/diagnostics/drops`
+- `DELETE /api/diagnostics/drops`
 
-### 数据面策略
+### Dataplane policy
 
-- `GET /api/egress-targets`：插件声明的出口目标（`egress_target_plans`）及其状态（`running`、`down`、`pending`）、出口、SNAT 地址和流量统计。
-- `GET /api/dataplane/accounting?groups=1,2`：策略记账分组的 forward/reply 包数和字节数；省略 `groups` 返回所有非零分组。
-- `POST /api/dataplane/flows/evict`：按 `client_ip`、`client_mac`、`rule_id`、`egress_id`、`in_interface`、`in_ifindex` 驱逐活跃 flow，返回 `{"flows": n}`。
+- `GET /api/egress-targets`: exit targets declared by plugins (`egress_target_plans`) with their state (`running`, `down`, `pending`), exit, SNAT address and traffic statistics.
+- `GET /api/dataplane/accounting?groups=1,2`: forward/reply packets and bytes of the accounting groups of policies; without `groups` it returns every group that is not zero.
+- `GET /api/dataplane/latency`: how long the TCP handshakes of outgoing connections took in the last one to two minutes, by exit (config `tcp_latency`, "How long connections take to open" in [the manual](README.md)): `{"enabled": true, "window_seconds": 97, "interfaces": [{"interface": "ppp0", "samples": 412, "late": 3, "median_us": 23400, "p90_us": 81000}]}`. `samples` counts the connections that opened within a second, `late` those that took longer; `median_us` and `p90_us` are the times in microseconds that half and nine tenths of `samples` stayed within, and are left out while `samples` is 0. An exit without connections is not listed. With the setting off, `enabled` is `false` and the list is empty.
+- `POST /api/dataplane/flows/evict`: evicts active flows by `client_ip`, `client_mac`, `rule_id`, `egress_id`, `in_interface` or `in_ifindex` (one index or a list) and returns `{"flows": n}`.
 
-详见 `docs/PLUGIN.md` 的“策略记录 ABI v1”和“活跃 flow 驱逐”。
+For details see "Policy record ABI v1" and "Evicting active flows" in `docs/PLUGIN.md`.
 
-### 终端表
+### Device table
 
-- `GET /api/devices`：路由器知道的 LAN 终端（按 MAC），合并终端表、邻居表、DHCPv4 租约和保留地址，带计数、限速和断流状态。
-- `PUT /api/devices/{device}/policy`：设置一个终端的限速和断流。
-- `DELETE /api/devices/{device}/policy`：清掉一个终端的限速和断流。
-- `DELETE /api/devices/{mac}`：删除一台离线终端的记录（没有限速、断流和固定 IP 的）。
-- `POST /api/devices/cleanup`：删除所有这样的离线终端的记录，可按离线天数筛选。
-- `GET`、`PUT /api/devices/settings`：离线终端自动清理的天数（默认 30，0 为关闭）。
+- `GET /api/devices`: the LAN devices the router knows (by MAC), merged from the device table, the neighbour table, DHCPv4 leases and reservations, with counters, speed limits and block state.
+- `PUT /api/devices/{device}/policy`: sets the speed limit and the block of a device.
+- `DELETE /api/devices/{device}/policy`: clears the speed limit and the block of a device.
+- `PUT /api/devices/{mac}/name`: gives a device a name, or takes it back.
+- `DELETE /api/devices/{mac}`: deletes the record of an offline device (one without speed limit, block or fixed IP).
+- `POST /api/devices/cleanup`: deletes the records of all such offline devices, optionally by the days they have been offline.
+- `GET`, `PUT /api/devices/settings`: the number of days for the automatic cleanup of offline devices (30 by default, 0 turns it off).
 
-限速和断流需要配置 `device_table: true`，删除记录和清理不需要，见第 11 节和 [DEVICES.md](DEVICES.md)。
+Speed limits and blocking need `device_table: true` in the configuration; deleting records and the cleanup do not. See section 11 and [DEVICES.md](DEVICES.md).
 
-### 统计
+### Statistics
 
 - `GET /api/rules/stats`
 - `GET /api/ranges/stats`
@@ -420,11 +503,11 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 - `GET /api/sites/stats`
 - `GET /api/stats/current-conns`
 
-## 常用对象
+## Common objects
 
 ### InterfaceInfo
 
-`GET /api/interfaces` 返回简化接口清单：
+`GET /api/interfaces` returns a simplified list of interfaces:
 
 ```json
 [
@@ -444,9 +527,9 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 
 ### HostNetworkResponse
 
-`GET /api/host-network` 返回更完整的宿主机接口视图：
+`GET /api/host-network` returns a more complete view of the host's interfaces:
 
-响应还包含只读 `host` 对象：`name`（主机名）、`os`、`arch`，Linux 上另有 `kernel_release` 与 `uptime_seconds`（系统启动至今的秒数）。无法读取的字段省略；接口列表的筛选规则不变。
+The response also has a read-only `host` object: `name` (host name), `os` and `arch`, and on Linux also `kernel_release` and `uptime_seconds` (seconds since the system booted). Fields that cannot be read are left out; the rules for filtering the interface list are unchanged.
 
 ```json
 {
@@ -475,12 +558,12 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 }
 ```
 
-- `default_ipv4_route`: 该接口当前是否承载主路由表里的 IPv4 默认路由
-- `default_ipv6_route`: 该接口当前是否承载主路由表里的 IPv6 默认路由
+- `default_ipv4_route`: whether this interface carries the IPv4 default route of the main routing table at the moment
+- `default_ipv6_route`: whether this interface carries the IPv6 default route of the main routing table at the moment
 
 ### PluginCatalog
 
-`GET /api/plugins` 返回运行时插件目录扫描结果和内置 `veer_core` 描述：
+`GET /api/plugins` returns the result of scanning the runtime plugin directory and the description of the built-in `veer_core`:
 
 ```json
 {
@@ -549,124 +632,124 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 }
 ```
 
-字段说明：
+Fields:
 
-- `enabled`: 插件级开关状态。内置 `veer_core` 固定为 `true`；只有全局 `plugins_enabled=true` 后才会发现外部插件，已发现外部插件的插件级状态默认 `true`
+- `enabled`: whether the plugin is switched on. It is always `true` for the built-in `veer_core`; external plugins are discovered only with the global `plugins_enabled=true`, and a discovered external plugin is `true` by default
 - `status`: `builtin` / `active` / `disabled` / `error`
-- `stability`: 插件稳定性等级；`lab` 只适合实验/示例，`preview` 适合受控环境试用，`stable` 表示预期生产可用，`deprecated` 表示不建议新部署。未声明时默认为 `lab`
-- `runtime`: 插件运行时状态；内置 `veer_core` 为 `mode=builtin` 且已挂载。全局默认 `plugins_enabled=false`，此时不会扫描外部插件，也不会暴露 resource/action/UI/assets/hook/object surface，也不启动插件 worker 或保留 timer。手动启用外部插件但保持 `plugins_dataplane_enabled=false` 时，外部插件为 `mode=registered`；再启用插件数据面且存在可链入的 TC `stage=forward/reply` hook 后，会变为 `mode=dataplane` 并返回 `attachments`
-- `runtime.isolation`: 运行外部插件实例的 worker 进程；包含 `enabled`、`platform`、`process_count`、`pids`、`restart_count`、`rss_bytes`，以及可选的 `restart_backoff_until`、`last_error`。共享 worker 的内存计入其中每个插件。该对象只描述控制面，不表示 TC/XDP 数据面进入用户态
-- `runtime.core_priority`: 内置 `Veer Core` 的排序锚点，当前固定为 `1000`
-- `runtime.features`: 当前二进制实现的插件 API feature 集合；不代表当前宿主一定具备对应内核能力
-- `runtime.available_features` / `runtime.feature_status`: 当前宿主实际可用 feature 及逐项状态。TC/eBPF 由 verifier、map type、clsact/netlink 探测决定，raw L2 会验证 AF_PACKET 权限；不可用项通过 `feature_status.<name>.reason` 返回原因
-- `runtime.minimum_sandbox_level`: 控制插件执行前要求的最低 Host 隔离等级；默认 `full`
-- `runtime.require_signed_packages`: 包管理器是否拒绝所有未签名候选；默认 `true`
-- `runtime.stability_levels`: 当前服务接受的插件稳定性枚举
-- `runtime.external_dataplane_attach`: 是否允许外部数据面插件。默认 `false`；为 `true` 时支持 TC `direction=forward/reply` Hook、显式接口 XDP ingress Hook 和宿主编排的原生 Netfilter Hook。没有实际 TC/XDP Hook 时，接口热路径保持原有实现；没有 Netfilter Hook 时不会创建对应 object/link
-- `runtime.tc_pipeline`: 当前 TC ABI 的机器可读契约。ABI v2 使用 111-entry prog-array。`stage_hook_limit`/`direction_hook_limit` 是一个包在单个接口和挂载方向上的上限（每个 concrete stage 8 个、每个方向合计 14 个），`stage_hook_capacity` 是每个 stage 的整机容量（32），`hook_limit_scope` 为 `interface`
-- `runtime.xdp_pipeline`: XDP 前置链契约。使用 24-entry prog-array，`hook_limit` 是单个接口上的上限（14），`hook_capacity` 是整机容量（32），仅支持显式接口上的 ingress `pre_forward`/pre-core `forward`
-- `actions[].request_schema_version/request_schema/request_schema_digest`：Action 请求的 Draft 2020-12 JSON Schema 契约；HTTP 和插件间调用会在执行 handler 前校验。未声明 Schema 时版本默认为 `1`
-- `actions[].response_schema_version/response_schema/response_schema_digest`：`runtime_query` 返回值契约；结果离开插件实例时校验。同一版本下 Schema 摘要变化会在包 stage 时被拒绝
-- `services[]`：插件在 manifest `control.register.services` 中注册的 typed service；包含独立 SemVer、调用方实际获权后可见的 `actions/resources` 端点及对应完整契约。`plugins.services.list/resolve/call` 不绕过 `action_access/resource_access`，多个提供方匹配时必须显式选择
-- `event_subscriptions[].schema_version/schema/schema_digest`：事件 payload 契约。发布版本不匹配或 payload 不符合 Schema 时不会入队，并计入 `runtime.event_bus.rejected`
-- `objects`: 插件在 manifest `control.register.ebpf_objects`（`ebpf.loadObject()`）中注册的 eBPF 对象或内置对象；外部对象路径必须留在插件目录内，单个对象最大 16 MiB。`stable` / `preview` 外部对象的 fallback 和每个 `variants[]` artifact 都必须分别注册正确 `sha256`。服务会逐项检查路径、大小、hash、ELF、program section/type 和 state map，不会只检查当前宿主架构；`lab` 可省略 hash，但仍会计算并校验内容
-- `objects[].state_maps`: 私有 map 热升级契约。`preserve` 要求同名、同 `schema_version` 且内核 map spec 兼容并复用原 FD；`reset` 明确确认丢弃旧状态；`migrate` 必须用 `migrate_from` 指向同 object 中较低版本的 `preserve` map。迁移版本必须同时保留旧/新 map，并由新数据面读旧兜底和双写；控制脚本通过 `onEBPFStateMigrate(ctx)` 分批执行 `ebpf.mapScan/mapTransaction`，返回 `{done,cursor,processed}`。任一批次或 reconcile 提交失败会保留 pending 并触发候选更新回滚。对应 feature 为 `ebpf.map_state.v1` 和 `ebpf.map_migration.v1`
-- `control.library.<triple>.sha256`: 原生插件库完整性声明，声明时必须匹配该目标的库文件；省略时服务在建立已应用快照时计算摘要并在加载前复核。`control.resolved_sha256` 汇总 manifest 与各库摘要，供审计
-- `ui.sha256`: manifest `control.register.ui`（`ui.register()`）注册的 UI 入口完整性值。`stable` / `preview` 插件注册 `ui.entry` 时必须提供该字段且匹配入口文件内容；`lab` 可省略，但服务仍会计算并返回 `ui.resolved_sha256` 供审计
-- `asset_base_path`: 插件注册 `ui.static_dir` 后生成的静态资源路径，需要 Bearer Token
-- `ui.page` / `ui.page_title`: 可选的 Web UI 顶部分页 ID 和标题，由 `ui.register({page, page_title})` 注册；前端会自动创建插件页并内嵌加载 `ui.entry`
-- `hooks`: manifest `control.register.hooks`/`pipeline_attach`（`hooks.attach()`/`pipeline.attach()`）注册的 dataplane hook。开启外部数据面后，`engine=tc` 的 `stage=forward/reply` 逻辑 Hook，或显式 concrete stage Hook，会被加载到 `tc_prog_chain_v4`。`priority < runtime.core_priority` 进入 core 前链，`priority > runtime.core_priority` 进入 core 后链，等于 core priority 会被拒绝；`pipeline.attach({phase:"after_apply"})` 映射到 `post_apply/post_reply_apply`。插件程序执行后必须 tail-call 到对应 stage 的内置 continue slot，除非它明确返回最终 TC action。`engine=xdp` 只接受显式接口上的 ingress `pre_forward`/pre-core Hook，每个接口最多 14 个、整机最多 32 个，使用独立双 bank Dispatcher 和共享 `xdp_prog_chain`；插件调用 XDP continue slot 后进入下一 Hook，链尾 `XDP_PASS` 继续进入 TC。目标接口已有 XDP 程序时拒绝挂载，不会替换第三方或现有 Veer XDP Core。`engine=netfilter` 使用 `family/hook/phase/namespace` 声明原生 Netfilter placement，宿主自动持有 `bpf_link`；`family=inet` 展开成 IPv4/IPv6 两条 link，接口范围由插件程序和私有 ifindex map 判断，不接受 `interfaces` 或 TC `stage/attach`
-- `hooks[].interfaces`: 可选的真实 Linux 接口名列表。留空或省略时，插件只随已有 forward/egress 规则触发的 `veer` attachment 运行；填写后，即使没有转发规则，TC runtime 也会把 pipeline 挂到这些接口上。无规则模式会禁用内置 forward/reply core，把 pipeline 作为纯插件高速链运行；core 后 Hook 仍可运行，但只能拿到按当前地址族清空的 `tc_plugin_ctx_v4/tc_plugin_ctx_v6`，不会有规则或 flow 匹配上下文。不会自动挂载所有接口；接口不存在会让该插件本轮进入 error。程序排序使用全局 chain，但运行时会按 ifindex 和 attach 方向生成阶段掩码；声明 `interfaces` 的 Hook 只会在对应白名单内执行
-- `runtime.attachments[].priority`: 插件注册 Hook 的排序优先级。TC attachment 的 `stage` 是 `pre_forward/post_lookup/post_apply/pre_reply/post_reply/post_reply_apply` 之一，`chain_slot` 是实际写入 `tc_prog_chain_v4` 的 slot；Netfilter attachment 通过 `family/netfilter_hook/phase/namespace` 和 `filter_handle=bpf_link:priority=...` 描述原生 link；XDP attachment 的 `xdp_mode` 是该接口上的实际运行方式：Dispatcher 的 `driver` 或 `generic` 模式，或者 `tc`（没有原生 XDP 的接口上运行 Hook 的 `tc_fallback` 程序，排在核心之前）；XDP Hook 的 `tc_egress` 程序另报一条 `attach: "egress"`、`xdp_mode: "tc"` 的 attachment
-- `hooks[].before/hooks[].after`：同一 concrete stage 内的全限定 `plugin_id/hook_id` 拓扑约束。运行时在 reconcile 阶段检测缺失目标、跨 stage 引用和循环，并把最终顺序反映到 `runtime.attachments[].order/chain_slot`；该能力不增加每包热路径开销
-- `hooks[].packet_metadata[]`：可选 TC packet metadata ABI v1 binding。字段为 `slot`（object 本地 `0..15`）、`namespace`（`owner_plugin/name`）、`schema_version`、`max_bytes`（最多 64）和 `access=read|read_write`。只有 namespace owner 可写；所有读写方必须声明相同 schema/长度。宿主最多编排 32 个 namespace，并用双栈 per-CPU generation 阻止跨包陈旧读取。解析后的 binding 会同步到 `runtime.attachments[].packet_metadata`
-- `hooks[].flow_cache`：可选，只能是 `new_flows`。声明的 TC `pre_forward` Hook 只看连接缓存没有接手的包，不再让入口接口的缓存关闭；不能与 `accounting` 策略或 `packet_metadata` 同时声明，见 [PLUGIN.md](PLUGIN.md)“只看新连接的 Hook”。声明会同步到 `runtime.attachments[].flow_cache`，没有声明时两处都省略
-- core 后插件如需读取规则匹配上下文，必须在对象里同时声明共享 `tc_plugin_ctx_v4` 和 `tc_plugin_ctx_v6` per-CPU array map；服务会替换为内置稳定 map，并只让插件读取当前包地址族对应的上下文
-- 当前限制：同一接口和挂载方向上，每个 concrete stage 最多 8 个外部 Hook，forward 三阶段合计最多 14 个，reply 三阶段也合计最多 14 个，以避免触发内核 tail-call 深度上限；整机每个 stage 最多 32 个。超限只拒绝放不下的插件，已运行的插件优先保留
-- `forward_rule_plans`: 约定资源名。活跃的 `lab` / `preview` / `stable` 插件声明并写入 enabled plan 后，控制面会按普通 `Rule` 字段编译成 synthetic forward rule，参与 `/api/rules` effective 视图、规则统计元数据、Worker 分发和 TC/XDP 内核候选规划，但不会写入真实 `rules` 表。支持字段为 `in_interface/in_ip/in_port/out_interface/out_ip/out_source_ip/out_port/protocol/remark/tag/enabled/transparent/engine_preference`；校验、端口冲突检测和接口/source IP 检查与手工规则一致。显式核心规则、站点和端口范围优先，listener 冲突的插件 plan 会被跳过。插件 forward rule 使用当前分发周期内的正数 synthetic rule id 以兼容内核 map；该 id 是运行时视图，不应被插件持久引用。
-- `egress_nat_plans`: 约定资源名。活跃的 `lab` / `preview` / `stable` 插件声明并写入 enabled plan 后，控制面会编译成负数 ID 的 synthetic Egress NAT runtime item，参与 Worker、统计元数据、内核重试和托管网络局部 reload，但不会写入真实 `egress_nats` 表。显式核心 Egress NAT 和托管网络自动 NAT 优先，scope/protocol 重叠的插件 plan 会被跳过。`deprecated` 插件不会影响核心转发。`redirect_mode=prepared_l2` 是显式高级模式，只适用于 TC veth handoff 且 peer 能在 host namespace 解析的场景；XDP、普通物理出口和 peer 位于 netns 的 veth 会拒绝该模式。未设置 `redirect_mode` 而出口是不做 ARP 的以太网设备时，TC 路径自动用出口自己的 MAC 按 `prepared_l2` 发送（见 5.2）
-- `dhcpv4_plans`: 约定资源名。活跃插件写入 enabled plan 后，控制面会把它编译成负数 ID 的 synthetic managed-network DHCPv4 listener，复用现有 DHCP Discover/Offer/Request/Ack 服务，但只服务已存在的 LAN bridge，不创建 bridge、不管理网关地址，也不自动创建 Egress NAT。支持字段为 `bridge/ipv4_cidr/gateway/pool_start/pool_end/dns_servers/reservations/remark/enabled`；`dns_servers` 只接受 IPv4 地址，去重后最多 8 条，并作为 DHCPv4 Option 6 下发。`reservations` 每项包含 `mac_address/ipv4_address/remark`，MAC 与 IP 在同一 plan 内必须唯一，地址必须位于子网且不能占用网关、网络地址或广播地址。显式托管网络优先，同一 bridge 已被显式托管网络或其他插件 plan 服务时，后续 plan 会被跳过
-- `ipv6_assignment_plans`: 约定资源名。活跃插件写入 enabled plan 后，控制面会把它编译成负数 ID 的 synthetic IPv6 assignment，复用现有 IPv6 路由、网关地址、RA 和 DHCPv6 runtime，但不会写入真实 `ipv6_assignments` 表。支持字段为 `parent_interface/target_interface/parent_prefix/assigned_prefix/assigned_prefix_length/subnet_index/upstream_routed/configure_gateway/reject_unassigned/dns_servers/remark/enabled`；可直接指定 `assigned_prefix`，也可由 `parent_prefix`、`assigned_prefix_length` 和 `subnet_index` 选择子网。`dns_servers` 只接受可下发的全局 IPv6 单播地址，去重后最多 8 条，并通过 RA RDNSS 与 DHCPv6 Recursive DNS 下发。显式 IPv6 assignment 优先，前缀与现有 assignment 或先编译的插件 plan 重叠时，后续 plan 会被跳过
+- `stability`: the stability level of the plugin; `lab` is only for experiments and examples, `preview` for trials in a controlled environment, `stable` is meant for production, and `deprecated` is not recommended for new deployments. The default when not declared is `lab`
+- `runtime`: the runtime state of the plugin; the built-in `veer_core` has `mode=builtin` and is attached. The global default is `plugins_enabled=false`: external plugins are then not scanned, no resource/action/UI/assets/hook/object surface is exposed, no plugin worker is started and no timers are kept. When external plugins are enabled by hand but `plugins_dataplane_enabled=false` stays, they have `mode=registered`; when the plugin dataplane is enabled as well and there are TC `stage=forward/reply` hooks that can be linked in, the mode becomes `mode=dataplane` and `attachments` is returned
+- `runtime.isolation`: the worker process that runs the external plugin instances, with `enabled`, `platform`, `process_count`, `pids`, `restart_count`, `rss_bytes` and optionally `restart_backoff_until` and `last_error`. The memory of a shared worker is counted for every plugin in it. The object describes the control plane only and does not mean that the TC/XDP dataplane goes through userspace
+- `runtime.core_priority`: the anchor of the built-in `Veer Core` in the ordering, fixed at `1000` at present
+- `runtime.features`: the plugin API features this binary implements; it does not mean that the host has the kernel capabilities for them
+- `runtime.available_features` / `runtime.feature_status`: the features actually available on this host and the state of each. TC/eBPF is decided by probing the verifier, the map types and clsact/netlink, and raw L2 checks the AF_PACKET privilege; unavailable ones give the reason in `feature_status.<name>.reason`
+- `runtime.minimum_sandbox_level`: the lowest isolation level of the host required before control plugins run; `full` by default
+- `runtime.require_signed_packages`: whether the package manager refuses all unsigned candidates; `true` by default
+- `runtime.stability_levels`: the stability levels this service accepts
+- `runtime.external_dataplane_attach`: whether external dataplane plugins are allowed. `false` by default; with `true`, TC hooks with `direction=forward/reply`, XDP ingress hooks on explicit interfaces and native Netfilter hooks arranged by the host are supported. Without an actual TC/XDP hook the hot path of the interfaces stays as it is, and without a Netfilter hook no such object or link is created
+- `runtime.tc_pipeline`: the machine-readable contract of the current TC ABI. ABI v2 uses a prog-array with 111 entries. `stage_hook_limit`/`direction_hook_limit` are the limits for one packet on one interface and attach direction (8 per concrete stage, 14 in all per direction), `stage_hook_capacity` is the capacity of each stage for the whole host (32), and `hook_limit_scope` is `interface`
+- `runtime.xdp_pipeline`: the contract of the XDP chain before the core. It uses a prog-array with 24 entries; `hook_limit` is the limit per interface (14), `hook_capacity` the capacity of the whole host (32), and only ingress `pre_forward`/pre-core `forward` on explicit interfaces is supported
+- `actions[].request_schema_version/request_schema/request_schema_digest`: the contract of an action's request as a Draft 2020-12 JSON Schema; HTTP calls and calls between plugins are checked before the handler runs. The version is `1` by default when no schema is declared
+- `actions[].response_schema_version/response_schema/response_schema_digest`: the contract of the value `runtime_query` returns; the result is checked when it leaves the plugin instance. A schema whose digest changes under the same version is refused when the package is staged
+- `services[]`: typed services the plugin registers in `control.register.services` of its manifest, each with its own SemVer, the `actions/resources` endpoints visible to a caller that has been granted them, and their full contracts. `plugins.services.list/resolve/call` does not bypass `action_access/resource_access`, and when several providers match one must be chosen explicitly
+- `event_subscriptions[].schema_version/schema/schema_digest`: the contract of an event's payload. When the published version does not match or the payload does not fit the schema, the event is not queued and is counted in `runtime.event_bus.rejected`
+- `objects`: the eBPF objects the plugin registers in `control.register.ebpf_objects` of its manifest (`ebpf.loadObject()`), or built-in objects; the path of an external object must stay inside the plugin directory, and one object is at most 16 MiB. The fallback and every `variants[]` artifact of `stable` / `preview` external objects must each register their correct `sha256`. The service checks path, size, hash, ELF, program section/type and state maps one by one, not only for the architecture of this host; `lab` may leave out the hash, but the content is still hashed and checked
+- `objects[].state_maps`: the contract for private maps in a hot update. `preserve` requires the same name, the same `schema_version` and a compatible kernel map spec, and reuses the old FD; `reset` confirms explicitly that the old state is dropped; `migrate` must name with `migrate_from` a `preserve` map of a lower version in the same object. A migrating version must keep both the old and the new map, and the new dataplane falls back to reading the old one and writes both; the control script runs `ebpf.mapScan/mapTransaction` in batches through `onEBPFStateMigrate(ctx)` and returns `{done,cursor,processed}`. When any batch or the reconcile commit fails, the migration stays pending and the candidate update is rolled back. The features are `ebpf.map_state.v1` and `ebpf.map_migration.v1`
+- `control.library.<triple>.sha256`: the integrity value of a native plugin library; when declared it must match the library file of that target. When it is left out, the service computes the digest while making the applied snapshot and checks it again before loading. `control.resolved_sha256` combines the digests of the manifest and the libraries, for auditing
+- `ui.sha256`: the integrity value of the UI entry registered by `control.register.ui` (`ui.register()`) of the manifest. `stable` / `preview` plugins that register `ui.entry` must provide it and it must match the content of the entry file; `lab` may leave it out, but the service still computes it and returns `ui.resolved_sha256` for auditing
+- `asset_base_path`: the path of the static assets, made when the plugin registers `ui.static_dir`; needs a Bearer token
+- `ui.page` / `ui.page_title`: the optional id and title of the plugin's page in the WebUI, registered with `ui.register({page, page_title})`; the frontend creates the page and loads `ui.entry` inside it
+- `hooks`: dataplane hooks registered by `control.register.hooks`/`pipeline_attach` (`hooks.attach()`/`pipeline.attach()`) of the manifest. With the external dataplane enabled, logical hooks of `engine=tc` with `stage=forward/reply`, and hooks with an explicit concrete stage, are loaded into `tc_prog_chain_v4`. `priority < runtime.core_priority` goes into the chain before the core and `priority > runtime.core_priority` into the one after it; a priority equal to the core's is refused; `pipeline.attach({phase:"after_apply"})` maps to `post_apply/post_reply_apply`. After it has run, a plugin program must tail-call to the built-in continue slot of its stage, unless it explicitly returns the final TC action. `engine=xdp` accepts only ingress `pre_forward`/pre-core hooks on explicit interfaces, at most 14 per interface and 32 on the whole host, and uses a separate dispatcher with two banks and the shared `xdp_prog_chain`; after the plugin calls the XDP continue slot the next hook runs, and `XDP_PASS` at the end of the chain goes on into TC. When the interface already has an XDP program the attach is refused; neither a third-party program nor the existing Veer XDP core is replaced. `engine=netfilter` declares a native Netfilter placement with `family/hook/phase/namespace`, and the host holds the `bpf_link`; `family=inet` expands to one link for IPv4 and one for IPv6; which interfaces it concerns is decided by the plugin's program and its private ifindex map, so `interfaces` and the TC `stage/attach` are not accepted
+- `hooks[].interfaces`: an optional list of real Linux interface names. When it is empty or left out, the plugin runs only with the `veer` attachments that forward/egress rules cause anyway; when it is given, the TC runtime attaches the pipeline to these interfaces even without forwarding rules. Without rules the built-in forward/reply core is disabled and the pipeline runs as a pure fast chain of plugins; hooks after the core still run but get `tc_plugin_ctx_v4/tc_plugin_ctx_v6` cleared for the current address family, without a matching rule or flow. Interfaces are never attached all at once; an interface that does not exist puts the plugin into error for this round. Programs are ordered in one global chain, but at runtime a stage mask is made per ifindex and attach direction, so a hook that declares `interfaces` runs only on those
+- `runtime.attachments[].priority`: the ordering priority of a hook the plugin registered. For a TC attachment `stage` is one of `pre_forward/post_lookup/post_apply/pre_reply/post_reply/post_reply_apply` and `chain_slot` is the slot actually written in `tc_prog_chain_v4`; a Netfilter attachment describes its native link with `family/netfilter_hook/phase/namespace` and `filter_handle=bpf_link:priority=...`; `xdp_mode` of an XDP attachment is how it actually runs on that interface: the dispatcher's `driver` or `generic` mode, or `tc` (the hook's `tc_fallback` program runs before the core on an interface without native XDP); the `tc_egress` program of an XDP hook is reported as a separate attachment with `attach: "egress"` and `xdp_mode: "tc"`
+- `hooks[].before/hooks[].after`: ordering constraints by fully qualified `plugin_id/hook_id` within one concrete stage. At reconcile the runtime detects missing targets, references to another stage and cycles, and shows the final order in `runtime.attachments[].order/chain_slot`; this adds no cost per packet
+- `hooks[].packet_metadata[]`: optional bindings of the TC packet metadata ABI v1, with the fields `slot` (`0..15`, local to the object), `namespace` (`owner_plugin/name`), `schema_version`, `max_bytes` (at most 64) and `access=read|read_write`. Only the owner of the namespace may write, and all readers and writers must declare the same schema and length. The host arranges at most 32 namespaces and prevents stale reads across packets with a per-CPU generation for both address families. The resolved bindings also appear in `runtime.attachments[].packet_metadata`
+- `hooks[].flow_cache`: optional, can only be `new_flows`. A TC `pre_forward` hook that declares it sees only packets the flow cache did not take, and no longer turns the cache off for the ingress interface; it cannot be combined with the `accounting` policy or `packet_metadata`, see "Hooks that only see new connections" in [PLUGIN.md](PLUGIN.md). The declaration also appears in `runtime.attachments[].flow_cache`; without it the field is left out in both places
+- A plugin after the core that wants to read the context of the matching rule must declare both shared per-CPU array maps `tc_plugin_ctx_v4` and `tc_plugin_ctx_v6` in its object; the service replaces them with the built-in stable maps and lets the plugin read only the context of the packet's address family
+- Current limits: on one interface and attach direction, at most 8 external hooks per concrete stage, at most 14 for the three forward stages together and also 14 for the three reply stages together, to stay clear of the kernel's limit on the depth of tail calls; at most 32 per stage on the whole host. Going over a limit refuses only the plugin that does not fit, and plugins already running are kept first
+- `forward_rule_plans`: a resource name with a fixed meaning. When an active `lab` / `preview` / `stable` plugin declares it and writes enabled plans, the control plane compiles them into synthetic forward rules with the fields of an ordinary `Rule`. They take part in the effective view of `/api/rules`, the metadata of rule statistics, the distribution to workers and the planning of TC/XDP kernel candidates, but are not written to the real `rules` table. Supported fields are `in_interface/in_ip/in_port/out_interface/out_ip/out_source_ip/out_port/protocol/remark/tag/enabled/transparent/engine_preference`; validation, port conflict detection and the checks of interface and source IP are the same as for rules made by hand. Explicit core rules, sites and port ranges come first, and a plugin plan whose listener conflicts with them is skipped. Plugin forward rules use positive synthetic rule ids of the current distribution, to fit the kernel maps; the id is part of the runtime view and plugins should not store references to it.
+- `egress_nat_plans`: a resource name with a fixed meaning. When an active `lab` / `preview` / `stable` plugin declares it and writes enabled plans, the control plane compiles them into synthetic egress NAT runtime items with negative ids. They take part in workers, statistics metadata, kernel retries and the partial reload of managed networks, but are not written to the real `egress_nats` table. Explicit core egress NAT and the automatic NAT of managed networks come first, and a plugin plan with an overlapping scope/protocol is skipped. `deprecated` plugins do not influence core forwarding. `redirect_mode=prepared_l2` is an explicit advanced mode, only for a TC veth handoff whose peer can be resolved in the host namespace; XDP, an ordinary physical exit and a veth whose peer is in a netns refuse it. When `redirect_mode` is not set and the exit is an Ethernet device without ARP, the TC path sends as with `prepared_l2`, using the exit's own MAC (see 5.2)
+- `dhcpv4_plans`: a resource name with a fixed meaning. When an active plugin writes an enabled plan, the control plane compiles it into a synthetic DHCPv4 listener of a managed network with a negative id, which uses the existing DHCP Discover/Offer/Request/Ack service but only serves a LAN bridge that already exists: it does not create the bridge, manage the gateway address or create egress NAT. Supported fields are `bridge/ipv4_cidr/gateway/pool_start/pool_end/dns_servers/reservations/remark/enabled`; `dns_servers` accepts only IPv4 addresses, at most 8 after removing duplicates, sent as DHCPv4 option 6. Each item of `reservations` has `mac_address/ipv4_address/remark`; MAC and IP must be unique within a plan, and the address must be in the subnet and must not be the gateway, network or broadcast address. Explicit managed networks come first; when a bridge is already served by one or by another plugin's plan, later plans are skipped
+- `ipv6_assignment_plans`: a resource name with a fixed meaning. When an active plugin writes an enabled plan, the control plane compiles it into a synthetic IPv6 assignment with a negative id, which uses the existing IPv6 routing, gateway address, RA and DHCPv6 runtime but is not written to the real `ipv6_assignments` table. Supported fields are `parent_interface/target_interface/parent_prefix/assigned_prefix/assigned_prefix_length/subnet_index/upstream_routed/configure_gateway/reject_unassigned/dns_servers/remark/enabled`; `assigned_prefix` can be given directly, or the subnet chosen with `parent_prefix`, `assigned_prefix_length` and `subnet_index`. `dns_servers` accepts only global IPv6 unicast addresses that can be handed out, at most 8 after removing duplicates, sent in RA RDNSS and DHCPv6 Recursive DNS. Explicit IPv6 assignments come first; when the prefix overlaps an existing assignment or a plugin plan compiled earlier, the later plan is skipped
 
-插件控制面数据接口：
+Data endpoints of the plugin control plane:
 
-- `POST /api/plugins/reload`：手动应用插件源目录的当前候选版本，要求插件管理员权限。服务监视源目录，有变化时最迟约 2 秒检查目录内容指纹（无法监视时每 2 秒检查一次），变化只会在 `GET /api/plugins` 的 `hot_reload.update_available` 中标记待更新，不会自动加载候选插件库或改动数据面。手动应用会先复制稳定快照并校验 manifest、插件库、UI 和 eBPF object，再执行 reconcile 和数据面分发；失败返回 `5xx` 并保留上一份已应用快照。`hot_reload.applied_fingerprint*` 和 `detected_fingerprint*` 分别表示运行中版本与源目录候选版本，二者不同即存在待更新。常规文件使用受限 SHA256 内容 hash，超大文件只纳入路径、大小和 mtime 等元数据
-- `GET /api/plugins/<id>/state`：读取外部插件的持久启用状态和当前 catalog 中的插件视图。内置 `veer_core` 不支持该接口
-- `POST|PUT /api/plugins/<id>/state`：设置外部插件启用状态，两个方法语义相同且都要求插件管理员权限。请求体为 `{"enabled":true}` 或 `{"enabled":false}`。禁用会热卸载该插件 runtime surface，停止插件实例和 timer，移除 TC pipeline hook，并停止该插件贡献的 `forward_rule_plans`、`egress_nat_plans`、`dhcpv4_plans` 和 `ipv6_assignment_plans` synthetic runtime；插件自身资源记录会保留，重新启用后继续使用
-- `GET|HEAD /api/plugins/<id>/assets/<path>`：读取已启用插件注册的静态资源；两个方法都只要求普通 Bearer Token
-- `GET /api/plugins/<id>/resources/<resource>`：列出插件注册且允许 `list` 的资源记录，并返回该资源的 `runtime_status`。支持 `limit` 和 `offset` 查询参数，默认 `limit=1000`，最大 `limit=5000`；响应包含 `total/limit/offset/has_more`
-- `GET /api/plugins/<id>/resources/<resource>/<key>`：读取插件注册且允许 `get` 的单条记录
-- `POST /api/plugins/<id>/resources/<resource>`：创建插件注册且允许 `create` 的记录，请求体为 `{"key":"optional","data":{...},"enabled":true}`；未提供 `key` 时由服务生成。成功响应包含记录本身和该资源的 `runtime_status`
-- `PUT /api/plugins/<id>/resources/<resource>/<key>`：更新插件注册且允许 `update` 的记录。成功响应包含记录本身和该资源的 `runtime_status`。资源数据会按 canonical JSON 存储，字段顺序不构成变更；资源注册了 `secret_fields` 时，更新请求中缺省的 secret 字段或值为 `__redacted__` 的 secret 字段会保留旧值，显式传入空字符串才会清空该字段；如果 `data/enabled` 语义不变且当前 runtime status 不是 `error`，该请求是 no-op，不会 bump revision 或重复 runtime apply；如果当前 runtime status 是 `error`，相同 payload 仍会重试 runtime apply
-- `DELETE /api/plugins/<id>/resources/<resource>/<key>`：删除插件注册且允许 `delete` 的记录。成功响应包含 `status=deleted` 和该资源的 `runtime_status`
-- `control_methods`：资源可选字段，只影响本插件控制面的 `resources.*` 权限校验；HTTP/UI 资源 API 和跨插件 `plugins.resources.*` 都只看目标资源的 `methods`。未声明 `control_methods` 时按 `methods` 处理。生产插件可用它把 `status`、`egress_nat_plans` 等派生资源对外和对其他插件设为只读，同时允许自身控制脚本维护。
-- `POST /api/plugins/<id>/actions/<action>`：执行插件注册的动作，请求体为 `{"payload":{...}}`。请求会先按 Action 的 `request_schema` 校验；`runtime_update=runtime_query` 的动作会把通过 `response_schema` 校验的 `onAction` handler JSON 返回值放入响应 `result`，且不写 action runtime status、不触发 core 重分发
-- 插件文件区（`control.files`，feature `control.files.v1`）：插件在 manifest 声明的文件区，数据以原始请求体流式传输，不做 JSON 或 Base64 编码，不进 SQLite。名字为 `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`。
-  - `GET /api/plugins/<id>/files`：列出所有区域，响应 `{plugin_id, bytes, limit_bytes, areas}`；每个区域含 `area/description/max_bytes/max_files/extensions/verified/ui/bytes/files`，文件为 `{area, name, bytes, sha256, updated_at}`
-  - `GET /api/plugins/<id>/files/<area>`：只列出一个区域
-  - `GET|HEAD /api/plugins/<id>/files/<area>/<name>`：下载文件，`Content-Type: application/octet-stream`，头 `X-Veer-File-Sha256` 和 `ETag` 为内容摘要
-  - `PUT /api/plugins/<id>/files/<area>/<name>`：请求体即文件内容，流式写入并计算 SHA-256；可带 `X-Veer-File-Sha256` 让宿主比对。区域声明了 `verify_action` 时，提交前由插件校验，拒绝时返回 `422 {"error": "<插件给的原因>", "code": "plugin_file_rejected"}`，旧文件不变。成功返回文件信息。超出区域大小返回 `413`，个数已满 `409`，超出 `plugins_resource_limits.plugin_file_mb`/`global_file_mb` 配额 `507`，同时上传过多 `429`
-  - `DELETE /api/plugins/<id>/files/<area>/<name>`：删除前同样经过插件校验（插件可以拒绝删除正在使用的文件），成功返回 `{"deleted": true}`
-  - 写入和删除记入插件审计日志（`file.put`/`file.delete`），只读模式下返回 `423`。插件页面经 `VeerPluginHost.files` 使用这些接口，能用的方法由区域的 `ui` 决定
-- 上述资源 CRUD、Action 和文件区接口只要求普通 Bearer Token，并由目标资源的 `methods` 或 Action 注册 surface 决定是否允许；它们不要求 `X-Veer-Plugin-Admin`
-- `GET /api/plugins/<id>/logs?level=<level>&limit=<n>&before_id=<id>`：读取该插件持久化的结构化日志，最新记录优先。`level` 可选 `debug/info/warn/error`，`limit` 为 `1..500`；`before_id` 是正整数游标，用当前页最后一项的 `sequence` 读取更早记录。正常持久化部署中，响应的 `state.entries` 是当前保留记录数，`state.dropped` 是运行时速率限制丢弃量，`state.persistence_dropped` 是异步持久化队列丢弃量。日志字段会递归脱敏，异步批量写入 SQLite，服务重启后仍可查询已提交记录
+- `POST /api/plugins/reload` (local socket only, `veer plugin reload [ID...]`): applies the current candidate version of the plugin source directory by hand. The service watches the source directory and checks the fingerprint of its content within about 2 seconds of a change (every 2 seconds when it cannot watch the directory). A change only marks an update as waiting in `hot_reload.update_available` of `GET /api/plugins`; it never loads candidate plugin libraries or changes the dataplane by itself. Applying first copies a stable snapshot and checks the manifest, the plugin library, the UI and the eBPF objects, then runs reconcile and the dataplane distribution; on failure it returns `5xx` and keeps the snapshot applied before. `hot_reload.applied_fingerprint*` and `detected_fingerprint*` are the running version and the candidate in the source directory; when they differ, an update is waiting. Ordinary files are hashed by content with a bounded SHA256; very large files count only with metadata such as path, size and mtime
+- `GET /api/plugins/<id>/state`: reads the stored enabled state of an external plugin and its view in the current catalog. The built-in `veer_core` does not support this endpoint
+- `POST|PUT /api/plugins/<id>/state`: sets the enabled state of an external plugin; both methods mean the same. The body is `{"enabled":true}` or `{"enabled":false}`. Disabling unloads the plugin's runtime surface while running, stops its instance and timers, removes its TC pipeline hooks, and stops the synthetic runtimes of its `forward_rule_plans`, `egress_nat_plans`, `dhcpv4_plans` and `ipv6_assignment_plans`; the plugin's own resource records are kept and used again once it is enabled
+- `GET|HEAD /api/plugins/<id>/assets/<path>`: reads the static assets an enabled plugin registered; both methods need only the ordinary Bearer token
+- `GET /api/plugins/<id>/resources/<resource>`: lists the records of a resource the plugin registered with `list` allowed, and returns the `runtime_status` of that resource. Supports the query parameters `limit` and `offset`, with `limit=1000` by default and `limit=5000` at most; the response has `total/limit/offset/has_more`
+- `GET /api/plugins/<id>/resources/<resource>/<key>`: reads one record the plugin registered with `get` allowed
+- `POST /api/plugins/<id>/resources/<resource>`: creates a record the plugin registered with `create` allowed; the body is `{"key":"optional","data":{...},"enabled":true}`, and the service makes the `key` when it is not given. A successful response has the record itself and the `runtime_status` of the resource
+- `PUT /api/plugins/<id>/resources/<resource>/<key>`: changes a record the plugin registered with `update` allowed. A successful response has the record itself and the `runtime_status` of the resource. Resource data is stored as canonical JSON, so the order of fields is not a change. When the resource registered `secret_fields`, secret fields that are missing in the update or have the value `__redacted__` keep their old value, and only an explicit empty string clears them. When the meaning of `data/enabled` does not change and the current runtime status is not `error`, the request is a no-op: it neither raises the revision nor runs the runtime apply again; when the current runtime status is `error`, the same payload tries the runtime apply again
+- `DELETE /api/plugins/<id>/resources/<resource>/<key>`: deletes a record the plugin registered with `delete` allowed. A successful response has `status=deleted` and the `runtime_status` of the resource
+- `control_methods`: an optional field of a resource that only affects the permission check of `resources.*` in the plugin's own control plane; the resource API of HTTP/UI and `plugins.resources.*` of other plugins look only at the `methods` of the target resource. Without `control_methods`, `methods` applies. A production plugin can use it to make derived resources such as `status` or `egress_nat_plans` read-only for the outside and for other plugins, while its own control code maintains them.
+- `POST /api/plugins/<id>/actions/<action>`: runs an action the plugin registered; the body is `{"payload":{...}}`. The request is checked against the action's `request_schema` first; an action with `runtime_update=runtime_query` puts the JSON value returned by the `onAction` handler, checked against `response_schema`, into `result` of the response, writes no action runtime status and does not cause the core to distribute again
+- Plugin file areas (`control.files`, feature `control.files.v1`): file areas a plugin declares in its manifest. The data is streamed as the raw body, without JSON or Base64 encoding, and does not go into SQLite. Names match `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`.
+  - `GET /api/plugins/<id>/files`: lists all areas, with the response `{plugin_id, bytes, limit_bytes, areas}`; each area has `area/description/max_bytes/max_files/extensions/verified/ui/bytes/files`, and a file is `{area, name, bytes, sha256, updated_at}`
+  - `GET /api/plugins/<id>/files/<area>`: lists one area only
+  - `GET|HEAD /api/plugins/<id>/files/<area>/<name>`: downloads a file with `Content-Type: application/octet-stream`; the headers `X-Veer-File-Sha256` and `ETag` have the digest of the content
+  - `PUT /api/plugins/<id>/files/<area>/<name>`: the body is the content of the file, which is written as a stream while its SHA-256 is computed; with `X-Veer-File-Sha256` the host compares it. When the area declares a `verify_action`, the plugin checks the file before it is committed; a refusal returns `422 {"error": "<the plugin's reason>", "code": "plugin_file_rejected"}` and the old file stays as it was. On success the file's information is returned. Going over the size of the area returns `413`, a full number of files `409`, going over the quota `plugins_resource_limits.plugin_file_mb`/`global_file_mb` `507`, and too many uploads at once `429`
+  - `DELETE /api/plugins/<id>/files/<area>/<name>`: the plugin checks this too before anything is deleted (it can refuse to delete a file in use); returns `{"deleted": true}` on success
+  - Writes and deletions are recorded in the plugin audit log (`file.put`/`file.delete`) and return `423` in read-only mode. Plugin pages use these endpoints through `VeerPluginHost.files`; the `ui` of the area decides which methods they can use
+- The resource, action and file area endpoints above need only the ordinary Bearer token, and the `methods` of the target resource or the registered surface of the action decide whether a call is allowed; like every route, they take the API Key or a session
+- `GET /api/plugins/<id>/logs?level=<level>&limit=<n>&before_id=<id>`: reads the plugin's stored structured logs, newest first. `level` can be `debug/info/warn/error` and `limit` `1..500`; `before_id` is a positive cursor: use the `sequence` of the last item of a page to read earlier records. In a deployment with working persistence, `state.entries` of the response is the number of records kept, `state.dropped` the number dropped by the runtime rate limit and `state.persistence_dropped` the number dropped by the asynchronous write queue. Log fields are redacted recursively and written to SQLite in asynchronous batches, so records that were committed can still be queried after the service restarts
 
-插件包和运维接口：
+Endpoints for plugin packages and operations:
 
-- `GET /api/plugin-admin/status`：返回 `configured` 和当前请求的 `authorized`，用于 WebUI 校验当前标签页提供的 `X-Veer-Plugin-Admin`。该接口本身只要求普通 Bearer Token
-- 以下固定运维路由由 `plugin_admin_middleware` 整体保护，只接受所列 `POST` 方法：`/api/plugins/reload`，`/api/plugin-packages/stage|apply|apply-batch|rollback|uninstall`，`/api/plugin-repositories/refresh|stage|plan`，以及 `/api/plugin-event-dead-letters/retry|discard`
-- 其余混合读写路由按方法校验：`POST|DELETE /api/plugin-trust`、`POST|DELETE /api/plugin-repositories`、`PUT|DELETE /api/plugin-repository-policies`、`POST /api/plugin-secrets` 和 `POST|PUT /api/plugins/<id>/state` 要求插件管理员权限；这些路由的 `GET` 只要求普通 Bearer Token
-- 包 history/provenance/probation、仓库 catalog/updates、audit、dead-letter 列表和插件 logs 也只要求普通 Bearer Token
+- `GET /api/plugin-admin/status`: returns `exec_enabled` (always `true`) and `remote_install_enabled` (always `false`): plugins are installed on the host only. The `configured` and `authorized` of earlier versions are gone with the plugin administrator token
+- The following fixed operations routes accept only the `POST` method listed: `/api/plugins/reload`, `/api/plugin-packages/stage|apply|apply-batch|rollback|uninstall`, `/api/plugin-repositories/refresh|stage|plan`, and `/api/plugin-event-dead-letters/retry|discard`
+- The other routes mix reads and writes: `POST|DELETE /api/plugin-trust`, `POST|DELETE /api/plugin-repositories`, `PUT|DELETE /api/plugin-repository-policies`, `POST /api/plugin-secrets` and `POST|PUT /api/plugins/<id>/state`; reads and writes take the same API Key or session
+- The history/provenance/probation of packages, the catalog/updates of repositories, the audit, the list of dead letters and plugin logs also need only the ordinary Bearer token
 
-- `POST /api/plugin-packages/stage`：上传由 `veer plugin sign` 生成的单文件 `.veerpkg`，或未签名的 `.tar.gz`，并执行有界解包、manifest/control/UI/object、兼容性、依赖、签名和权限差异预检。请求体是原始包字节，不是 JSON；payload 最大 32 MiB，`.veerpkg` 只允许固定的 `package.tar.gz` 与 `signature.json` 成员。服务端从容器内验证 payload SHA256、Ed25519 签名、signer ID 和公钥，外置的 `X-Veer-Plugin-Signer`、`X-Veer-Plugin-Public-Key`、`X-Veer-Plugin-Signature` 会被拒绝。未知、已撤销或超出授权范围的发布者不会阻止预检，但应用时需要明确批准。成功返回一次性 `stage.id`、候选版本、`signed/trusted/publisher_status`、发布者指纹、权限摘要、新增权限、依赖/冲突和运行时表面；stage 24 小时后过期，预检本身不会替换运行中插件。联合升级时传 `?defer_relationships=true`，仍会执行包、签名、权限、注册 surface 和宿主兼容性校验，但把依赖/冲突的最终判断延迟到批量应用
-- `POST /api/plugin-packages/apply`：应用已预检候选，请求体为 `{"stage_id":"...","approved_privilege_digest":"...","approve_unsigned":false,"approve_publisher":false,"remember_publisher":false}`。允许未签名包的开发策略下，未签名候选必须设置 `approve_unsigned=true`；有效签名但发布者未知、已撤销或超出授权范围时必须设置 `approve_publisher=true`。`remember_publisher=true` 仅适用于首次出现且签名有效的发布者，会在同一安装操作中按当前插件 ID、权限、执行层级和稳定级别创建最小信任范围；应用失败会移除该新建记录。存在新增权限时必须原样回传本次 stage 的 `privilege_digest`。服务会再次校验源版本、候选指纹、签名和权限表面，避免 stage 后被替换
-- `POST /api/plugin-packages/apply-batch`：原子应用 1 至 16 个候选，请求体为 `{"stages":[<apply request>,...]}`。服务拒绝重复插件，统一解析最终 catalog 的版本依赖、冲突、循环和宿主兼容性，再通过持久 batch journal 切换全部目录；整批只执行一次 runtime reconcile 和一次 Worker 分发。运行时、资源 migration 或任一目录切换失败会恢复整批旧版本；重启恢复会依据 journal 阶段整批回滚或完成提交。`defer_relationships` stage 不能通过单包 `/apply` 应用
-- `GET /api/plugin-packages/history?plugin_id=<id>`：读取某插件最多 10 项本地包历史，用于审计和回滚
-- `GET /api/plugin-packages/provenance?plugin_id=<id>`：读取已安装包的来源、仓库 target、channel、TUF metadata version 和 archive SHA256。`status` 为 `trusted/revoked/target_unavailable/repository_unavailable/metadata_unavailable` 之一；该状态用于阻止后续替换并告警，不会自动卸载运行中插件
-- `GET /api/plugin-packages/probations?plugin_id=<id>`：读取候选版本观察状态。`pending=true` 表示插件尚未实际启用；运行后进入 10 分钟观察期。单包候选在隔离宿主重复崩溃或超时/OOM/协议破坏类熔断时回滚到 `previous_history_id`，首次安装没有历史时只自动禁用并保留配置。批量候选包含相同 `group_id`，任一成员触发内部致命故障时，更新成员从受校验 history 整组恢复，新安装成员从 catalog 原子移除；恢复失败会恢复整个候选组并按 1/2/4/8 分钟退避。普通线路、认证和接口错误不会触发自动回滚
-- `GET /api/plugin-packages/probation-groups?group_id=<id>&plugin_id=<id>`：读取批量候选观察组、完整成员、组级恢复次数和最近失败。观察组通过或恢复前，组成员不能被单独安装、回滚或卸载，防止覆盖整组恢复依据
-- `POST /api/plugin-packages/rollback`：准备历史版本回滚，请求体为 `{"plugin_id":"...","history_id":"..."}`。成功返回新的 stage；调用方仍须通过 `/api/plugin-packages/apply` 完成权限确认和应用
-- `POST /api/plugin-packages/uninstall`：卸载插件，请求体为 `{"plugin_id":"...","force":false,"purge_data":false}`。默认保留插件记录和历史；`purge_data=true` 会删除插件资源、状态和 Secret 数据；存在必需依赖者时必须显式 `force=true`
-- `GET /api/plugin-trust`：列出 Ed25519 发布者公钥、`active/revoked` 状态及可选 `scope`。信任用于识别后续包并免去重复的陌生发布者确认，不是安装前置条件。`POST /api/plugin-trust` 用 `{"name":"...","public_key":"base64-or-hex","replaces":"optional-old-key-id","scope":{"plugin_ids":["vendor_*"],"permissions":["plugin.register","ui"],"permissions_restricted":true,"execution_tiers":["control"],"stabilities":["stable","preview"]}}` 添加或原子轮换；范围字段为空表示该维度不限制，`permissions_restricted=true` 可把空权限列表明确限制为零权限，整个 `scope` 省略表示全局发布者。轮换省略 `scope` 时继承旧范围，显式范围只能保持或收窄。`DELETE /api/plugin-trust` 用 `{"id":"..."}` 撤销。撤销记录不会物理删除，后续签名显示为 `publisher_status=revoked` 并要求当前安装明确批准，不会自动卸载已有插件
-- `GET /api/plugin-audit?plugin_id=<id>&limit=<n>&before_id=<id>`：读取持久化插件审计记录，最新记录优先。`limit` 为 `1..500`，使用当前页最后一项的 `id` 作为 `before_id` 向前翻页
-- `GET /api/plugin-event-dead-letters?plugin_id=<optional>&limit=<n>&before_id=<id>`：跨插件读取 durable 事件死信，最新记录优先。`plugin_id` 为空时返回全部插件，`limit` 为 `1..500`，使用当前页最后一项的数字 `id` 作为 `before_id` 向前翻页；返回项包含原始 `delivery_id/topic/payload`、订阅、来源、尝试次数和最近错误
-- `POST /api/plugin-event-dead-letters/retry`：把指定死信恢复为 pending，请求体为 `{"plugin_id":"...","delivery_id":"..."}`。该操作要求插件管理员权限，复用原 delivery 和 payload，不重新发布事件，并写入审计日志
-- `POST /api/plugin-event-dead-letters/discard`：永久删除指定死信，请求体同 retry。该操作要求插件管理员权限并写入审计日志；只允许删除仍为 dead 的 delivery，不能删除 pending 投递
-- `GET /api/plugin-secrets`：读取 Secret AEAD keyring 的可用性、持久化状态、活动 key ID 和 key 数量，不返回密钥材料；`POST /api/plugin-secrets` 在线生成新活动密钥并重新加密所有已声明 Secret 字段。存在未完成资源迁移时轮换会被拒绝
-- `GET /api/plugin-repositories`：列出已固定初始 root 的 TUF 仓库；`POST` 用 `{"id":"...","name":"...","metadata_url":"https://.../metadata/","targets_url":"https://.../targets/","channel":"stable","root":{...}}` 添加；`DELETE` 用 `{"id":"..."}` 删除。添加、删除要求插件管理员权限，URL 必须为 HTTPS，`root` 是原始 TUF root JSON 对象
-- `GET /api/plugin-repositories/catalog?repository_id=<id>`：读取上次验证并缓存的 catalog；`POST /api/plugin-repositories/refresh` 用 `{"repository_id":"..."}` 执行完整 TUF root/timestamp/snapshot/targets 更新
-- `POST /api/plugin-repositories/stage`：用 `{"repository_id":"...","plugin_id":"...","version":"optional","defer_relationships":false}` 从已验证 target 创建单个 stage
-- `POST /api/plugin-repositories/plan`：用 `{"repository_id":"...","plugin_id":"...","version":"optional"}` 回溯求解完整必需依赖闭包并创建最多 16 个 stage。满足全部约束的已安装版本会列入 `reused`；最终仍需把返回 stages 的权限摘要交给 `/api/plugin-packages/apply-batch` 原子应用
-- `GET /api/plugin-repository-policies`：列出每插件仓库策略；`PUT` 用 `{"plugin_id":"...","repository_id":"...","channel":"stable","pinned_version":"optional-exact-semver","hold":false}` 创建或替换，`DELETE` 用 `{"plugin_id":"..."}` 清除。pin 和 hold 同时约束根插件与依赖求解；写操作要求插件管理员权限。有策略引用时对应仓库不能删除
-- `GET /api/plugin-repositories/updates`：基于已验证的缓存 catalog 返回已安装插件的 `current_version/available_version/status/policy/provenance` 和 `execution_tier`。`status` 包括 `current/update_available/held/pinned/revoked/unavailable/metadata_unavailable`；该接口不联网、不下载且不自动应用
-- `plugins_enabled=true` 且 `plugins_remote_install_enabled=true` 时宿主每 `plugins_repository_refresh_minutes` 分钟在独立后台循环刷新所有 TUF 仓库，默认 360、范围 15 至 10080。刷新只更新 metadata/catalog/撤销状态，不创建 stage；任一开关关闭时不刷新
-- 包管理全局数量和磁盘配额由 `plugins_max_installed`、`plugins_max_staged`、`plugins_storage_limit_mb` 控制。超限前会清理最旧且未被 probation 引用的历史；仍不足时写接口返回冲突/参数错误，不影响运行中的插件
+- `POST /api/plugin-packages/stage`: uploads a single-file `.veerpkg` made by `veer plugin sign`, or an unsigned `.tar.gz`, and runs the preflight: bounded unpacking, manifest/control/UI/objects, compatibility, dependencies, signature and the difference in permissions. The body is the raw bytes of the package, not JSON; the payload is at most 32 MiB, and a `.veerpkg` may contain only the fixed members `package.tar.gz` and `signature.json`. The server checks the payload's SHA256, the Ed25519 signature, the signer ID and the public key from inside the container; the external headers `X-Veer-Plugin-Signer`, `X-Veer-Plugin-Public-Key` and `X-Veer-Plugin-Signature` are refused. A publisher that is unknown, revoked or outside its granted scope does not stop the preflight, but applying then needs an explicit approval. On success it returns a one-time `stage.id`, the candidate version, `signed/trusted/publisher_status`, the publisher's fingerprint, the summary of permissions, added permissions, dependencies/conflicts and the runtime surface; a stage expires after 24 hours, and the preflight itself does not replace a running plugin. For a joint upgrade pass `?defer_relationships=true`: the package, signature, permissions, registered surface and host compatibility are still checked, but the final decision on dependencies/conflicts is left to the batch apply
+- `POST /api/plugin-packages/apply`: applies a staged candidate; the body is `{"stage_id":"...","approved_privilege_digest":"...","approve_unsigned":false,"approve_publisher":false,"remember_publisher":false}`. Under a development policy that allows unsigned packages, an unsigned candidate needs `approve_unsigned=true`; a valid signature whose publisher is unknown, revoked or outside its granted scope needs `approve_publisher=true`. `remember_publisher=true` is only for a publisher seen for the first time with a valid signature; the same installation then creates the smallest trust scope from the current plugin ID, permissions, execution tier and stability, and the new record is removed if applying fails. When there are added permissions, the `privilege_digest` of this stage must be sent back unchanged. The service checks the source version, the candidate's fingerprint, the signature and the permission surface again, so that nothing can be replaced after the stage
+- `POST /api/plugin-packages/apply-batch`: applies 1 to 16 candidates atomically; the body is `{"stages":[<apply request>,...]}`. The service refuses duplicate plugins, resolves version dependencies, conflicts, cycles and host compatibility of the final catalog as a whole, and then switches all directories through a persistent batch journal; the whole batch runs one runtime reconcile and one worker distribution. When the runtime, a resource migration or the switch of any directory fails, all old versions of the batch are restored; recovery after a restart rolls the whole batch back or finishes the commit, depending on the phase in the journal. A stage with `defer_relationships` cannot be applied with the single `/apply`
+- `GET /api/plugin-packages/history?plugin_id=<id>`: reads up to 10 entries of a plugin's local package history, for auditing and rollback
+- `GET /api/plugin-packages/provenance?plugin_id=<id>`: reads the origin, repository target, channel, TUF metadata version and archive SHA256 of the installed package. `status` is one of `trusted/revoked/target_unavailable/repository_unavailable/metadata_unavailable`; it is used to block later replacements and to warn, and never uninstalls a running plugin
+- `GET /api/plugin-packages/probations?plugin_id=<id>`: reads the probation state of candidate versions. `pending=true` means that the plugin has not actually been enabled yet; once it runs, an observation period of 10 minutes begins. When a single candidate crashes the isolated host repeatedly or trips the breaker with timeouts, OOM or protocol violations, it is rolled back to `previous_history_id`; a first installation without history is only disabled, with its configuration kept. Batch candidates have the same `group_id`: when any member has an internal fatal fault, updated members are restored as a group from the verified history and newly installed members are removed from the catalog atomically; when the restoration fails, the whole candidate group is restored and tried again with a backoff of 1/2/4/8 minutes. Ordinary line, authentication and interface errors do not cause an automatic rollback
+- `GET /api/plugin-packages/probation-groups?group_id=<id>&plugin_id=<id>`: reads the probation group of batch candidates with all its members, the number of group restorations and the latest failure. Until the group has passed or been restored, its members cannot be installed, rolled back or uninstalled one by one, so that the basis for restoring the whole group is not overwritten
+- `POST /api/plugin-packages/rollback`: prepares a rollback to a historical version; the body is `{"plugin_id":"...","history_id":"..."}`. On success it returns a new stage; the caller still has to confirm the permissions and apply it through `/api/plugin-packages/apply`
+- `POST /api/plugin-packages/uninstall`: uninstalls a plugin; the body is `{"plugin_id":"...","force":false,"purge_data":false}`. The plugin's records and history are kept by default; `purge_data=true` deletes its resources, state and secrets; when other plugins require it, `force=true` is needed explicitly
+- `GET /api/plugin-trust`: lists the Ed25519 public keys of publishers, their `active/revoked` state and optional `scope`. Trust serves to recognize later packages and to spare the repeated confirmation of an unknown publisher; it is not a precondition for installing. `POST /api/plugin-trust` adds or atomically rotates a key with `{"name":"...","public_key":"base64-or-hex","replaces":"optional-old-key-id","scope":{"plugin_ids":["vendor_*"],"permissions":["plugin.register","ui"],"permissions_restricted":true,"execution_tiers":["control"],"stabilities":["stable","preview"]}}`. An empty scope field means no limit in that dimension, `permissions_restricted=true` can turn an empty permission list into an explicit limit to no permissions, and leaving out `scope` entirely means a global publisher. A rotation without `scope` inherits the old scope, and an explicit one may only keep or narrow it. `DELETE /api/plugin-trust` revokes with `{"id":"..."}`. Revoked records are not physically deleted; later signatures show `publisher_status=revoked` and need an explicit approval for that installation, and existing plugins are not uninstalled
+- `GET /api/plugin-audit?plugin_id=<id>&limit=<n>&before_id=<id>`: reads the stored plugin audit records, newest first. `limit` is `1..500`; use the `id` of the last item of a page as `before_id` to go back
+- `GET /api/plugin-event-dead-letters?plugin_id=<optional>&limit=<n>&before_id=<id>`: reads the dead letters of durable events across plugins, newest first. An empty `plugin_id` returns all plugins, `limit` is `1..500`, and the numeric `id` of the last item of a page is the `before_id` for going back; the items have the original `delivery_id/topic/payload`, the subscription, the source, the number of attempts and the latest error
+- `POST /api/plugin-event-dead-letters/retry`: puts a dead letter back to pending; the body is `{"plugin_id":"...","delivery_id":"..."}`. It uses the original delivery and payload again without publishing the event anew, and is recorded in the audit log
+- `POST /api/plugin-event-dead-letters/discard`: deletes a dead letter for good; the body is the same as for retry. It is recorded in the audit log; only a delivery that is still dead can be deleted, never a pending one
+- `GET /api/plugin-secrets`: reads whether the AEAD keyring for secrets is available and persistent, the ID of the active key and the number of keys, without any key material; `POST /api/plugin-secrets` makes a new active key while running and encrypts all declared secret fields again. The rotation is refused while a resource migration is unfinished
+- `GET /api/plugin-repositories`: lists the TUF repositories whose initial root has been pinned; `POST` adds one with `{"id":"...","name":"...","metadata_url":"https://.../metadata/","targets_url":"https://.../targets/","channel":"stable","root":{...}}`; `DELETE` removes one with `{"id":"..."}`. The URLs must be HTTPS, and `root` is the original TUF root JSON object
+- `GET /api/plugin-repositories/catalog?repository_id=<id>`: reads the catalog verified and cached last; `POST /api/plugin-repositories/refresh` with `{"repository_id":"..."}` runs the complete TUF root/timestamp/snapshot/targets update
+- `POST /api/plugin-repositories/stage`: creates a single stage from a verified target with `{"repository_id":"...","plugin_id":"...","version":"optional","defer_relationships":false}`
+- `POST /api/plugin-repositories/plan`: with `{"repository_id":"...","plugin_id":"...","version":"optional"}` it solves the complete closure of required dependencies with backtracking and creates up to 16 stages. Installed versions that meet all constraints are listed in `reused`; the permission digests of the returned stages still have to be given to `/api/plugin-packages/apply-batch` for an atomic apply
+- `GET /api/plugin-repository-policies`: lists the repository policy of each plugin; `PUT` creates or replaces one with `{"plugin_id":"...","repository_id":"...","channel":"stable","pinned_version":"optional-exact-semver","hold":false}`, and `DELETE` clears one with `{"plugin_id":"..."}`. pin and hold constrain the root plugin and the dependency solver alike. A repository that a policy refers to cannot be deleted
+- `GET /api/plugin-repositories/updates`: returns, from the verified cached catalog, `current_version/available_version/status/policy/provenance` and `execution_tier` of the installed plugins. `status` is one of `current/update_available/held/pinned/revoked/unavailable/metadata_unavailable`; the endpoint does not use the network, download or apply anything
+- With `plugins_enabled=true` the host refreshes all TUF repositories every `plugins_repository_refresh_minutes` minutes in a separate background loop, 360 by default, with a range of 15 to 10080. A refresh updates only the metadata, catalog and revocation state and creates no stage; with plugins off there is no refresh
+- The global number and disk quota of package management are set by `plugins_max_installed`, `plugins_max_staged` and `plugins_storage_limit_mb` in the host's configuration. Before a limit is exceeded, the oldest history that no probation refers to is cleaned up; when that is not enough, the write endpoints return a conflict or parameter error, and running plugins are not affected
 
-资源和动作都必须先由插件注册。资源数据以 canonical JSON 存储在 SQLite，`max_record_bytes` 按 canonical 后的存储大小计算，`secret_fields` 会在 API 返回时脱敏，并在 HTTP update 时支持“保留脱敏旧值”的表单语义；`runtime_update=manual` 只标记 pending，`plugin_reconcile` 触发插件运行时重算，`runtime_apply` 调用宿主数据面实现的运行时更新接口。动作还可声明 `runtime_query`，用于不落 action runtime status 的瞬时结果，返回 JSON 上限为 64 KiB；它不会额外限制插件原有权限，插件仍应自行保证查询动作无副作用。运行时更新失败会写入 `runtime_status.status=error` 和 `last_error`，不会让插件 UI 直接拿到 Web Token。资源写接口会先提交 SQLite；如果随后的运行时应用失败，响应会使用 `5xx` 并返回已落库记录、`error`、`runtime_error` 和 `runtime_status`，调用方应按“配置已保存但运行时未生效”处理，避免盲目重试创建导致 key 冲突。动作执行失败同样返回 `5xx`、`error`、`runtime_error` 和 `runtime_status`，用于插件 UI 展示具体失败状态。
+Resources and actions must be registered by the plugin first. Resource data is stored in SQLite as canonical JSON, `max_record_bytes` counts the stored canonical size, and `secret_fields` are redacted when the API returns them and support the form semantics of "keep the redacted old value" in HTTP updates. `runtime_update=manual` only marks the resource as pending, `plugin_reconcile` has the plugin runtime compute again, and `runtime_apply` calls the runtime update interface implemented by the host's dataplane. An action can also declare `runtime_query`, for transient results that write no action runtime status, with a returned JSON of at most 64 KiB; it does not restrict the plugin's permissions, so the plugin itself has to make sure that a query action has no side effects. A failed runtime update writes `runtime_status.status=error` and `last_error`, and the plugin UI never gets the web token itself. The write endpoints of resources commit to SQLite first; when the runtime apply that follows fails, the response is `5xx` with the stored record, `error`, `runtime_error` and `runtime_status`. Callers should treat this as "the configuration is saved but not in effect" and not blindly repeat a create, which would end in a key conflict. A failed action likewise returns `5xx`, `error`, `runtime_error` and `runtime_status`, so that the plugin UI can show the failure.
 
-插件控制面默认只能访问本插件资源。每个插件在 worker 进程中持有一个实例，实例状态在 `onReconcile/onResourceApply/onAction/onTimer` 等 handler 之间保留；同一插件主控制事件串行执行，避免并发改写 KV、netlink 或 runtime status。`onEBPFStateMigrate` 也在主实例串行执行，但进入独立 `dataplane_migration` phase，仅允许本插件 `ebpf.map_read/map_write`、日志和只读 Host 信息。声明 `control.permissions=["worker"]` 后，可用 `worker.call(name, handler, payload)` 同步调用一个 handler，或用 `worker.dispatch(name, handler, payload)` 把长任务异步投递到该插件的另一个实例；它们只在控制面执行，不进入 TC/XDP 包热路径。声明 `control.permissions=["resource"]` 后，可用 `resources.set(resourceID, key, data, enabled, apply)` 和 `resources.delete(resourceID, key, apply)` 写入/删除本插件已注册资源；本插件资源访问会校验 `control_methods`（未声明则按 `methods` 处理），写入/删除会更新该资源的 `runtime_status`，`apply=true` 时会按该资源的 `runtime_update` 立即应用。声明 `control.permissions=["plugin.resource"]` 后，还必须在 `control.resource_access` 中逐项声明允许访问的目标插件、资源和方法，才可使用 `plugins.resources.get(pluginID, resourceID, key)`、`plugins.resources.list(pluginID, resourceID, options)`、`plugins.resources.set(pluginID, resourceID, key, data, enabled, apply)` 和 `plugins.resources.delete(pluginID, resourceID, key, apply)` 读取、写入或删除其他插件已注册资源；跨插件访问仍会校验目标资源的公开 `methods`、`max_records` 和 `max_record_bytes`，不会因为目标资源声明了 `control_methods` 而获得额外写权限。`resources.list(resourceID, options)`、`plugins.resources.list(..., options)` 和 `kv.list(options)` 的 `options` 支持 `{limit, offset}`，默认 `limit=1000`，最大 `limit=5000`；需要全量处理大量记录时应按页循环读取。`get/list` 返回的记录结构和本插件 `resources.get/list` 一致，且跨插件目标资源必须在 `methods` 中允许对应操作；跨插件 `get/list/set` 的返回值会按目标资源 `secret_fields` 脱敏，不会把目标插件密钥原文返回给调用方；`set` 是 upsert，调用方白名单和目标资源 `methods` 都必须同时允许 `create` 与 `update`；`delete` 要求目标资源 `methods` 允许 `delete`。`plugins.services.list/resolve/call` 在这些白名单之上提供带版本的服务发现和动作调用，只返回已授权端点；服务发现本身不会产生新的权限。`apply=true` 时，会按目标资源的 `runtime_update` 使用和 HTTP API 一致的应用流程并更新目标资源的 `runtime_status`；运行时失败会写入目标资源 `runtime_status.status=error` 和 `last_error`。`apply=false` 时，相同 `data/enabled` 的 set 和缺失 key 的 delete 是 no-op，不会重复 bump record revision 或 runtime status。未声明对应权限或白名单时调用会被拒绝。声明 `crypto` 后可使用 `crypto.md5()`、`crypto.randomBytes()` 和 `crypto.sha256File(relativePath)`；`sha256File` 只能读取本插件目录内文件，适合插件校验自己随附的文件。声明 `blob` 后可使用私有、原子、受配额且纳入 backup/restore 的二进制对象存储；它不跨插件共享，也不替代加密 Secret。声明 `net.admin` 后可使用 `net.link.ensureVeth/ensureBridge/setMaster/clearMaster/delete/setUp/setMTU/getOffloads/setOffloads`、`net.addr.replace/delete`、`net.route.replace/delete`、`net.neigh.list` 和 `net.bridge.fdb.list` 管理或读取受控 Linux 网络状态；后两项分别要求 `neigh.read` 与 `bridge.fdb.read`，只返回显式接口下的有界快照。声明 `net.namespace/net.tuntap` 后可经主进程管理命名 namespace 与 TUN/TAP，但不会获得 `setns`、`/dev/net/tun` 或 FD。非 Linux 平台会返回不支持错误。每个插件最多保留 64 个命名 timer 和 16 个命名 worker，超限时本批 timer 更新或 worker 启动会被拒绝。
+The plugin control plane can access only the plugin's own resources by default. Each plugin has one instance in the worker process, whose state is kept between handlers such as `onReconcile/onResourceApply/onAction/onTimer`; the main control events of one plugin run one after another, so KV, netlink and the runtime status are never changed concurrently. `onEBPFStateMigrate` runs in the main instance in the same order, but in a separate `dataplane_migration` phase that allows only `ebpf.map_read/map_write` of this plugin, logs and read-only host information. With `control.permissions=["worker"]` declared, `worker.call(name, handler, payload)` calls a handler synchronously, and `worker.dispatch(name, handler, payload)` hands a long task to another instance of this plugin asynchronously; both run in the control plane only and never enter the hot TC/XDP packet path. With `control.permissions=["resource"]` declared, `resources.set(resourceID, key, data, enabled, apply)` and `resources.delete(resourceID, key, apply)` write and delete resources this plugin registered; access to its own resources is checked against `control_methods` (or `methods` when not declared), a write or deletion updates the `runtime_status` of the resource, and `apply=true` applies at once according to the resource's `runtime_update`. With `control.permissions=["plugin.resource"]` declared, the target plugins, resources and methods that may be accessed must also be listed in `control.resource_access`; then `plugins.resources.get(pluginID, resourceID, key)`, `plugins.resources.list(pluginID, resourceID, options)`, `plugins.resources.set(pluginID, resourceID, key, data, enabled, apply)` and `plugins.resources.delete(pluginID, resourceID, key, apply)` read, write and delete resources other plugins registered. Access across plugins is still checked against the target resource's public `methods`, `max_records` and `max_record_bytes`, and the target's `control_methods` gives no additional write permission. The `options` of `resources.list(resourceID, options)`, `plugins.resources.list(..., options)` and `kv.list(options)` support `{limit, offset}`, with `limit=1000` by default and `limit=5000` at most; read page by page to process many records. The records returned by `get/list` have the same structure as those of the plugin's own `resources.get/list`, and the target resource must allow the operation in `methods`; the values returned by `get/list/set` across plugins are redacted by the target resource's `secret_fields`, so the caller never gets the target plugin's secrets. `set` is an upsert, so both the caller's allow list and the target resource's `methods` must allow `create` and `update`; `delete` needs `delete` in the target's `methods`. On top of these lists, `plugins.services.list/resolve/call` offers versioned service discovery and action calls and returns only endpoints that are granted; service discovery itself creates no new permission. With `apply=true` the target resource's `runtime_update` is used with the same process as in the HTTP API and the target's `runtime_status` is updated; a runtime failure writes `runtime_status.status=error` and `last_error` of the target resource. With `apply=false`, a set with the same `data/enabled` and a delete of a missing key are no-ops that raise neither the record revision nor the runtime status. Calls without the permission or the entry in the allow list are refused. With `crypto` declared, `crypto.md5()`, `crypto.randomBytes()` and `crypto.sha256File(relativePath)` can be used; `sha256File` reads only files in the plugin's directory and suits plugins that check the files they ship. With `blob` declared, a private, atomic store for binary objects is available, with quotas and included in backup/restore; it is not shared across plugins and does not replace the encrypted secrets. With `net.admin` declared, `net.link.ensureVeth/ensureBridge/setMaster/clearMaster/delete/setUp/setMTU/getOffloads/setOffloads`, `net.addr.replace/delete`, `net.route.replace/delete`, `net.neigh.list` and `net.bridge.fdb.list` manage or read controlled Linux network state; the last two need `neigh.read` and `bridge.fdb.read` and return only bounded snapshots of explicit interfaces. With `net.namespace/net.tuntap` declared, named namespaces and TUN/TAP can be managed through the main process, without getting `setns`, `/dev/net/tun` or an FD. Platforms other than Linux return an unsupported error. Each plugin keeps at most 64 named timers and 16 named workers; beyond that the timer updates of this batch or the start of the worker are refused.
 
-事件 API 使用 `event` 权限；订阅必须同时有 `worker`。自定义发布 topic 被固定为 `plugin.<本插件 ID>.*`。跨插件订阅还必须声明 `plugin.event` 和 `control.event_access=[{"plugin":"source","topic_prefixes":["plugin.source.topic"]}]`，运行时同时校验来源插件与 topic 前缀。`events.publish()` 返回 `{matched,enqueued,persisted,deferred,dropped,rejected}`；投递异步执行，`enqueued/persisted` 不等于 handler 已完成。订阅默认是进程内 `volatile`；设置 `delivery="durable"` 后会先写 SQLite，失败按 `retry_delay_ms` 指数退避，达到 `max_attempts` 后转为死信。插件只能管理自己的死信且不能丢弃 pending；管理员接口可跨插件查询、重试和确认丢弃并记录审计。系统事件包括 `net.link`、`net.addr`、`net.neigh`、`net.route`、`resource.changed` 和 `plugin.lifecycle`。网络事件复用 `net.admin + net_access(link.read)` 过滤；多路径路由要求所有相关接口均被授权。
+The event API uses the `event` permission; a subscription also needs `worker`. The topics a plugin publishes itself are fixed to `plugin.<own plugin ID>.*`. Subscribing to another plugin also needs `plugin.event` and `control.event_access=[{"plugin":"source","topic_prefixes":["plugin.source.topic"]}]`; the runtime checks both the source plugin and the topic prefix. `events.publish()` returns `{matched,enqueued,persisted,deferred,dropped,rejected}`; deliveries run asynchronously, and `enqueued/persisted` does not mean that the handler has finished. A subscription is `volatile`, inside the process, by default; with `delivery="durable"` events are written to SQLite first, failures back off exponentially from `retry_delay_ms`, and after `max_attempts` the delivery becomes a dead letter. A plugin can manage only its own dead letters and cannot discard pending ones; the administrator endpoints can query, retry and discard (with a confirmation) across plugins and record it in the audit. System events include `net.link`, `net.addr`, `net.neigh`, `net.route`, `resource.changed` and `plugin.lifecycle`. Network events are filtered by `net.admin + net_access(link.read)`; a multipath route needs all interfaces concerned to be granted.
 
-`net.admin`、`net.l2`、`net.tcp`、`net.udp`、`net.icmp`、`net.http`、`net.dns` 和 `net.tuntap` 都是两段式权限。声明后，manifest 必须同时提供 `control.net_access`；每个条目包含 `interfaces` 和 `operations`。`interfaces` 支持精确接口名或 `*` 通配模式，`operations` 只允许 `addr.write`、`bridge.fdb.read`、`dns`、`http`、`icmp`、`l2`、`link.create`、`link.delete`、`link.master`、`link.offload`、`link.read`、`link.state`、`neigh.read`、`neigh.write`、`qdisc.read`、`qdisc.write`、`route.write`、`rule.write`、`tcp`、`tuntap`、`udp`。`http/dns/icmp/l2/tcp/udp/tuntap` 操作分别要求对应总权限，其它操作要求 `net.admin`。`net.namespace` 或 `net.tuntap` 还要求 `control.namespace_access`；空 namespace 规范化为 `host`，命名 namespace 最长 63 字节。运行时传入 host API 的接口名同样会被校验：最长 15 字节，且不能包含 `/`、`\` 或空白字符。`net.neigh.list()` 与 `net.bridge.fdb.list()` 都要求显式接口名，默认返回 1024 条、最大 4096 条，并用 `truncated` 标记截断；前者可用 `family=all/ipv4/ipv6`。`net.link.list()` 会过滤为当前插件拥有 `link.read` 的接口，避免插件借枚举接口绕过白名单。`net.link.getOffloads()` 读取 `rx/tx/sg/tso/ufo/gso/gro/lro` 当前状态并要求 `link.read`；`net.link.setOffloads()` 只允许调整这些特性，并要求目标接口声明 `link.offload`。单路径 `net.route.replace/delete` 必须传入 `dev`；多路径请求改用 1 至 64 个 `nexthops`，每项包含 `dev`、可选 `gateway`、`weight=1..256` 和 `onlink`，且不能再同时传顶层 `dev/gateway`。运行时会对每个下一跳逐项匹配 `route.write` 白名单，并按目标、路由表和 metric 对 FIB 槽位加互斥租约。对应宿主 feature 为 `control.net_multipath.v1`。生产插件应优先授权自己创建的 `veer*`、`wan*`、`br*` 等接口；如果需要操作 `eth*`、`vmbr*` 等物理或宿主接口，必须在 manifest 中显式声明。
+`net.admin`, `net.l2`, `net.tcp`, `net.udp`, `net.icmp`, `net.http`, `net.dns` and `net.tuntap` are permissions in two parts. When one is declared, the manifest must also provide `control.net_access`, whose entries have `interfaces` and `operations`. `interfaces` supports exact interface names or `*` patterns, and `operations` allows only `addr.write`, `bridge.fdb.read`, `dns`, `http`, `icmp`, `l2`, `link.create`, `link.delete`, `link.master`, `link.offload`, `link.read`, `link.state`, `neigh.read`, `neigh.write`, `qdisc.read`, `qdisc.write`, `route.write`, `rule.write`, `tcp`, `tuntap` and `udp`. The operations `http/dns/icmp/l2/tcp/udp/tuntap` need the permission of the same name, and the others need `net.admin`. `net.namespace` and `net.tuntap` also need `control.namespace_access`; an empty namespace is normalized to `host`, and a named one has at most 63 bytes. Interface names passed to the host API at runtime are checked too: at most 15 bytes, without `/`, `\` or whitespace. Both `net.neigh.list()` and `net.bridge.fdb.list()` need an explicit interface name, return 1024 entries by default and 4096 at most, and mark a cut with `truncated`; the former takes `family=all/ipv4/ipv6`. `net.link.list()` is filtered to the interfaces for which the plugin has `link.read`, so that listing interfaces cannot be used to get around the allow list. `net.link.getOffloads()` reads the current state of `rx/tx/sg/tso/ufo/gso/gro/lro` and needs `link.read`; `net.link.setOffloads()` can change only these features and needs `link.offload` for the target interface. A single-path `net.route.replace/delete` must pass `dev`; a multipath request uses 1 to 64 `nexthops` instead, each with `dev`, an optional `gateway`, `weight=1..256` and `onlink`, and cannot also pass a top-level `dev/gateway`. At runtime every next hop is matched against the `route.write` allow list, and the FIB slot gets an exclusive lease by destination, routing table and metric. The host feature is `control.net_multipath.v1`. Production plugins should preferably be granted interfaces they create themselves, such as `veer*`, `wan*` or `br*`; to work on physical or host interfaces such as `eth*` or `vmbr*`, these must be declared explicitly in the manifest.
 
-`net_access` 条目可选的 `remote_hosts`、`remote_cidrs`、`remote_ports` 分别限制目标域名、解析后的 IP 和端口；字段未填写时不限制对应维度，填写后必须匹配。`remote_hosts` 仅支持精确域名、`*` 或最左侧 `*.example.com`，原始 TCP/UDP/ICMP API 因只接受 IP 而禁止配置该字段。HTTP 目标、DNS resolver、持久 socket 建连/接收/热更新和 UDP 回包都会执行 endpoint 检查，无法规范化的 endpoint 按拒绝处理。`net.http.request` 支持受限 HTTP/HTTPS、同源重定向、TLS 1.2+、私有 CA 与 mTLS；使用自定义 resolver 时还必须独立声明 `net.dns`、`operations:["dns"]` 及 resolver endpoint 范围。`net.dns.lookup` 支持 `A/AAAA/IP/TXT/MX/SRV/CNAME/PTR` 和 UDP/TCP resolver。对应 feature 为 `control.http_client.v1`、`control.dns_client.v1`。
+The optional `remote_hosts`, `remote_cidrs` and `remote_ports` of a `net_access` entry limit the target domain names, the resolved IPs and the ports; a field that is not given does not limit its dimension, and one that is given must match. `remote_hosts` supports only exact domain names, `*`, or `*.example.com` with the wildcard at the far left; the raw TCP/UDP/ICMP APIs accept only IPs, so this field may not be configured for them. The endpoint is checked for HTTP targets, DNS resolvers, connecting/receiving/hot updates of persistent sockets and UDP replies, and an endpoint that cannot be normalized is refused. `net.http.request` supports bounded HTTP/HTTPS, redirects within the same origin, TLS 1.2+, private CAs and mTLS; with a custom resolver, `net.dns`, `operations:["dns"]` and the range of resolver endpoints must be declared separately. `net.dns.lookup` supports `A/AAAA/IP/TXT/MX/SRV/CNAME/PTR` and UDP/TCP resolvers. The features are `control.http_client.v1` and `control.dns_client.v1`.
 
-持久 socket 可用 `net.socket.watch({handle,worker,handler,max_bytes})` 切换到事件驱动读取；宿主向 `ctx.socket` 投递 `data/accept/eof/error`，同一 socket 等前一 handler 返回后再读取下一批。watch 状态随事务式热升级转移，被 watch 的句柄拒绝手工 `read/accept`，调用 `unwatch` 后恢复拉取模式。UDP 未授权来源和 TCP 未授权 accepted child 只被丢弃，不关闭父监听口。该接口要求 `worker` 与对应 `net.tcp/net.udp` 权限，对应 feature 为 `control.socket_events.v1`。
+A persistent socket can be switched to event-driven reading with `net.socket.watch({handle,worker,handler,max_bytes})`: the host delivers `data/accept/eof/error` to `ctx.socket`, and reads the next batch of a socket only after the previous handler has returned. The watch state moves along in a transactional hot update; a watched handle refuses `read/accept` by hand, and `unwatch` brings the pull mode back. UDP sources and accepted TCP children that are not granted are just dropped, without closing the parent listener. The interface needs `worker` and the matching `net.tcp/net.udp` permission; the feature is `control.socket_events.v1`.
 
-`net.namespace.get/list/ensure/delete/release/owned` 与 `net.tuntap.ensure/close/read/write/list/owned` 仅由 Linux 父进程执行。已有但不属于插件的白名单 namespace 可以读取和使用，不能删除；插件创建的 namespace 和设备会写入 identity-aware ownership。`net.link/addr/route/rule/neigh` 以及 `net.l2/udp/socket/http/dns` 请求可用 `namespace` 指定命名空间，并同时受 `net.namespace`、`namespace_access` 和原有接口权限约束。禁用、卸载或崩溃恢复时先按 namespace identity 恢复内部网络资源，再关闭 TUN/TAP 和删除插件自建 namespace；同名 namespace 被替换时不会误清理新对象。`net.tuntap.read` 单次最多 65535 字节、最长等待 15 秒，`write` 接受单包十六进制数据；两者是控制面接口，不应承担高速逐包转发。对应 feature 为 `control.netns_provider.v1`、`control.netns_scoped.v1` 和 `control.tuntap_provider.v1`。
+`net.namespace.get/list/ensure/delete/release/owned` and `net.tuntap.ensure/close/read/write/list/owned` are run only by the Linux parent process. An existing namespace in the allow list that does not belong to the plugin can be read and used but not deleted; namespaces and devices the plugin creates are recorded with an identity-aware ownership. Requests of `net.link/addr/route/rule/neigh` and `net.l2/udp/socket/http/dns` can name a namespace with `namespace`, and are then bound by `net.namespace`, `namespace_access` and the original interface permissions. When a plugin is disabled, uninstalled or recovered after a crash, the network resources inside are restored first by namespace identity, then TUN/TAP is closed and the namespaces the plugin made are deleted; when a namespace of the same name has been replaced, the new object is not cleaned up by mistake. `net.tuntap.read` reads at most 65535 bytes and waits at most 15 seconds, and `write` takes one packet as hexadecimal data; both are control plane interfaces and should not carry fast forwarding packet by packet. The features are `control.netns_provider.v1`, `control.netns_scoped.v1` and `control.tuntap_provider.v1`.
 
-所有 netlink 写操作都受宿主资源租约保护。创建的 link 由插件持有；已有接口的 master、状态、MTU、ARP、promiscuous、offload、GSO、地址和路由按属性记录首次修改前状态。插件失活时自动恢复，恢复失败保留租约重试，跨 Linux boot 或接口 identity 改变时不会把旧状态写入新设备。`net.lease.list()` 返回本插件的 `{type,key,metadata,created_at,updated_at}`；`net.lease.restore(type,key)` 恢复并释放单个租约。`net.link.delete()` 仅能删除当前插件创建并持有的 link。
+All netlink writes are protected by the host's resource leases. A link that was created is held by the plugin; for an existing interface the master, state, MTU, ARP, promiscuous mode, offloads, GSO, addresses and routes are recorded per attribute as they were before the first change. They are restored when the plugin becomes inactive; when that fails the lease is kept and tried again, and after a reboot of Linux or a change of the interface's identity the old state is not written to the new device. `net.lease.list()` returns `{type,key,metadata,created_at,updated_at}` of this plugin, and `net.lease.restore(type,key)` restores and releases one lease. `net.link.delete()` can delete only links the plugin created and holds.
 
-控制面内置存储有固定或可配置配额：每个插件最多 1024 条 `kv` 记录，单条 KV canonical JSON 最大 64 KiB；每个插件最多 128 条 `secret` 记录，单条 secret 最大 4 KiB；Blob 默认每对象 64 MiB、每插件 1024 个/256 MiB、全局 2 GiB，单次 IPC 分块最大 1 MiB；插件日志单行会截断到 4 KiB；每个插件最多 64 个命名 timer 和 16 个命名 worker，单个 timer payload 最大 16 KiB，单次 worker payload/result 最大 1 MiB。
+The built-in stores of the control plane have fixed or configurable quotas: per plugin at most 1024 `kv` records, each with at most 64 KiB of canonical JSON; per plugin at most 128 `secret` records of at most 4 KiB; blobs by default 64 MiB per object, 1024 objects/256 MiB per plugin and 2 GiB in all, with chunks of at most 1 MiB per IPC; a line of a plugin log is cut at 4 KiB; per plugin at most 64 named timers and 16 named workers, with at most 16 KiB of payload per timer and at most 1 MiB of payload/result per worker call.
 
-`__kv` 和 `__secret` 是控制面内部资源名，插件不能通过 `plugin.resource()` 或 `control.resource_access` 声明它们；HTTP 插件资源 API 和插件 UI RPC 只暴露插件显式注册的业务资源。
+`__kv` and `__secret` are internal resource names of the control plane, and plugins cannot declare them with `plugin.resource()` or `control.resource_access`; the plugin resource API over HTTP and the RPC of plugin UIs expose only the resources the plugin registered explicitly.
 
-`ebpf.mapPut/mapDelete/mapClear` 只能写插件自己的配置 map。共享运行时 map（包括 `tc_prog_chain_v4`、`tc_plugin_ctx_v4`、`tc_plugin_ctx_v6`、`tc_plugin_metrics`、`xdp_prog_chain`）被保留，即使插件声明了 `ebpf.map_write` 也不能写入、删除或清空。`mapClear` 只允许清空 `max_entries <= 16384` 的 map；array/per-CPU array 会原位清零，其他 map 删除现有 key。更大的配置表应由插件按 key 分批删除。`ebpf.mapGetPerCPU` 返回按 possible CPU 排列且移除对齐 padding 的十六进制 value 数组，供插件聚合 per-CPU 统计。`ebpf.mapScan(object, map, {cursor,limit,max_bytes})` 对普通 key/value map 提供 best-effort 游标读取，单次 `limit <= 256`、原始 key/value 合计不超过 1 MiB；完成时 `done=true` 且 `cursor=""`。
+`ebpf.mapPut/mapDelete/mapClear` can write only the plugin's own configuration maps. Shared runtime maps (including `tc_prog_chain_v4`, `tc_plugin_ctx_v4`, `tc_plugin_ctx_v6`, `tc_plugin_metrics` and `xdp_prog_chain`) are reserved, and cannot be written, deleted from or cleared even with `ebpf.map_write`. `mapClear` may clear only maps with `max_entries <= 16384`; array and per-CPU array maps are set to zero in place, and other maps have their existing keys deleted. Plugins should delete larger configuration tables in batches by key. `ebpf.mapGetPerCPU` returns an array of hexadecimal values by possible CPU without the alignment padding, so that the plugin can add up per-CPU statistics. `ebpf.mapScan(object, map, {cursor,limit,max_bytes})` reads ordinary key/value maps with a best-effort cursor, with `limit <= 256` and at most 1 MiB of raw keys and values per call; at the end `done=true` and `cursor=""`.
 
-持续消费插件私有 BPF ring buffer 时，在注册阶段使用 `ebpf.ringSubscribe({id,object,map,worker,handler,...})`。该 API 要求 `ebpf.load`、`ebpf.map_read` 和 `worker`，每个 object/map 只允许一个消费者；reader 使用独立有界队列主动投递到持久 worker，队列满或插件 pending payload 达到 16 MiB 时丢弃新批次而不反压数据面。`ebpf.ringStats()` 返回读取、投递、丢弃和 handler 错误统计。按需诊断可继续用 `ebpf.ringRead(object, map, {max_records,max_bytes,timeout_ms})` 拉取最多 256 条、1 MiB、15 秒的批次；存在 push 订阅时不能对同一 map 再执行 pull。两者都不能读取 Veer 保留 map，也不会把 map FD 交给隔离子进程。对应宿主 feature 分别为 `ebpf.ring_push.v1` 和 `ebpf.bounded_reads.v1`。
+To consume a private BPF ring buffer of the plugin continuously, register `ebpf.ringSubscribe({id,object,map,worker,handler,...})`. This API needs `ebpf.load`, `ebpf.map_read` and `worker`, and allows one consumer per object/map; the reader uses its own bounded queue and pushes to a persistent worker, and when the queue is full or the plugin's pending payload reaches 16 MiB, new batches are dropped instead of slowing the dataplane. `ebpf.ringStats()` returns statistics of reads, deliveries, drops and handler errors. For diagnosis on demand, `ebpf.ringRead(object, map, {max_records,max_bytes,timeout_ms})` still pulls batches of at most 256 records, 1 MiB and 15 seconds; while there is a push subscription the same map cannot be pulled. Neither can read maps Veer reserves, and neither hands the map's FD to the isolated child process. The host features are `ebpf.ring_push.v1` and `ebpf.bounded_reads.v1`.
 
-插件 UI 通过宿主注入的 `VeerPluginHost` RPC bridge 调用上述 API。`VeerPluginHost.data.upsert(resource, key, data, options)` 会先执行 update，只有返回 `404` 时才 fallback 到 create；其他 runtime/API 错误会原样 reject，避免覆盖真实失败原因。RPC 失败时 Promise reject 的 Error 会包含 `payload`、`status`、`runtime_status` 和 `runtime_error` 字段，插件页面应优先展示 `runtime_error` 或 `runtime_status.last_error`，而不是只显示通用错误文本；宿主注入的 `VeerPluginHost.errorText(error)` 和 `VeerPluginHost.notifyError(error)` 已封装该优先级。
+A plugin's UI calls these APIs through the RPC bridge `VeerPluginHost` the host injects. `VeerPluginHost.data.upsert(resource, key, data, options)` tries an update first and falls back to a create only on `404`; other runtime/API errors are rejected as they are, so that the real cause is not hidden. When an RPC fails, the Error the promise rejects with has the fields `payload`, `status`, `runtime_status` and `runtime_error`; plugin pages should show `runtime_error` or `runtime_status.last_error` first rather than just a general error text. The injected `VeerPluginHost.errorText(error)` and `VeerPluginHost.notifyError(error)` already do this.
 
 ### RuleStatus
 
@@ -693,14 +776,14 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 }
 ```
 
-运行时补充字段：
+Runtime fields added:
 
 - `status`: `running` / `stopped` / `error`
-- `effective_engine`: `userspace` / `kernel`
+- `effective_engine`: `userspace` / `kernel`; in a veer built [without userspace forwarding](EDITIONS.md), a rule the kernel does not carry has `none`
 - `effective_kernel_engine`: `tc` / `xdp` / `mixed`
-- `kernel_eligible`: 是否满足内核态接入条件
-- `kernel_reason`: 不满足内核态条件时的原因
-- `fallback_reason`: 满足条件但最终回退时的原因
+- `kernel_eligible`: whether the rule meets the conditions for the kernel
+- `kernel_reason`: the reason when it does not
+- `fallback_reason`: the reason when it meets the conditions but fell back in the end
 
 ### SiteStatus
 
@@ -802,14 +885,14 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 }
 ```
 
-补充字段：
+Fields added:
 
 - `bridge_mode`: `create` / `existing`
-- `generated_ipv6_assignment_count`: 自动生成的 IPv6 Assignment 数量
-- `generated_egress_nat`: 是否自动生成 Egress NAT
-- `preview_warnings`: 基于当前接口拓扑计算出的提示
-- `repair_recommended` / `repair_issues`: 是否建议执行托管网络修复
-- `ipv4_*` / `ipv6_*`: 托管网络运行时状态与计数器
+- `generated_ipv6_assignment_count`: the number of IPv6 assignments generated automatically
+- `generated_egress_nat`: whether egress NAT is generated automatically
+- `preview_warnings`: hints computed from the current interface topology
+- `repair_recommended` / `repair_issues`: whether a repair of the managed network is recommended
+- `ipv4_*` / `ipv6_*`: the runtime state and counters of the managed network
 
 ### ManagedNetworkReservationStatus
 
@@ -848,7 +931,7 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 }
 ```
 
-如果候选已经和现有固定保留匹配，还会附带：
+When the candidate already matches an existing reservation, these are added:
 
 - `existing_reservation_id`
 - `existing_reservation_ipv4`
@@ -873,12 +956,12 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 }
 ```
 
-语义说明：
+Meaning:
 
-- `/128` 表示“目标侧使用这个单地址”
-- `/64` 常用于目标侧子网和 SLAAC
-- 其他前缀长度更适合“下游委派前缀”语义
-- 这不是把该地址直接绑定到宿主机 `target_interface`
+- `/128` means that the target side uses this single address
+- `/64` is usual for a subnet on the target side and SLAAC
+- other prefix lengths suit the delegation of a prefix downstream
+- this does not bind the address to the host's `target_interface`
 
 ### WorkerListResponse
 
@@ -918,7 +1001,7 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 }
 ```
 
-`kind` 可能值：
+Possible values of `kind`:
 
 - `kernel`
 - `rule`
@@ -926,18 +1009,18 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 - `egress_nat`
 - `shared`
 
-`status` 常见值：
+Common values of `status`:
 
 - `running`
 - `stopped`
 - `draining`
 - `error`
 
-`dataplane` 与 `plugins` 是鉴权后的 reconcile 诊断视图。失败时会额外返回 `retry_count`、`last_error`、`last_attempt_at` 和 `last_applied_at`；不要把这些错误详情写入匿名日志或公开状态页。
+`dataplane` and `plugins` are the diagnostic views of reconcile, available after authentication. On failure they also return `retry_count`, `last_error`, `last_attempt_at` and `last_applied_at`; do not put these error details into anonymous logs or on a public status page.
 
 ### KernelRuntimeResponse
 
-`GET /api/kernel/runtime` 是运行时调试视图，常见关键字段：
+`GET /api/kernel/runtime` is a debugging view of the runtime; common key fields:
 
 ```json
 {
@@ -956,6 +1039,7 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
   "tc_diagnostics": false,
   "kernel_tc_flow_cache": true,
   "device_table": true,
+  "tcp_latency": true,
   "ipv6_maps": true,
   "kernel_tcp_established_idle_timeout_seconds": 0,
   "kernel_tcp_established_idle_timeout_mode": "auto",
@@ -985,59 +1069,68 @@ veer api POST /api/rules/toggle?id=3             # 任意路由
 }
 ```
 
-`nat_port_min` / `nat_port_max` 是内核 NAT 实际分配端口的范围：配置的 `kernel_nat_port_min` / `kernel_nat_port_max` 去掉宿主临时端口范围后剩下的较大一段（上例是 Linux 默认临时端口 32768–60999 下的默认值），避免 NAT 映射收走宿主自己连接的回包。
+`nat_port_min` / `nat_port_max` is the range of ports the kernel NAT really assigns: the configured `kernel_nat_port_min` / `kernel_nat_port_max` without the host's ephemeral port range, taking the larger part that is left (the example above is the default with Linux's default ephemeral ports 32768–60999). This keeps NAT mappings from taking replies to the host's own connections.
 
-TC 连接缓存的字段同样分两层：顶层 `kernel_tc_flow_cache` 是配置值（未配置时默认 `true`）；TC 引擎的 `flow_cache` 为 `true` 表示核心程序正在写入并使用连接表项里的快路径记录（`diag_flow_cache_hit` 是直接从记录发出的包数），配置开启却未生效时 `flow_cache_disabled_by` 给出原因所在的实验特性（`kernel_tc_reply_l2_cache` 或 `kernel_tc_redirect_neigh_fast`）。流量统计不影响缓存：上例同时开启了两者，从记录发出的包也计入规则流量。
+The fields of the TC flow cache also have two levels. The top-level `kernel_tc_flow_cache` is the configured value (`true` when not configured). `flow_cache` of the TC engine being `true` means that the core programs are writing and using the fast path records in the connection entries (`diag_flow_cache_hit` is the number of packets sent straight from a record); when it is configured but not in effect, `flow_cache_disabled_by` names the experimental feature that is the cause (`kernel_tc_reply_l2_cache` or `kernel_tc_redirect_neigh_fast`). Traffic statistics do not affect the cache: the example above has both on, and packets sent from a record count in the rule's traffic too.
 
-`device_table` 为 `true` 表示配置里开启了终端表（`device_table`，启动时读取，见 [DEVICES.md](DEVICES.md)），不代表 TC 数据面已经加载成功；关闭时省略这个字段。
+`device_table` being `true` means that the device table is enabled in the configuration (`device_table`, read at start, see [DEVICES.md](DEVICES.md)), not that the TC dataplane has been loaded successfully; the field is left out when it is off. `tcp_latency` says the same of the handshake times.
 
-引擎的 `ipv6_maps` 为 `true` 表示这个引擎的 IPv6 规则、flow 和 NAT map 已按容量建好；`kernel_ipv6_maps` 关闭（默认）且引擎还没有 IPv6 规则时这些 map 是 1 项的占位 map，字段省略。顶层 `ipv6_maps` 在任一已加载引擎为 `true` 时为 `true`，否则省略。引擎的 `ipv6_maps_growth_ready` 只在引擎已有 IPv6 规则、因 IPv6 old bank 未排空而暂时保留占位 map、且该 old bank 现已排空时为 `true`（随后的重建会按容量建好 IPv6 map），其他时候省略。见 [KERNEL.md](KERNEL.md#ipv6-map-按需建立)。
+`ipv6_maps` of an engine being `true` means that this engine's IPv6 rule, flow and NAT maps have their full capacity; when `kernel_ipv6_maps` is off (the default) and the engine has no IPv6 rules yet, these maps are placeholders with 1 entry and the field is left out. The top-level `ipv6_maps` is `true` when any loaded engine has `true`, and is left out otherwise. `ipv6_maps_growth_ready` of an engine is `true` only when the engine has IPv6 rules, kept the placeholders for the time being because the IPv6 old bank had not drained, and that old bank has now drained (the rebuild that follows creates the IPv6 maps at full capacity); it is left out otherwise. See [KERNEL.md](KERNEL.md#ipv6-maps-on-demand).
 
-已建立 TCP idle timeout 的字段分两层理解：
+The fields of the idle timeout of established TCP connections have two levels:
 
-- 顶层 `kernel_tcp_established_idle_timeout_seconds` 是配置值；`0` 表示 `auto`，正数表示固定的空闲秒数
-- engine 内的 `tcp_established_idle_timeout_seconds` 是该引擎当前实际生效值；auto 模式下它会随 flow map 占用档位变化
-- auto 的 `low/moderate/high/critical` 档位分别使用 24 小时、6 小时、1 小时和 10 分钟
-- 占用率达到 50%、70%、85% 时依次进入 `moderate/high/critical`；回落到 45%、65%、80% 以下才退出对应档位，避免阈值附近抖动
+- The top-level `kernel_tcp_established_idle_timeout_seconds` is the configured value; `0` means `auto`, a positive number a fixed number of idle seconds
+- `tcp_established_idle_timeout_seconds` inside an engine is the value in effect for it at the moment; in auto mode it changes with the fill level of the flow map
+- The levels `low/moderate/high/critical` of auto use 24 hours, 6 hours, 1 hour and 10 minutes
+- They hold for connections the client completed. One the server answered but the client never confirmed (a SYN from a spoofed address, a port scan) is removed after 60 seconds without a packet
+- The fill reaching 50%, 70% and 85% enters `moderate/high/critical`; a level is left only below 45%, 65% and 80%, so that it does not flap around a threshold
 
-`kernel_helper_module` 描述可选的 `veer_kfuncs` 模块：`compiled`、`loaded`、`available`、`reason`，以及安装状态 `kernel_release`（运行中内核）、`module_path`（该内核的模块路径）、`module_installed`、`other_module_releases`（已有模块但未运行的内核，通常是升级前的版本）。二进制带模块支持、模块未加载且当前内核没有模块文件时：若已为其他内核安装过模块（通常是内核升级后），`reason` 说明缺少哪个版本，`rebuild_command` 给出主机上的 `veer kfuncs build` 命令，WebUI 内核运行时页显示可关闭的提示；从未安装过模块时 `reason` 为 `not installed`，不给重建命令也不提示。两种情况数据面都使用基础路径。模块已加载且当前内核有模块文件时，`loaded_srcversion` 与 `installed_srcversion` 是两者的 srcversion，`loaded_matches_installed` 表示是否同一份源码（任一方缺少 srcversion 时省略）；不一致时 `reload_hint` 说明热更新会保留已加载模块，需要完整重启才加载新文件。用 `veer kfuncs dkms install` 登记过 DKMS 时 `dkms_version` 是登记的包版本（这也算安装过模块，缺少当前内核的模块时同样给出 `reason` 和 `rebuild_command`）；`auto_build` 是当前内核最近一次自动构建的记录：`origin` 为 `boot`（daemon 开机后在后台构建）或 `dkms`（装内核时），`state` 为 `queued`、`building`、`built`、`checked`（DKMS 在内核启动前只能不带 BTF 地编译检查）或 `failed`，另有 `reason`、`source`（模块源码 SHA-256 前 8 位）、`headers_missing`、`started_at`、`finished_at` 和失败时构建输出的末尾 `output`。开机构建进行中或失败时 `reason` 末尾会注明（见 [KERNEL.md](KERNEL.md)“内核升级后自动重编”）。
+`kernel_helper_module` describes the optional `veer_kfuncs` module: `compiled`, `loaded`, `available`, `reason`, and the installation state `kernel_release` (the running kernel), `module_path` (the module path for it), `module_installed` and `other_module_releases` (kernels that have a module but are not running, usually the versions before an upgrade). When the binary supports the module, the module is not loaded and there is no module file for the current kernel: if a module was installed for another kernel (usually after a kernel upgrade), `reason` says which version is missing, `rebuild_command` gives the `veer kfuncs build` command for the host, and the kernel runtime page of the WebUI shows a hint that can be closed; if no module was ever installed, `reason` is `not installed`, with neither a rebuild command nor a hint. The dataplane uses the basic path in both cases. When the module is loaded and the current kernel has a module file, `loaded_srcversion` and `installed_srcversion` are their srcversions and `loaded_matches_installed` says whether they come from the same sources (left out when either has no srcversion); when they differ, `reload_hint` explains that a hot update keeps the loaded module and only a full restart loads the new file. When DKMS was registered with `veer kfuncs dkms install`, `dkms_version` is the registered package version (this also counts as having installed the module, so a missing module for the current kernel gives `reason` and `rebuild_command` too). `auto_build` is the record of the latest automatic build for the current kernel: `origin` is `boot` (the daemon built it in the background after booting) or `dkms` (when the kernel was installed), and `state` is `queued`, `building`, `built`, `checked` (before the kernel has booted DKMS can only check that it compiles, without BTF) or `failed`, with `reason`, `source` (the first 8 digits of the SHA-256 of the module sources), `headers_missing`, `started_at`, `finished_at` and, on failure, the end of the build output in `output`. While the build after booting is running or when it failed, the end of `reason` says so (see "Rebuilding automatically after a kernel upgrade" in [KERNEL.md](KERNEL.md)).
 
-`kernel_capabilities` 是进程启动时探测一次的主机能力，其中 `tc` 是 clsact + cls_bpf 挂载，`tcx_attach` 是 Linux 6.6 起的 tcx 挂载（可用时 TC 引擎优先用它，实际用的是哪种见 TC 引擎的 `attachment_api`），`xdp_generic` 是在 `lo` 上以 generic 模式试挂的结果。
+`kernel_capabilities` are the host's capabilities, probed once when the process starts: `tc` is attaching with clsact + cls_bpf, `tcx_attach` is attaching with tcx from Linux 6.6 on (the TC engine prefers it when available; `attachment_api` of the TC engine says which is in use), and `xdp_generic` is the result of a trial attach on `lo` in generic mode.
 
-native XDP 取决于每块网卡的驱动，单独放在 `kernel_xdp_native`：Linux 6.3 起通过 netdev netlink 只读获取每个接口（不含 `lo`）的 XDP 特性，不挂任何程序。`native` 表示驱动能直接运行 XDP 程序；`redirect_target` 表示其他接口上的 XDP 程序能把包重定向到它，Intel igb/ixgbe/i40e 等驱动只在自身挂上 XDP 程序后才报告这一项；`features` 是内核报告的全部标志。更早的内核 `available` 为 `false`，`reason` 说明原因，XDP 引擎仍在挂载时先试 native。XDP 引擎的 `attachment_mode` 是实际挂载结果：`driver`、`generic` 或 `mixed`。
+Native XDP depends on the driver of each card and has its own field, `kernel_xdp_native`: from Linux 6.3 on the XDP features of every interface (except `lo`) are read through netdev netlink, read-only, without attaching a program. `native` means that the driver can run XDP programs directly; `redirect_target` means that an XDP program on another interface can redirect packets to it, which drivers such as Intel igb/ixgbe/i40e report only once they have an XDP program themselves; `features` are all flags the kernel reports. On earlier kernels `available` is `false` with the reason in `reason`, and the XDP engine still tries native first when attaching. `attachment_mode` of the XDP engine is the actual result: `driver`, `generic` or `mixed`.
 
-它还会包含大量调试字段，例如：
+It also has many debugging fields, for example:
 
-- map 容量与占用
-- `degraded` / `degraded_reason`：当前 map 容量低于期望容量时的降级状态和原因
-- `flows_map_old_capacity_v4/v6`、`nat_map_old_capacity_v4/v6`：迁移期间仍保留并计入的旧 map bank 容量；非零不代表泄漏
-- `nat_map_entries`、`nat_map_entries_v4/v6`：内核 NAT 映射数，即独占端口（Full Cone 和共享端口之前建立的连接）加共享端口上的映射；`nat_map_peer_entries` 是其中共享端口上的映射数，`nat_map_shared_ports` 是被共享的端口数（含回收中的端口），后者不计入映射数。对称型 Egress NAT 和非透明端口转发按对端共享端口，见 README 的 `kernel_nat_port_min` / `kernel_nat_port_max`
-- attach mode 与 attachment health
+- the capacity and fill of maps
+- `degraded` / `degraded_reason`: the degraded state, and its reason, when a map's capacity is lower than expected
+- `flows_map_old_capacity_v4/v6`, `nat_map_old_capacity_v4/v6`: the capacity of the old map bank that is still kept and counted during a migration; not being zero is not a leak
+- `nat_map_entries`, `nat_map_entries_v4/v6`: the number of kernel NAT mappings, that is exclusive ports (full cone, and connections made before ports were shared) plus the mappings on shared ports; `nat_map_peer_entries` is the number of mappings on shared ports, and `nat_map_shared_ports` the number of shared ports (including those being reclaimed), which are not counted as mappings. Symmetric egress NAT and non-transparent port forwards share ports by peer, see `kernel_nat_port_min` / `kernel_nat_port_max` in the README
+- the attach mode and the health of attachments
 - retry / self-heal / cooldown / backoff
-- netlink recover 与 attachment heal 状态
+- the state of netlink recovery and attachment healing
 - dismissed note keys
 - traffic stats / diagnostics
-- 已建立 TCP idle timeout 的配置模式，以及 TC/XDP 各自当前生效值和 auto 档位
-- 最近一次 reconcile / maintain / prune 信息；`last_reconcile_preserved` 表示为保活而保留的既有项数
+- the configured mode of the idle timeout of established TCP connections, with the value and auto level in effect for TC and XDP
+- information on the latest reconcile / maintain / prune; `last_reconcile_preserved` is the number of existing items kept to preserve connections
 
-热重启或实时更新会优先保留活动连接，因此可能暂时沿用容量较小的旧 map。此时 engine 会通过 `degraded` 和 `degraded_reason` 提示容量未达到当前期望值；旧 flow 排空后运行时可自愈，若需要立即扩容则应执行冷重启。`*_old_capacity_*` 非零表示迁移期旧 bank 仍参与容量统计。
+A hot restart or a live update keeps active connections first and may therefore use old maps with a smaller capacity for a while. The engine then says through `degraded` and `degraded_reason` that the capacity is below what is expected. The runtime heals itself once the old flows have drained; if you need the larger capacity at once, do a cold restart. `*_old_capacity_*` not being zero means that the old bank still counts during the migration.
 
-自愈由监控循环每 30 秒检查一次：引擎处于降级、flow 和 NAT map（含 old bank）里都没有条目时，规则没有变化也会重建一次，换上期望容量的新 map（日志 `degraded runtime is idle and eligible for fresh map growth`，随后引擎的 `last_reconcile_mode` 为 `rebuild`、`degraded` 消失）。这样的重建之后容量仍然不足时（例如内核拒绝了更大的 map，原有程序和 map 继续运行），引擎的 `map_growth_backoff` 为 `true`，10 分钟内不再为扩容而重建，规则变化引起的重建不受影响；其他时候该字段省略。
+The monitoring loop checks for this every 30 seconds: when an engine is degraded and there are no entries in the flow and NAT maps (including the old bank), it is rebuilt once even without a change of rules and gets new maps with the expected capacity (log: `degraded runtime is idle and eligible for fresh map growth`; afterwards `last_reconcile_mode` of the engine is `rebuild` and `degraded` is gone). When the capacity is still too small after such a rebuild (the kernel refused the larger map, for example, and the existing programs and maps keep running), `map_growth_backoff` of the engine is `true` and no rebuild is made for more capacity for 10 minutes; rebuilds caused by changed rules are not affected. The field is left out otherwise.
 
-## 详细接口
+When the larger maps would not fit into the memory the kernel has available (`MemAvailable`, with a 16th of the host's memory to stay free, at least 32 MiB and at most 512 MiB), the engine keeps its maps: `map_growth_memory_pressure` of the engine is `true`, `degraded_reason` ends with how much memory the larger maps need and how much is available, and the monitoring loop asks for no rebuild until the memory is there. Rebuilds caused by changed rules keep the size as well (log: `flow/nat maps stay at`). The field is left out otherwise.
 
-## 1. 基础发现
+`kernel_maps_on_demand` being `true` means that the flow and NAT maps of the engines take memory for an entry only when a connection adds it (`BPF_F_NO_PREALLOC`) and start at the largest size the host's memory tier allows; `kernel_flows_map_base_limit`, `kernel_nat_map_base_limit` and `kernel_egress_nat_auto_floor` are then those sizes. It is the default on Linux 6.6 and later, unless `kernel_maps_preallocate` is set; the field is left out otherwise. See [README.md](README.md#adaptive-map-capacity).
 
-### 1.0 本机探活、指标与性能剖析
+`kernel_receive_steering` being `true` means that Veer spreads the packets received on ports with too few receive queues over the CPUs (`kernel_receive_steering`, "Spreading received packets over the CPUs" in [the manual](README.md)). `kernel_receive_steering_ports` then has an item per port: `interface`, `queues` (its receive queues), `cpus` (the CPUs its packets may go to), `state` and `error`. `state` is `on` (spread by Veer), `queues` (left alone, it has a queue for every CPU, or there is one CPU), `kept` (somebody else set the CPUs) or `failed`, with the reason in `error`. Both fields are missing when the setting is off.
+
+`diag_map_alloc_fail` of an engine counts flow records and NAT port reservations of connections that failed because the kernel had no memory for the element (`-ENOMEM`). Only maps without preallocated elements allocate memory on an update; a full map is not counted here. The field is left out while it is zero.
+
+## Endpoints in detail
+
+## 1. Discovery
+
+### 1.0 Health, metrics and profiling on the host
 
 `GET /healthz`
 
-用途：
+Purpose:
 
-- 判断 HTTP 服务进程是否存活
-- 不需要 Bearer Token
+- tells whether the HTTP service process is alive
+- needs no Bearer token
 
-响应示例：
+Example response:
 
 ```json
 {
@@ -1047,14 +1140,14 @@ native XDP 取决于每块网卡的驱动，单独放在 `kernel_xdp_native`：L
 
 `GET /readyz`
 
-用途：
+Purpose:
 
-- 判断本机 Veer 运行时是否 ready，而不只是进程是否完成启动
-- 持续检查控制面 generation 是否已应用、承载有效规则和范围的 userspace worker、shared proxy，以及所有已启用 Egress NAT 是否已经进入预期的 kernel runtime
-- 不探测转发后端服务，也不执行端到端转发链路健康检查
-- 不需要 Bearer Token；只返回状态和 generation 计数，不返回内部错误文本。完整错误位于鉴权后的 `GET /api/workers`
+- tells whether the Veer runtime on this host is ready, not just whether the process has finished starting
+- checks continuously whether the control plane generation has been applied, and whether the userspace workers that carry active rules and ranges, the shared proxy and all enabled egress NAT have reached the expected kernel runtime
+- does not probe the forwarding backends and does not check forwarding end to end
+- needs no Bearer token; returns only the state and the generation counters, no internal error texts. The full errors are in `GET /api/workers`, after authentication
 
-启动中或必要运行时组件未就绪时返回 `503`：
+While starting, or when a required runtime component is not ready, it returns `503`:
 
 ```json
 {
@@ -1072,7 +1165,7 @@ native XDP 取决于每块网卡的驱动，单独放在 `kernel_xdp_native`：L
 }
 ```
 
-就绪后返回 `200`：
+Once ready it returns `200`:
 
 ```json
 {
@@ -1090,108 +1183,108 @@ native XDP 取决于每块网卡的驱动，单独放在 `kernel_xdp_native`：L
 }
 ```
 
-`plugins.status=error` 表示已启用插件的期望状态尚未完整应用，会触发后台退避重试，并使 `/readyz` 保持 `503`，直到运行态收敛。
+`plugins.status=error` means that the desired state of enabled plugins has not been applied completely; it is tried again in the background with a backoff, and `/readyz` stays at `503` until the running state has converged.
 
-首个 generation 应用完成之后，后续 reconcile 进行期间（`dataplane.status=pending`）`/readyz` 仍返回 `200`，因为数据面在此期间继续按已应用的状态转发。例如 guest 启停会触发一次 reconcile，监控和负载均衡不会因此看到短暂的不健康。只有下列情况会返回 `503`：
+Once the first generation has been applied, `/readyz` keeps returning `200` while later reconciles are in progress (`dataplane.status=pending`), because the dataplane goes on forwarding with the state applied before. Starting or stopping a guest causes a reconcile, for example, and monitoring and load balancers do not see a short unhealthy moment because of it. `503` is returned only when:
 
-- reconcile 失败；
-- reconcile 持续 pending 超过 30 秒；
-- 有 worker 出错。
+- a reconcile failed;
+- a reconcile has been pending for more than 30 seconds;
+- a worker has an error.
 
-进程启动或热重启后，在第一个 generation 应用完成之前，仍然返回 `503`。
+After the process starts or hot-restarts it still returns `503` until the first generation has been applied.
 
 `GET /metrics`
 
-用途与约束：
+Purpose and limits:
 
-- 以 Prometheus text exposition format 输出插件运行时指标
-- 只支持 `GET`，并需要 `Authorization: Bearer <web_token>`
-- 响应 `Content-Type` 为 `text/plain; version=0.0.4; charset=utf-8`
-- 当前只包含 `veer_plugin_*` 插件指标，不是核心规则、范围、Egress NAT 或完整转发链路的指标接口
+- prints the runtime metrics of plugins in the Prometheus text exposition format
+- supports only `GET` and needs a Bearer token; for a monitoring system a [read-only key](#read-only-keys) is enough
+- the `Content-Type` of the response is `text/plain; version=0.0.4; charset=utf-8`
+- at present it has only the `veer_plugin_*` metrics of plugins; it is not an interface for metrics of core rules, ranges, egress NAT or whole forwarding paths
 
 `GET /debug/pprof/`
 
-用途与约束：
+Purpose and limits:
 
-- 路径与认证沿用 Go 版：需要 `Authorization: Bearer <web_token>`，未认证返回 `401`
-- Rust 版没有 Go 运行时 profile：认证通过的请求一律返回 `501`，正文说明改用 perf 采样（docs/RIIR.md 5.1）
+- the path and the authentication are those of the Go version: it needs `Authorization: Bearer <api_key>` and returns `401` without it
+- the Rust version has no Go runtime profiles: authenticated requests always get `501`, with a text that says to sample with perf instead (docs/RIIR.md 5.1)
 
-示例：
+Example:
 
 ```bash
 perf record -g -p "$(pgrep -o -x veer)" -- sleep 25
 perf report
 ```
 
-### 1.1 获取简化接口列表
+### 1.1 Get the simplified list of interfaces
 
 `GET /api/interfaces`
 
-用途：
+Purpose:
 
-- 给规则、范围、站点、Egress NAT 表单做接口下拉
-- 返回每个接口的 IP 字符串列表
-- 默认省略插件标记为内部管道、且仍由该插件持有的接口（例如 WAN 边界的 pipeline 端）；`?include_internal=true` 返回全部接口
+- fills the interface lists in the forms for rules, ranges, sites and egress NAT
+- returns the IPs of each interface as a list of strings
+- leaves out by default interfaces that a plugin marked as internal plumbing and still holds (the pipeline end of a WAN border, for example); `?include_internal=true` returns all interfaces
 
-### 1.2 获取宿主机网络拓扑
+### 1.2 Get the network topology of the host
 
 `GET /api/host-network`
 
-用途：
+Purpose:
 
-- 给托管网络和 IPv6 Assignment 表单提供更完整的宿主机网络视图
-- 返回按地址族拆开的 `addresses`
-- 与 `GET /api/interfaces` 相同，默认省略插件内部管道接口，`?include_internal=true` 返回全部接口
+- gives the forms for managed networks and IPv6 assignments a more complete view of the host's network
+- returns `addresses` split by address family
+- like `GET /api/interfaces`, it leaves out the internal interfaces of plugins by default, and `?include_internal=true` returns all interfaces
 
-### 1.3 获取标签列表
+### 1.3 Get the list of tags
 
 `GET /api/tags`
 
-响应示例：
+Example response:
 
 ```json
 ["vm", "prod", "game"]
 ```
 
-### 1.4 获取插件目录
+### 1.4 Get the plugin catalog
 
 `GET /api/plugins`
 
-用途：
+Purpose:
 
-- 枚举内置 `veer_core` 插件及 `veer` pipeline 描述
-- 枚举 `plugins_dir` 下外部插件 slim manifest 和注册 surface
-- 暴露插件 manifest / 注册 surface 校验错误，避免启动失败
-- 给后续插件管理 UI 或外部控制台做能力发现
+- lists the built-in plugin `veer_core` and describes the `veer` pipeline
+- lists the slim manifests and registered surfaces of external plugins in `plugins_dir`
+- shows validation errors of plugin manifests and registered surfaces, so that they do not make the start fail
+- lets a plugin management UI or an external console discover the capabilities
 
-说明：
+Notes:
 
-- 默认外部插件目录为 `plugins`
-- 外部插件目录缺失不会报错
-- `plugins_enabled = false` 是默认值，只关闭外部插件扫描和运行，不隐藏内置 `veer_core`；必须手动设为 `true` 才会启动外部插件控制面
-- `plugins_dataplane_enabled = false` 是默认值；同时将 `plugins_enabled` 和该项设为 `true` 后，才允许外部 TC/XDP 插件进入接口 pipeline，或由宿主加载 Netfilter 原生 Hook link
-- `plugins_min_sandbox_level = "full"` 是默认值；插件托管进程（`process.start`）无法建立 cgroup 资源限制时拒绝启动。旧内核调试可显式降低该值
-- `plugins_require_signed_packages = true` 是默认值；包管理器不会接受 `approve_unsigned` 覆盖，但任何携带自包含公钥且签名有效的 v2 包都可在审核发布者状态后应用，不要求预先写入 trust store；受校验历史和 TUF target 同样可应用
-- `plugins_remote_install_enabled = false` 是默认值；WebUI 隐藏添加插件、代码更新、回滚、卸载、仓库和发布者管理入口。`runtime.remote_install_enabled`、`runtime.exec_enabled` 以及 `GET /api/plugin-admin/status` 中的同名字段用于发现当前策略。远程安装开启时 `exec_enabled=false`；不提供切换模式的 WebUI 或插件 API
-- 外部插件可通过 `POST|PUT /api/plugins/<id>/state` 热启用/禁用，这两个写方法都要求插件管理员权限；禁用状态会持久化，重启后仍生效。禁用不会删除插件资源记录，但会停止插件实例、timer、UI/assets/API surface、TC/XDP/Netfilter Hook，以及插件生成的 synthetic forward、Egress NAT、DHCPv4 和 IPv6 assignment plan
-- 插件源目录有变化时最迟约 2 秒扫描一次（无法监视目录时每 2 秒扫描），变化只标记待更新；远程安装开启时可通过 `POST /api/plugins/reload` 校验并应用候选快照。关闭时请在本机部署并重启服务加载更新。应用失败时旧插件实例、静态资源和数据面保持运行。常规文件使用受限 SHA256 内容 hash，超大文件只纳入元数据
-- 通过 `ebpf.loadObject()` 注册对象的外部插件会校验对象存在性、路径边界、可选 sha256、program section/type 和 hook 引用；校验失败时该插件返回 `status=error`
-- 插件静态资源路径为 `/api/plugins/<id>/assets/`，同样需要 Bearer Token
-- `runtime.external_dataplane_attach=false` 表示外部插件不会被加载进数据面；`true` 表示允许可信 TC/XDP/Netfilter object 按各自 placement 契约加载。TC ABI v2 对象必须声明共享 `tc_prog_chain_v4`，Netfilter object 则直接挂原生 `bpf_link`，不使用 TC prog-array。不会自动挂载未声明的接口、Hook 或 namespace，生产环境应只对可信对象启用
+- the directory of external plugins is `plugins` by default
+- a missing directory of external plugins is not an error
+- `plugins_enabled = false` is the default; it only turns off scanning and running external plugins and does not hide the built-in `veer_core`. It must be set to `true` by hand to start the control plane of external plugins
+- `plugins_dataplane_enabled = false` is the default; only with both `plugins_enabled` and this set to `true` may external TC/XDP plugins enter the pipeline of the interfaces, or may the host load native Netfilter hook links
+- `plugins_min_sandbox_level = "full"` is the default; a process hosted for a plugin (`process.start`) is refused when the cgroup resource limits cannot be set up. It can be lowered explicitly for debugging on an old kernel
+- `plugins_require_signed_packages = true` is the default (in the host's configuration); the package manager does not accept `approve_unsigned` as an override, but any v2 package that contains its public key and has a valid signature can be applied after its publisher status has been reviewed, without writing the key into the trust store first; verified history and TUF targets can be applied too
+- Plugins are installed, updated, rolled back and removed only by root on the host (`veer plugin`, through the local socket); the WebUI has no entries for them, nor for repositories and publishers. `runtime.remote_install_enabled` is always `false` and `runtime.exec_enabled` always `true`, like the fields of the same names in `GET /api/plugin-admin/status`: a plugin that declares `exec` may run programs. `plugins_remote_install_enabled` of earlier versions is retired and changes nothing
+- External plugins can be enabled and disabled while running with `POST|PUT /api/plugins/<id>/state`. The disabled state is stored and stays after a restart. Disabling does not delete the plugin's resource records, but stops its instance, timers, UI/assets/API surface and TC/XDP/Netfilter hooks, and the synthetic forward, egress NAT, DHCPv4 and IPv6 assignment plans it made
+- Changes in the plugin source directory are scanned within about 2 seconds (or every 2 seconds when the directory cannot be watched) and only mark an update as waiting; `veer plugin reload [ID...]` on the host checks and applies the candidate snapshot (so does a restart of the service). When applying fails, the old plugin instance, static assets and dataplane keep running. Ordinary files are hashed by content with a bounded SHA256; very large files count only with their metadata
+- For external plugins that register objects with `ebpf.loadObject()`, the existence and path of the object, the optional sha256, the program section/type and the references of hooks are checked; when a check fails the plugin returns `status=error`
+- The static assets of a plugin are at `/api/plugins/<id>/assets/` and need the Bearer token as well
+- `runtime.external_dataplane_attach=false` means that external plugins are not loaded into the dataplane; `true` means that trusted TC/XDP/Netfilter objects may be loaded by the contract of their placement. Objects of TC ABI v2 must declare the shared `tc_prog_chain_v4`, while Netfilter objects attach a native `bpf_link` directly and do not use the TC prog-array. Interfaces, hooks or namespaces that were not declared are never attached by themselves; in production enable it only for trusted objects
 
-### 1.5 获取插件 SDK 契约
+### 1.5 Get the plugin SDK contract
 
 `GET /api/plugin-sdk-contract`
 
-返回当前二进制生成的版本化控制 API、feature、资源限制、事件总线、持久 operation 以及 TC/XDP/Netfilter pipeline 契约。contract v9 的 `control.capabilities` 逐方法返回 `permissions`、`any_permissions`、`conditional_permissions`、`phases`、`contexts`、`max_request_bytes` 和 `max_response_bytes`；`operations` 返回 operation 状态集合与数量、字段、总存储和重试上限；`control_methods` 是由同一注册表生成的兼容列表。`tc_pipeline` 描述 ABI v2 的方向与 stage，`xdp_pipeline` 描述 24-entry prog-array、8 Hook 上限、仅 ingress 且必须显式接口的约束，`netfilter_pipeline` 描述 family、原生 Hook、语义 phase、namespace scope 和 placement 上限。该接口需要 Bearer Token，只支持 `GET`；第三方安装器可在 stage 前比较 `runtime.control_api_abi`、`runtime.tc_pipeline_abi` 和 `runtime.features`。本地 CI 可用 `veer plugin contract --check sdk/plugin/api-contract.json` 对同一结构做严格校验。
+Returns the versioned contracts generated from this binary: the control API, features, resource limits, event bus, persistent operations and the TC/XDP/Netfilter pipelines. `control.capabilities` of contract v9 gives for each method `permissions`, `any_permissions`, `conditional_permissions`, `phases`, `contexts`, `max_request_bytes` and `max_response_bytes`; `operations` gives the set of operation states and the limits for their number, fields, total storage and retries; `control_methods` is a compatibility list generated from the same registry. `tc_pipeline` describes the directions and stages of ABI v2, `xdp_pipeline` the prog-array with 24 entries, the limit of 8 hooks and the restriction to ingress with explicit interfaces, and `netfilter_pipeline` the families, native hooks, semantic phases, namespace scope and the limit of placements. The endpoint needs a Bearer token and supports only `GET`; a third-party installer can compare `runtime.control_api_abi`, `runtime.tc_pipeline_abi` and `runtime.features` before staging. A local CI can check the same structure strictly with `veer plugin contract --check sdk/plugin/api-contract.json`.
 
-## 2. 规则接口
+## 2. Rules
 
-### 2.1 获取规则列表
+### 2.1 List rules
 
 `GET /api/rules`
 
-支持过滤参数：
+Supported filters:
 
 - `id` / `ids`
 - `tag` / `tags`
@@ -1208,17 +1301,17 @@ perf report
 - `out_port`
 - `q`
 
-说明：
+Notes:
 
-- `protocol` 支持 `tcp`、`udp`、`tcp+udp`
-- `status` 支持 `running`、`stopped`、`error`
-- `q` 会匹配 `id`、备注、标签、接口、IP、端口、协议、状态、引擎字段
+- `protocol` supports `tcp`, `udp` and `tcp+udp`
+- `status` supports `running`, `stopped` and `error`
+- `q` matches `id`, remark, tag, interface, IP, port, protocol, state and the engine fields
 
-### 2.2 新增规则
+### 2.2 Add a rule
 
 `POST /api/rules`
 
-请求体示例：
+Example body:
 
 ```json
 {
@@ -1237,37 +1330,38 @@ perf report
 }
 ```
 
-规则：
+Rules:
 
-- 必填：`in_ip`、`in_port`、`out_ip`、`out_port`
-- `protocol` 允许：`tcp`、`udp`、`tcp+udp`
-- 省略 `protocol` 时默认 `tcp`
-- `engine_preference` 允许：`auto`、`userspace`、`kernel`
-- 省略 `engine_preference` 时默认 `auto`
-- 创建后默认 `enabled = true`
-- `transparent = true` 时必须省略 `out_source_ip`
-- `transparent = true` 时 `out_ip` 不能是宿主自己的地址（`127.0.0.0/8` 或宿主网卡上的地址）
-- `out_ip` 是宿主自己的地址时规则由用户态转发，不走内核，`fallback_reason` 说明原因
-- IPv6 规则可创建，但当前透明路径和内核接入条件仍主要按 IPv4 约束理解
+- Required: `in_ip`, `in_port`, `out_ip`, `out_port`
+- `protocol` can be `tcp`, `udp` or `tcp+udp`
+- Without `protocol` the default is `tcp`
+- `engine_preference` can be `auto`, `userspace` or `kernel`
+- Without `engine_preference` the default is `auto`
+- A new rule has `enabled = true`
+- With `transparent = true`, `out_source_ip` must be left out
+- With `transparent = true`, `out_ip` cannot be an address of the host itself (`127.0.0.0/8` or an address on one of its cards)
+- When `out_ip` is an address of the host itself, the rule is forwarded in userspace and not in the kernel, with the reason in `fallback_reason`
+- A veer built [without userspace forwarding](EDITIONS.md) refuses rules the kernel can never forward (`400`, with the field named in `issues`): `engine_preference` is `userspace`, `in_interface` or `out_interface` is missing, `in_ip` and `out_ip` are of different address families, or `out_ip` is an address of the host itself. The same applies to port ranges. Other rules that cannot be forwarded for the time being have `status` `error`, and `runtime_error` starts with `not forwarded:` and gives the reason; this does not affect `/readyz`
+- IPv6 rules can be created, but the conditions for the transparent path and for the kernel are still mainly to be understood for IPv4
 
-### 2.3 更新规则
+### 2.3 Update a rule
 
 `PUT /api/rules`
 
-请求体与新增类似，但必须包含 `id`。
+The body is like that for adding, but must contain `id`.
 
-说明：
+Notes:
 
-- 更新时保留原有 `enabled`
-- 更新成功后会触发规则重分布 / 引擎重规划
+- An update keeps the existing `enabled`
+- A successful update distributes the rules and plans the engines again
 
-### 2.4 启用或禁用规则
+### 2.4 Enable or disable a rule
 
 `POST /api/rules/toggle?id=<rule_id>`
 
-自动化客户端应使用 `POST /api/rules/enabled?id=<rule_id>&enabled=true` 或 `enabled=false` 设置明确状态。重复提交不会反转状态，启用时仍检查监听冲突；`enabled` 必须是单个 `true` 或 `false`。旧 `toggle` 接口保留，但不适合在超时后直接重试。
+Automated clients should set an explicit state with `POST /api/rules/enabled?id=<rule_id>&enabled=true` or `enabled=false`. Sending it again does not reverse the state, and enabling still checks for listener conflicts; `enabled` must be exactly one `true` or `false`. The old `toggle` endpoint is kept, but is not suited to a direct retry after a timeout.
 
-响应示例：
+Example response:
 
 ```json
 {
@@ -1276,11 +1370,11 @@ perf report
 }
 ```
 
-### 2.5 删除规则
+### 2.5 Delete a rule
 
 `DELETE /api/rules?id=<rule_id>`
 
-成功响应：
+Response on success:
 
 ```json
 {
@@ -1288,52 +1382,52 @@ perf report
 }
 ```
 
-### 2.6 校验规则批量请求
+### 2.6 Validate a batch of rules
 
 `POST /api/rules/validate`
 
-用途：
+Purpose:
 
-- 在真正写入前做字段校验、接口存在性校验和冲突检查
+- checks the fields, the existence of interfaces and conflicts before anything is written
 
-请求体字段：
+Fields of the body:
 
 - `create`
 - `update`
 - `delete_ids`
 - `set_enabled`
 
-成功时会返回 `valid = true` 和归一化后的内容。失败时返回 `valid = false`、`error`、`issues`。
+On success it returns `valid = true` and the normalized content. On failure it returns `valid = false`, `error` and `issues`.
 
-### 2.7 批量写入规则
+### 2.7 Write rules in a batch
 
 `POST /api/rules/batch`
 
-请求体字段：
+Fields of the body:
 
 - `create`
 - `update`
 - `delete_ids`
 - `set_enabled`
 
-说明：
+Notes:
 
-- 整体在一个事务内执行
-- 只触发一次规则重分布
+- runs as one transaction
+- distributes the rules only once
 
-## 3. 站点接口
+## 3. Sites
 
-### 3.1 获取站点列表
+### 3.1 List sites
 
 `GET /api/sites`
 
-返回 `[]SiteStatus`。
+Returns `[]SiteStatus`.
 
-### 3.2 新增站点
+### 3.2 Add a site
 
 `POST /api/sites`
 
-请求体示例：
+Example body:
 
 ```json
 {
@@ -1350,49 +1444,49 @@ perf report
 }
 ```
 
-规则：
+Rules:
 
-- 必填：`domain`、`backend_ip`
-- `domain` 规范化为小写 ASCII DNS 主机名（IDNA），去除末尾根域点；不接受 URL、端口或通配符。同协议的规范化域名不得重复，历史冲突记录会报告失败而不会任意覆盖路由
-- `backend_http_port` 和 `backend_https_port` 至少一个非 `0`
-- `quic` 默认 `false`；设为 `true` 时 `backend_https_port` 必须非 `0`
-- QUIC 使用入口 UDP `443`，复用 `backend_https_port` 作为后端 UDP 端口，并与普通 UDP 规则/范围参与监听冲突校验
-- QUIC 路由支持 v1/v2 Initial SNI；Veer 原样转发数据报，不终止 TLS。ECH、连接迁移，以及同一客户端端点复用多条连接时的未知 CID 轮换当前不保证可用
-- `listen_ip` 为空时默认 `0.0.0.0`
-- `transparent = true` 时必须省略 `backend_source_ip`
-- `transparent = true` 时 `backend_ip` 不能是宿主自己的地址（`127.0.0.0/8` 或宿主网卡上的地址）
-- 创建后默认 `enabled = true`
-- IPv6 站点监听和回源可走普通共享代理路径；透明模式仍限 IPv4
+- Required: `domain`, `backend_ip`
+- `domain` is normalized to a lowercase ASCII DNS host name (IDNA) without the trailing root dot; URLs, ports and wildcards are not accepted. Normalized domains must be unique per protocol, and conflicting old records report a failure instead of overwriting a route at random
+- At least one of `backend_http_port` and `backend_https_port` is not `0`
+- `quic` is `false` by default; when it is `true`, `backend_https_port` must not be `0`
+- QUIC uses UDP `443` at the entry and `backend_https_port` as the UDP port of the backend, and takes part in the conflict check of listeners with ordinary UDP rules/ranges
+- QUIC routing supports the SNI of v1/v2 Initial packets; Veer forwards the datagrams as they are and does not terminate TLS. ECH, connection migration, and a rotation to unknown CIDs when one client endpoint uses several connections are not guaranteed to work at present
+- An empty `listen_ip` means `0.0.0.0`
+- With `transparent = true`, `backend_source_ip` must be left out
+- With `transparent = true`, `backend_ip` cannot be an address of the host itself (`127.0.0.0/8` or an address on one of its cards)
+- A new rule has `enabled = true`
+- IPv6 listeners and backends of sites work through the ordinary shared proxy; the transparent mode is limited to IPv4
 
-### 3.3 更新站点
+### 3.3 Update a site
 
 `PUT /api/sites`
 
-必须带 `id`。
+`id` is required.
 
-### 3.4 启用或禁用站点
+### 3.4 Enable or disable a site
 
 `POST /api/sites/toggle?id=<site_id>`
 
-自动化客户端应使用 `POST /api/sites/enabled?id=<site_id>&enabled=true` 或 `enabled=false` 设置明确状态，重复请求不会反转状态。返回结构与 `toggle` 相同。
+Automated clients should set an explicit state with `POST /api/sites/enabled?id=<site_id>&enabled=true` or `enabled=false`; sending it again does not reverse the state. The response has the same structure as that of `toggle`.
 
-### 3.5 删除站点
+### 3.5 Delete a site
 
 `DELETE /api/sites?id=<site_id>`
 
-## 4. 端口范围接口
+## 4. Port ranges
 
-### 4.1 获取范围列表
+### 4.1 List ranges
 
 `GET /api/ranges`
 
-返回 `[]PortRangeStatus`。
+Returns `[]PortRangeStatus`.
 
-### 4.2 新增范围
+### 4.2 Add a range
 
 `POST /api/ranges`
 
-请求体示例：
+Example body:
 
 ```json
 {
@@ -1411,47 +1505,47 @@ perf report
 }
 ```
 
-规则：
+Rules:
 
-- 必填：`in_ip`、`start_port`、`end_port`、`out_ip`
+- Required: `in_ip`, `start_port`, `end_port`, `out_ip`
 - `start_port <= end_port`
-- `protocol` 允许：`tcp`、`udp`、`tcp+udp`
-- 省略 `protocol` 时默认 `tcp`
-- `out_start_port = 0` 时自动等于 `start_port`
-- 目标末端 `out_start_port + end_port - start_port` 不得超过 `65535`，历史配置和 worker 收到的范围同样检查
-- `transparent = true` 时必须省略 `out_source_ip`
-- `transparent = true` 时 `out_ip` 不能是宿主自己的地址（`127.0.0.0/8` 或宿主网卡上的地址）
-- 创建后默认 `enabled = true`
+- `protocol` can be `tcp`, `udp` or `tcp+udp`
+- Without `protocol` the default is `tcp`
+- `out_start_port = 0` means the same as `start_port`
+- The last target port `out_start_port + end_port - start_port` must not be above `65535`; old configurations and the ranges a worker receives are checked too
+- With `transparent = true`, `out_source_ip` must be left out
+- With `transparent = true`, `out_ip` cannot be an address of the host itself (`127.0.0.0/8` or an address on one of its cards)
+- A new rule has `enabled = true`
 
-用户态 rule/range worker 共用进程级监听预算：Linux 下为 `min(1024, RLIMIT_NOFILE / 8)`（极低限制下至少 1），其他平台为 1024。TCP+UDP 每端口占两个监听名额。超过预算的范围不会启动部分监听，也不会继续分配大批 goroutine；状态会返回明确的预算错误，应缩小范围或使用可用的内核转发。已部分成功的范围只重试失效监听，不重绑健康端口。
+The userspace workers of rules and ranges share a budget of listeners per process: `min(1024, RLIMIT_NOFILE / 8)` on Linux (at least 1 under a very low limit) and 1024 on other platforms. TCP+UDP takes two listeners per port. A range beyond the budget does not start part of its listeners and takes no further resources; its state reports the budget error clearly, and the range should be made smaller or forwarded by the kernel where possible. A range that succeeded in part tries only the failed listeners again and does not rebind healthy ports.
 
-### 4.3 更新范围
+### 4.3 Update a range
 
 `PUT /api/ranges`
 
-必须带 `id`。
+`id` is required.
 
-### 4.4 启用或禁用范围
+### 4.4 Enable or disable a range
 
 `POST /api/ranges/toggle?id=<range_id>`
 
-### 4.5 删除范围
+### 4.5 Delete a range
 
 `DELETE /api/ranges?id=<range_id>`
 
-## 5. Egress NAT 接口
+## 5. Egress NAT
 
-### 5.1 获取 Egress NAT 列表
+### 5.1 List egress NAT
 
 `GET /api/egress-nats`
 
-返回 `[]EgressNATStatus`。
+Returns `[]EgressNATStatus`.
 
-### 5.2 新增 Egress NAT
+### 5.2 Add egress NAT
 
 `POST /api/egress-nats`
 
-请求体示例：
+Example body:
 
 ```json
 {
@@ -1464,52 +1558,52 @@ perf report
 }
 ```
 
-规则：
+Rules:
 
-- 必填：`parent_interface`、`out_interface`
-- `child_interface` 可选
-- `child_interface` 为空表示接管该 `parent_interface` 下所有可接管子接口
-- `child_interface = "*"` 会被规范化成空字符串
-- `protocol` 必须包含一个或多个：`tcp`、`udp`、`icmp`
-- 省略 `protocol` 时默认 `tcp+udp`
-- `nat_type` 允许：`symmetric`、`full_cone`
-- 省略 `nat_type` 时默认 `symmetric`
-- `out_source_ip` 可选，但必须是 `out_interface` 上的本地 IPv4
-- 核心 Egress NAT 不保存 `redirect_mode`。`out_interface` 是不做 ARP 的以太网设备时（VPN 插件的 `veervpn*`/`veerwg*` 边界、`veerwan`、关闭 ARP 的 veth），TC 路径自动用该设备自己的 MAC 作为源和目的 MAC 直接重定向（等同 `prepared_l2`），这与内核邻居解析对这类设备给出的结果相同，但省去逐包 FIB 查找和 `bpf_redirect_neigh`
-- `parent_interface` / `child_interface` / `out_interface` 之间不能形成非法重叠
-- 启用的子接口规则按协议覆盖父接口默认规则；其余子接口和协议继续继承默认出口，创建顺序不影响优先级
-- 相同接口范围上不能重复配置相交协议；不同子接口或不相交协议可以共存
-- 覆盖规则暂时缺少接口或出口、或无法应用时，不会由父接口默认 NAT 接管其协议；禁用或删除覆盖规则后恢复继承
-- 默认规则当前所有子接口和协议均被覆盖时，状态为 `overridden`，配置仍保持启用，新增子接口后会重新生效
-- 创建后默认 `enabled = true`
+- Required: `parent_interface`, `out_interface`
+- `child_interface` is optional
+- An empty `child_interface` takes over all child interfaces of `parent_interface` that can be taken over
+- `child_interface = "*"` is normalized to an empty string
+- `protocol` must contain one or more of `tcp`, `udp` and `icmp`
+- Without `protocol` the default is `tcp+udp`
+- `nat_type` can be `symmetric` or `full_cone`
+- Without `nat_type` the default is `symmetric`
+- `out_source_ip` is optional, but must be a local IPv4 address on `out_interface`
+- Core egress NAT does not store a `redirect_mode`. When `out_interface` is an Ethernet device without ARP (the `veervpn*`/`veerwg*` borders of the VPN plugin, `veerwan`, a veth with ARP off), the TC path redirects directly with the device's own MAC as the source and destination MAC (like `prepared_l2`). This gives the same result as the kernel's neighbour resolution for such devices, but saves the FIB lookup per packet and `bpf_redirect_neigh`
+- `parent_interface`, `child_interface` and `out_interface` must not overlap in an invalid way
+- An enabled rule for a child interface overrides the parent's default rule per protocol; the other child interfaces and protocols keep inheriting the default exit, and the order of creation does not affect the priority
+- Protocols that overlap cannot be configured twice for the same scope of interfaces; different child interfaces or protocols that do not overlap can coexist
+- When an overriding rule has no interface or exit for the time being, or cannot be applied, the parent's default NAT does not take over its protocols; disabling or deleting the overriding rule brings the inheritance back
+- When all current child interfaces and protocols of a default rule are overridden, its state is `overridden`; the configuration stays enabled and takes effect again when a child interface is added
+- A new rule has `enabled = true`
 
-### 5.3 更新 Egress NAT
+### 5.3 Update egress NAT
 
 `PUT /api/egress-nats`
 
-必须带 `id`，更新时保留原有 `enabled`。
+`id` is required, and the update keeps the existing `enabled`.
 
-### 5.4 启用或禁用 Egress NAT
+### 5.4 Enable or disable egress NAT
 
 `POST /api/egress-nats/toggle?id=<egress_nat_id>`
 
-### 5.5 删除 Egress NAT
+### 5.5 Delete egress NAT
 
 `DELETE /api/egress-nats?id=<egress_nat_id>`
 
-## 6. 托管网络接口
+## 6. Managed networks
 
-### 6.1 获取托管网络列表
+### 6.1 List managed networks
 
 `GET /api/managed-networks`
 
-返回 `[]ManagedNetworkStatus`。
+Returns `[]ManagedNetworkStatus`.
 
-### 6.2 新增托管网络
+### 6.2 Add a managed network
 
 `POST /api/managed-networks`
 
-请求体示例：
+Example body:
 
 ```json
 {
@@ -1534,49 +1628,49 @@ perf report
 }
 ```
 
-规则：
+Rules:
 
-- 必填：`name`、`bridge`
-- `bridge_mode` 允许：`create`、`existing`
-- 省略 `bridge_mode` 时默认 `create`
-- `ipv6_assignment_mode` 允许：`single_128`、`prefix_64`
-- 客户机接口消失（例如虚拟机销毁）后，Veer 删除自己为它加在 bridge 上的 `/128`（`prefix_64` 时为 `/64`）路由；每次 reconcile（包括 `reload-runtime`）还会清理 bridge 上落在 `ipv6_parent_prefix` 内、长度与分配一致、`proto static` 且没有分配在用的路由，例如热重启期间或旧版本遗留的
-- `bridge_mtu` 仅在 `create` 模式生效，范围为 `0-65535`
-- `existing` 模式下 `bridge_mtu` 和 `bridge_vlan_aware` 会被归零
-- `existing` 模式要求目标 bridge 已存在于宿主机
-- 没有端口的 bridge 在第一个端口加入前没有 MAC（全 0），DHCPv4 在这之前无法监听，状态里会提示；第一个客户机接入后自动恢复，也可以给 bridge 固定一个 MAC（例如 `/etc/network/interfaces` 里的 `hwaddress`）
-- `create` 模式要求 bridge 名称不与非 bridge 接口冲突
-- 创建后默认 `enabled = true`
+- Required: `name`, `bridge`
+- `bridge_mode` can be `create` or `existing`
+- Without `bridge_mode` the default is `create`
+- `ipv6_assignment_mode` can be `single_128` or `prefix_64`
+- When a guest's interface disappears (a virtual machine is destroyed, for example), Veer deletes the `/128` route it added for it on the bridge (`/64` with `prefix_64`). Every reconcile (including `reload-runtime`) also cleans up routes on the bridge that are inside `ipv6_parent_prefix`, have the length of the assignments, are `proto static` and are not used by any assignment, such as those left over from a hot restart or an old version
+- `bridge_mtu` only has an effect in `create` mode, with a range of `0-65535`
+- In `existing` mode `bridge_mtu` and `bridge_vlan_aware` are set to zero
+- `existing` mode requires the bridge to exist on the host already
+- A bridge without ports has no MAC (all 0) until its first port joins, and DHCPv4 cannot listen before that; the state says so. It recovers by itself when the first guest is connected, or you can give the bridge a fixed MAC (with `hwaddress` in `/etc/network/interfaces`, for example)
+- `create` mode requires that the name of the bridge is not taken by an interface that is not a bridge
+- A new rule has `enabled = true`
 
-### 6.3 更新托管网络
+### 6.3 Update a managed network
 
 `PUT /api/managed-networks`
 
-必须带 `id`，更新时保留原有 `enabled`。
+`id` is required, and the update keeps the existing `enabled`.
 
-### 6.4 启用或禁用托管网络
+### 6.4 Enable or disable a managed network
 
 `POST /api/managed-networks/toggle?id=<managed_network_id>`
 
-### 6.5 删除托管网络
+### 6.5 Delete a managed network
 
 `DELETE /api/managed-networks?id=<managed_network_id>`
 
-### 6.6 持久化 create 模式 bridge
+### 6.6 Make a create-mode bridge persistent
 
 `POST /api/managed-networks/persist-bridge?id=<managed_network_id>`
 
-用途：
+Purpose:
 
-- 把 `create` 模式下的 bridge 写入宿主机 `/etc/network/interfaces`
-- 写入成功后，把该托管网络切换成 `existing` 模式
+- writes a bridge in `create` mode into `/etc/network/interfaces` of the host
+- after it has been written, switches the managed network to `existing` mode
 
-仅支持：
+Supported only for:
 
 - Linux
 - `bridge_mode = create`
 
-成功响应示例：
+Example response on success:
 
 ```json
 {
@@ -1587,11 +1681,11 @@ perf report
 }
 ```
 
-### 6.7 触发托管网络运行时重载
+### 6.7 Reload the runtime of managed networks
 
 `POST /api/managed-networks/reload-runtime`
 
-正常运行时会把重载异步排队，响应示例：
+In normal operation the reload is queued and runs asynchronously; example response:
 
 ```json
 {
@@ -1599,13 +1693,13 @@ perf report
 }
 ```
 
-`status = queued` 只表示请求已进入本机重载队列，不表示应用已经完成。没有运行中重载循环的特殊环境可能同步返回 `success` 或 `fallback`；正常部署应通过 `/api/managed-networks/runtime-status` 观察后续结果。
+`status = queued` only means that the request is in the host's reload queue, not that it has been applied. A special environment without a running reload loop may return `success` or `fallback` synchronously; a normal deployment should watch the result through `/api/managed-networks/runtime-status`.
 
-### 6.8 修复托管网络宿主机状态
+### 6.8 Repair the host state of managed networks
 
 `POST /api/managed-networks/repair`
 
-响应示例：
+Example response:
 
 ```json
 {
@@ -1615,7 +1709,7 @@ perf report
 }
 ```
 
-如果只做了部分修复，还可能返回：
+When only part was repaired, it may also return:
 
 ```json
 {
@@ -1625,13 +1719,13 @@ perf report
 }
 ```
 
-其中 `guest_links` 可能包含 PVE guest 侧链路名，例如 `fwpr100p0->vmbr0`、`tap100i0->vmbr0`、`veth101i0->vmbr0`。
+`guest_links` may contain the names of links on the PVE guest side, such as `fwpr100p0->vmbr0`, `tap100i0->vmbr0` and `veth101i0->vmbr0`. Of a guest with `firewall=1` only `fwpr*` is put back on the bridge: its `tap*` or `veth*` belongs to the `fwbr*` that PVE makes for it (PVE's nftables firewall makes none; there the guest's own link is the bridge's port). Links in a `fwbr*`, or in the `<bridge>v<tag>` PVE makes for a VLAN on a bridge that is not VLAN aware, are never moved.
 
-### 6.9 获取托管网络运行时重载状态
+### 6.9 Get the reload state of managed networks
 
 `GET /api/managed-networks/runtime-status`
 
-响应字段包括：
+The response fields include:
 
 - `pending`
 - `due_at`
@@ -1644,29 +1738,29 @@ perf report
 - `last_applied_summary`
 - `last_error`
 
-状态值语义：
+Meaning of the values:
 
-- `last_result` 为 `success`、`partial` 或 `fallback`；重载尚未完成时可以为空
-- `last_request_source` 为 `manual`、`link_change`、`addr_change` 或 `drift_check`
-- 这是全局“最新一次重载”的状态快照，不包含 request ID。后续链路、地址变化或漂移检查触发的自动重载可能覆盖先前手动请求的字段，调用方不能用它关联某一次请求
+- `last_result` is `success`, `partial` or `fallback`; it can be empty while a reload has not finished
+- `last_request_source` is `manual`, `link_change`, `addr_change` or `drift_check`
+- This is a snapshot of the latest reload overall and has no request ID. An automatic reload caused later by a link or address change or by the drift check may overwrite the fields of an earlier manual request, so callers cannot use it to follow one particular request
 
-## 7. 托管网络固定 DHCPv4 保留
+## 7. Fixed DHCPv4 reservations of managed networks
 
-### 7.1 获取固定保留列表
+### 7.1 List reservations
 
 `GET /api/managed-network-reservations`
 
-返回 `[]ManagedNetworkReservationStatus`。
+Returns `[]ManagedNetworkReservationStatus`.
 
-### 7.2 获取保留候选
+### 7.2 Get candidates for reservations
 
 `GET /api/managed-network-reservation-candidates`
 
-用途：
+Purpose:
 
-- 从托管 bridge 当前学习到的 MAC / guest 元信息里给出一键固定保留候选
+- offers candidates for a reservation with one click, from the MACs learned on the managed bridge and the guest metadata
 
-常见字段：
+Common fields:
 
 - `suggested_ipv4`
 - `ipv4_candidates`
@@ -1674,11 +1768,11 @@ perf report
 - `status`
 - `existing_reservation_*`
 
-### 7.3 新增固定保留
+### 7.3 Add a reservation
 
 `POST /api/managed-network-reservations`
 
-请求体示例：
+Example body:
 
 ```json
 {
@@ -1689,26 +1783,26 @@ perf report
 }
 ```
 
-规则：
+Rules:
 
-- `managed_network_id` 必须存在，且对应托管网络 `ipv4_enabled = true`
-- `mac_address` 必须是有效以太网 MAC，写入时会归一化为小写
-- `ipv4_address` 必须落在该托管网络的 `ipv4_cidr` 内
-- `ipv4_address` 不能等于托管网络网关地址
-- `ipv4_address` 必须是可用 host 地址
-- 同一托管网络内，`mac_address` 和 `ipv4_address` 都不能与现有保留冲突
+- `managed_network_id` must exist, and the managed network must have `ipv4_enabled = true`
+- `mac_address` must be a valid Ethernet MAC and is normalized to lower case when written
+- `ipv4_address` must be inside the managed network's `ipv4_cidr`
+- `ipv4_address` cannot be the gateway address of the managed network
+- `ipv4_address` must be a usable host address
+- Within one managed network, neither `mac_address` nor `ipv4_address` may conflict with an existing reservation
 
-### 7.4 更新固定保留
+### 7.4 Update a reservation
 
 `PUT /api/managed-network-reservations`
 
-必须带 `id`。
+`id` is required.
 
-### 7.5 删除固定保留
+### 7.5 Delete a reservation
 
 `DELETE /api/managed-network-reservations?id=<reservation_id>`
 
-成功响应：
+Response on success:
 
 ```json
 {
@@ -1716,26 +1810,26 @@ perf report
 }
 ```
 
-## 8. IPv6 Assignment 接口
+## 8. IPv6 assignments
 
-### 8.1 获取 IPv6 Assignment 列表
+### 8.1 List IPv6 assignments
 
 `GET /api/ipv6-assignments`
 
-返回 `[]IPv6Assignment`，并附带运行时计数：
+Returns `[]IPv6Assignment` with runtime counters:
 
 - `ra_advertisement_count`
 - `dhcpv6_reply_count`
 - `runtime_status`
 - `runtime_detail`
 
-目标接口暂时不存在时（例如 guest 停机或重启时它的 tap 被删除），分配进入 `draining`，`runtime_detail` 说明目标接口已不存在。这时它的路由、proxy NDP、RA 和 DHCPv6 都会撤掉，但不算错误，也不影响就绪状态。同名接口重新出现时（guest 重启后），下一次 reload 会恢复这些配置：接口创建事件会触发这次 reload，每 10 秒一次的漂移检查也会兜底。托管网络的一次 reload 留下问题时，会按 5 秒起、最长 1 分钟的退避自动重试，直到成功。
+When the target interface does not exist for the time being (the tap of a guest is deleted when the guest stops or restarts, for example), the assignment becomes `draining` and `runtime_detail` says that the target interface is gone. Its routes, proxy NDP, RA and DHCPv6 are withdrawn, but this is not an error and does not affect readiness. When an interface of the same name appears again (after the guest restarts), the next reload brings the configuration back: the event for the new interface causes the reload, and the drift check every 10 seconds is the safety net. When a reload of managed networks leaves problems behind, it is tried again with a backoff from 5 seconds up to 1 minute until it succeeds.
 
-### 8.2 新增 IPv6 Assignment
+### 8.2 Add an IPv6 assignment
 
 `POST /api/ipv6-assignments`
 
-请求体示例：
+Example body:
 
 ```json
 {
@@ -1747,77 +1841,77 @@ perf report
 }
 ```
 
-规则：
+Rules:
 
-- 必填：`parent_interface`、`target_interface`、`parent_prefix`
-- `assigned_prefix` 是当前主字段
-- 兼容旧字段：也可用 `address` + `prefix_len` 提交，服务端会回填 `assigned_prefix`
-- `parent_prefix` 必须是有效 IPv6 CIDR
-- `assigned_prefix` 必须是有效 IPv6 CIDR 或可推导出的 IPv6 地址前缀
-- `parent_prefix` 必须存在于所选 `parent_interface`
-- `assigned_prefix` 必须包含在 `parent_prefix` 中
-- `assigned_prefix` 不能和已有 IPv6 Assignment 重叠
-- 如果 `address` 已经在宿主机存在，也会被拒绝
-- 创建后默认 `enabled = true`
+- Required: `parent_interface`, `target_interface`, `parent_prefix`
+- `assigned_prefix` is the main field now
+- The old fields still work: `address` + `prefix_len` can be sent instead, and the server fills in `assigned_prefix`
+- `parent_prefix` must be a valid IPv6 CIDR
+- `assigned_prefix` must be a valid IPv6 CIDR or an IPv6 address prefix from which one can be derived
+- `parent_prefix` must exist on the chosen `parent_interface`
+- `assigned_prefix` must be inside `parent_prefix`
+- `assigned_prefix` cannot overlap an existing IPv6 assignment
+- An `address` that already exists on the host is refused too
+- A new rule has `enabled = true`
 
-### 8.3 更新 IPv6 Assignment
+### 8.3 Update an IPv6 assignment
 
 `PUT /api/ipv6-assignments`
 
-必须带 `id`。
+`id` is required.
 
-### 8.4 删除 IPv6 Assignment
+### 8.4 Delete an IPv6 assignment
 
 `DELETE /api/ipv6-assignments?id=<assignment_id>`
 
-## 9. Worker 与运行时接口
+## 9. Workers and runtime
 
-### 9.1 获取 Worker 列表
+### 9.1 List workers
 
 `GET /api/workers`
 
-查询参数：
+Query parameters:
 
 - `page`
 - `page_size`
 
-说明：
+Notes:
 
-- `page_size` 最大 `1000`
-- 不传 `page_size` 时返回全部 worker
-- 该接口会把规则 worker、范围 worker、共享站点 worker、kernel worker、egress_nat worker 合并返回
-- 顶层 `dataplane` 与 `plugins` 返回完整 reconcile 状态和错误详情，用于确认数据库期望状态是否已经应用到运行态
+- `page_size` is at most `1000`
+- Without `page_size` all workers are returned
+- The endpoint returns rule workers, range workers, shared site workers, the kernel worker and the egress_nat worker together
+- The top-level `dataplane` and `plugins` return the full state and errors of reconcile, to see whether the desired state in the database has been applied to the runtime
 
-### 9.2 获取内核运行时
+### 9.2 Get the kernel runtime
 
 `GET /api/kernel/runtime`
 
-用途：
+Purpose:
 
-- 查看当前内核 dataplane 是否可用
-- 查看 `tc` / `xdp` 当前 attach、entries、map 占用、retry、自愈和诊断信息
+- shows whether the kernel dataplane is available
+- shows the current attachments, entries, map fill, retries, self-healing and diagnostics of `tc` / `xdp`
 
-查询参数：
+Query parameters:
 
-- `refresh=1`: 跳过共享快照缓存，强制刷新一次运行时视图
+- `refresh=1`: skips the shared snapshot cache and refreshes the runtime view
 
-也可以通过请求头 `Cache-Control: no-cache` 达到同样的强制刷新效果。
+The request header `Cache-Control: no-cache` has the same effect.
 
-对接建议：
+Advice for integrations:
 
-- 适合做排障和可视化
-- 不建议把所有字段当成稳定契约硬编码
+- well suited to troubleshooting and visualization
+- do not hard-code all fields as a stable contract
 
-### 9.3 忽略一条内核运行时提示
+### 9.3 Dismiss a kernel runtime note
 
 `POST /api/kernel/runtime/dismiss-note`
 
-用途：
+Purpose:
 
-- 让前端或外部控制台隐藏一条已确认的运行时提示
-- 只影响控制面展示，不会修改 dataplane 规则或内核 map
+- lets the frontend or an external console hide a runtime note that has been seen
+- only affects what the control plane shows and does not change dataplane rules or kernel maps
 
-请求体示例：
+Example body:
 
 ```json
 {
@@ -1825,7 +1919,7 @@ perf report
 }
 ```
 
-成功响应：
+Response on success:
 
 ```json
 {
@@ -1835,27 +1929,27 @@ perf report
 }
 ```
 
-### 9.4 内核内存与 eBPF CPU
+### 9.4 Kernel memory and eBPF CPU
 
 `GET /api/kernel/memory`
 
-用途：
+Purpose:
 
-- 查看 daemon 的 eBPF map 和程序占用的内核内存，诊断页“当前内核承载”卡片使用
-- 内核已在统计时，查看这些程序累计的运行时间和次数
+- shows the kernel memory taken by the daemon's eBPF maps and programs; the card "Kernel Assignments" on the diagnostics page uses it
+- when the kernel is already counting, shows the total running time and number of runs of these programs
 
-数据来自 daemon 自己持有的文件描述符：`/proc/self/fd` 里链接为 `anon_inode:bpf-map` 或 `anon_inode:bpf-prog` 的描述符，读它的 `/proc/self/fdinfo/<fd>`（`memlock`、`map_id`/`prog_id`、key/value 大小、容量、`run_time_ns`、`run_cnt`），再对同一描述符取一次对象信息（名字、程序 JIT 长度）。同一对象的多个描述符按 id 只计一次；BPF link 跳过。只在请求时读取，结果复用 5 秒，不往任何 eBPF 程序里加东西，也不开启任何内核统计。插件 worker 进程持有的对象不在其中；只被程序引用、daemon 不持有描述符的 map 也不在其中。只读模式下照常可用。
+The data comes from the file descriptors the daemon itself holds: for descriptors in `/proc/self/fd` whose link is `anon_inode:bpf-map` or `anon_inode:bpf-prog`, it reads `/proc/self/fdinfo/<fd>` (`memlock`, `map_id`/`prog_id`, key/value size, capacity, `run_time_ns`, `run_cnt`) and once the object information of the same descriptor (the name, the JIT length of a program). Several descriptors of one object count once, by id; BPF links are skipped. It is read only on request and the result is reused for 5 seconds; nothing is added to any eBPF program and no kernel statistics are turned on. Objects held by the plugin worker process are not included, nor are maps that only programs refer to and for which the daemon holds no descriptor. It works in read-only mode too.
 
-`memlock` 的含义随内核不同，`accuracy` 给出本机适用哪一种：
+The meaning of `memlock` depends on the kernel, and `accuracy` says which one applies on this host:
 
-- `usage`（内核 6.4 起）：map 的实际占用（`map_mem_usage`）；预分配的 hash map 按容量计，空的 LPM trie 为 0
-- `footprint`（更早的内核）：5.11 到 6.3 是创建时的容量（key、value 按 8 字节取整后乘 `max_entries`，per-CPU map 再乘 CPU 数），是估算；5.11 之前是计入 map 的页数
+- `usage` (from kernel 6.4 on): what the map really uses (`map_mem_usage`); a preallocated hash map counts with its capacity, and an empty LPM trie is 0
+- `footprint` (earlier kernels): from 5.11 to 6.3 it is the capacity at creation (key and value rounded up to 8 bytes, times `max_entries`, and times the number of CPUs for a per-CPU map), an estimate; before 5.11 it is the number of pages charged to the map
 
-程序的 `memlock` 是程序结构和翻译后指令所占的页（`program_translated_bytes`）；JIT 机器码另算，按 `jited_len` 向上取整到 4096 字节（`program_jited_bytes`）。
+`memlock` of a program is the pages of the program structure and the translated instructions (`program_translated_bytes`); the JIT machine code counts separately, as `jited_len` rounded up to 4096 bytes (`program_jited_bytes`).
 
-`cpu` 只在内核已经计数时有数：`kernel.bpf_stats_enabled` 为 1 时，`run_time_ns`、`run_count` 是 daemon 全部程序之和（tail call 计入入口程序），`sampled_at_ns` 是读取时的 CLOCK_MONOTONIC，两次结果之差即可算出单核占比和每秒次数。为 0 时只返回 `"bpf_stats_enabled": false`：开启这个 sysctl 会在每次程序运行时多读两次时钟，Veer 不会替用户开启。读不到这个 sysctl 时没有 `cpu`。
+`cpu` has numbers only when the kernel is counting already: when `kernel.bpf_stats_enabled` is 1, `run_time_ns` and `run_count` are the sums over all programs of the daemon (tail calls count with the entry program) and `sampled_at_ns` is CLOCK_MONOTONIC at the time of reading, so the difference between two results gives the share of one core and the runs per second. When it is 0, only `"bpf_stats_enabled": false` is returned: with this sysctl on, every program run reads the clock twice more, and Veer does not turn it on for you. When the sysctl cannot be read there is no `cpu`.
 
-成功响应示例：
+Example response on success:
 
 ```json
 {
@@ -1871,32 +1965,76 @@ perf report
   "scanned_fds": 149,
   "maps": [
     {"name": "flows_v4", "id": 812, "type": "Hash", "key_size": 20, "value_size": 104, "max_entries": 131072, "bytes": 25167584, "owner": "tc"},
-    {"name": "reply_l2_cache_", "id": 828, "type": "LRUHash", "key_size": 20, "value_size": 12, "max_entries": 131072, "bytes": 13632512, "owner": "tc"}
+    {"name": "reply_l2_cache_", "id": 828, "type": "LRUHash", "key_size": 20, "value_size": 12, "max_entries": 1, "bytes": 1128, "owner": "tc"}
   ],
   "cpu": {"bpf_stats_enabled": false}
 }
 ```
 
-示例取自内核 6.12、3.9 GB 内存、只有 TC 引擎带出口 NAT 的默认配置（`maps` 只列了前两项），与 `bpftool map show` 逐个 map 一致；读一次约 6 毫秒。`kernel.bpf_stats_enabled` 为 1 时 `cpu` 形如 `{"bpf_stats_enabled": true, "run_time_ns": 12357227, "run_count": 1507, "sampled_at_ns": 17047121588977}`。
+The example was taken on kernel 6.12 with 3.9 GB of memory and the default configuration with only the TC engine and egress NAT (`maps` shows just the first two items). It matches `bpftool map show` map by map, and one read takes about 6 milliseconds. When `kernel.bpf_stats_enabled` is 1, `cpu` looks like `{"bpf_stats_enabled": true, "run_time_ns": 12357227, "run_count": 1507, "sampled_at_ns": 17047121588977}`.
 
-- `maps` 包含全部 map，按 `bytes` 从大到小；`owner` 为 `tc` 或 `xdp` 时属于该引擎当前加载的对象，空表示其他对象（插件流水线、监听器等）。引擎正在 reconcile 时不等待，这一次不标 owner
-- 没有 eBPF 的平台返回 `{}`
-- CLI：`veer show kernel-memory`
+- `maps` has all maps, from large to small by `bytes`; `owner` is `tc` or `xdp` for maps of the object that engine has loaded, and empty for other objects (the plugin pipeline, listeners and so on). When the engine is reconciling, the call does not wait and leaves out the owner this time
+- Platforms without eBPF return `{}`
+- CLI: `veer show kernel-memory`
 
-## 10. 统计接口
+### 9.5 Packet drops
 
-### 10.1 规则统计
+`GET /api/diagnostics/drops`: the running watch so far, or the last one (kept until the daemon restarts).
+
+`POST /api/diagnostics/drops`: starts a watch. Body: `{"seconds": 10}`, from 1 to 60; without it 10. It ends by itself.
+
+`DELETE /api/diagnostics/drops`: ends the running watch now.
+
+All three return the same view. See "Packet drops" in [KERNEL.md](KERNEL.md#packet-drops) for what a watch sees and what it does not.
+
+```json
+{
+  "state": "finished",
+  "seconds": 10,
+  "elapsed_seconds": 10.0,
+  "has_reasons": true,
+  "has_packets": true,
+  "packets": 14,
+  "bytes": 1204,
+  "handed_over": 0,
+  "other_namespaces": 3,
+  "not_recorded": 0,
+  "entries_left_out": 0,
+  "entries": [
+    {
+      "packets": 14, "bytes": 1204,
+      "reason": "NO_SOCKET", "reason_code": 3, "function": "tcp_v4_rcv",
+      "interface": "ppp0", "ifindex": 7, "protocol": "IPv4", "transport": "TCP",
+      "example": {"length": 60, "source": "198.51.100.7", "source_port": 40112, "destination": "192.0.2.10", "destination_port": 23}
+    }
+  ],
+  "cards": [{"interface": "eth0", "ifindex": 2, "rx_missed": 15, "rx_errors": 0, "tx_errors": 0}]
+}
+```
+
+- `state`: `idle` (no watch since the start of the daemon; no other fields), `running` or `finished`. `error` takes the place of the counts when they could not be read
+- `entries`: the most packets first, 200 at most (`entries_left_out` counts the others); `bytes` is the sum of the packet lengths. `packets` and `bytes` at the top are the sums over all of them
+- `reason` is the kernel's name without `SKB_DROP_REASON_`, and empty for a number the kernel has no name for; `reason` and `reason_code` are missing when `has_reasons` is `false` (before Linux 5.17)
+- `interface` is empty for an interface that is gone, and `ifindex` 0 for a packet without one. `example` is missing when `has_packets` is `false` (a kernel without type information); its addresses are there for IPv4 and IPv6, its ports for TCP and UDP
+- `handed_over`: packets that went to the optional kernel module. `other_namespaces`: packets dropped in other network namespaces. `not_recorded`: packets the table had no room for (1024 different ones)
+- `cards`: interfaces whose own counters went up during the watch
+- Errors: `400` for `seconds` out of range, `409` when a watch is running, `500` when the kernel does not take the program
+- It works in read-only mode. CLI: `veer drops [--seconds N] [--json]`
+
+## 10. Statistics
+
+### 10.1 Rule statistics
 
 `GET /api/rules/stats`
 
-查询参数：
+Query parameters:
 
 - `page`
-- `page_size`
+- `page_size` (20 by default, at most `5000`; a larger value counts as the maximum; the same in 10.2 and 10.3)
 - `sort_key`
 - `sort_asc`
 
-`sort_key` 允许：
+`sort_key` can be:
 
 - `rule_id`
 - `remark`
@@ -1908,18 +2046,18 @@ perf report
 - `bytes_in`
 - `bytes_out`
 
-### 10.2 范围统计
+### 10.2 Range statistics
 
 `GET /api/ranges/stats`
 
-查询参数与 `GET /api/rules/stats` 相同：
+The query parameters are those of `GET /api/rules/stats`:
 
 - `page`
 - `page_size`
 - `sort_key`
 - `sort_asc`
 
-`sort_key` 允许：
+`sort_key` can be:
 
 - `range_id`
 - `remark`
@@ -1931,18 +2069,18 @@ perf report
 - `bytes_in`
 - `bytes_out`
 
-### 10.3 Egress NAT 统计
+### 10.3 Egress NAT statistics
 
 `GET /api/egress-nats/stats`
 
-查询参数与 `GET /api/rules/stats` 相同：
+The query parameters are those of `GET /api/rules/stats`:
 
 - `page`
 - `page_size`
 - `sort_key`
 - `sort_asc`
 
-`sort_key` 允许：
+`sort_key` can be:
 
 - `egress_nat_id`
 - `parent_interface`
@@ -1958,7 +2096,7 @@ perf report
 - `bytes_in`
 - `bytes_out`
 
-响应项会补充 Egress NAT 元信息，例如：
+The items also have metadata of the egress NAT, for example:
 
 - `parent_interface`
 - `child_interface`
@@ -1967,20 +2105,50 @@ perf report
 - `protocol`
 - `nat_type`
 
-### 10.4 站点统计
+Exit targets declared by plugins (`egress_target_plans`, such as the exits of `vpn_core`) are in the list as well, sorted and paged together with egress NAT. Traffic that matched an egress NAT and was then steered to an exit target counts only for the target and not for that egress NAT. Items of targets have these additional fields (an ordinary egress NAT does not):
+
+- `egress_id`: the number of the target
+- `plugin_id`: the plugin that declared it
+- `remark`: the remark of the target, left out when there is none
+
+`egress_nat_id` of a target is its kernel rule ID (`0xFFFF0000 | egress_id`, the `rule_id` of `GET /api/egress-targets`); `parent_interface`, `child_interface`, `protocol` and `nat_type` are empty, because they depend on the egress NAT that each flow matched.
+
+```json
+{
+  "egress_nat_id": 4294965761,
+  "active_conns": 30,
+  "total_conns": 1840,
+  "bytes_in": 734003200,
+  "bytes_out": 8589934592,
+  "speed_in": 1572864,
+  "speed_out": 20971520,
+  "nat_table_size": 12,
+  "parent_interface": "",
+  "child_interface": "",
+  "out_interface": "veervpn1",
+  "out_source_ip": "",
+  "protocol": "",
+  "nat_type": "",
+  "egress_id": 64001,
+  "plugin_id": "vpn_core",
+  "remark": "VPN exit-hk"
+}
+```
+
+### 10.4 Site statistics
 
 `GET /api/sites/stats`
 
-说明：
+Notes:
 
-- 返回数组
-- 不分页
+- returns an array
+- is not paged
 
-### 10.5 当前连接数
+### 10.5 Current connections
 
 `GET /api/stats/current-conns`
 
-响应示例：
+Example response:
 
 ```json
 {
@@ -2006,23 +2174,30 @@ perf report
     {
       "egress_nat_id": 1,
       "current_conns": 4
+    },
+    {
+      "egress_nat_id": 4294965761,
+      "current_conns": 42,
+      "egress_id": 64001
     }
   ]
 }
 ```
 
-用途：
+Items with `egress_id` are exit targets of plugins, with the same `egress_nat_id` as in 10.3 (the kernel rule ID of the target); the number is the sum of its TCP connections, UDP and ICMP sessions.
 
-- 按需拿实时连接数
-- 避免每轮都重新拉整张统计表
+Purpose:
 
-## 11. 终端表接口
+- gets live connection counts on demand
+- avoids fetching the whole statistics table again each time
 
-终端表按 MAC 地址记录 LAN 上的终端，在 TC 数据面里按终端计数、限速和断流，只管经路由器上网的 IPv4 Egress NAT 流量。计数、限速和断流要配置 `device_table: true`（启动时读取），列表、删除记录和清理不需要；设计、范围和限制见 [DEVICES.md](DEVICES.md)。读接口在只读模式下照常，写接口返回 423。错误响应和其他接口一样是 `{"error": "..."}`。
+## 11. Device table
 
-### 11.1 获取终端列表
+The device table records the devices on the LAN by MAC address, and counts, limits and blocks them one by one in the TC dataplane; it concerns the traffic that goes to the Internet through the router, IPv4 through egress NAT and IPv6. Counters, speed limits and blocking need `device_table: true` in the configuration (read at start); the list, deleting records and the cleanup do not. The design, scope and limits are in [DEVICES.md](DEVICES.md). Reads work in read-only mode, writes return 423. Errors are `{"error": "..."}` as in the other endpoints.
 
-`GET /api/devices`，`GET /api/devices?connections=1`
+### 11.1 List devices
+
+`GET /api/devices`, `GET /api/devices?connections=1`
 
 ```json
 {
@@ -2037,9 +2212,10 @@ perf report
       "port": "lan2",
       "addresses": ["192.168.1.50", "2001:db8:1::1234", "fe80::a8bb:ccff:fedd:eeff"],
       "online": true,
+      "name": "Office printer",
       "hostname": "printer",
       "lease": { "interface": "br-lan", "address": "192.168.1.50", "expires_at": "2026-12-14T03:41:07Z" },
-      "reservation": { "interface": "br-lan", "address": "192.168.1.50", "remark": "打印机" },
+      "reservation": { "interface": "br-lan", "address": "192.168.1.50", "remark": "Printer" },
       "sources": ["table", "neighbour", "lease", "reservation"],
       "upload_bytes": 18234112,
       "download_bytes": 902113280,
@@ -2056,94 +2232,231 @@ perf report
       "removable": false
     }
   ],
-  "cleanup": { "auto_cleanup_days": 30, "removable": 12 }
+  "cleanup": { "auto_cleanup_days": 30, "removable": 12 },
+  "pacing": { "available": true, "upload": true, "download": false }
 }
 ```
 
-- 列表合并四个来源，按 MAC 排序：终端表（开启时）或数据库里存着的终端、LAN 接口的邻居表、DHCPv4 服务器已确认且未过期的租约、托管网络的 DHCPv4 保留地址。LAN 接口是 Egress NAT 的入口接口加上开了 DHCPv4 的网桥。合并规则见 [DEVICES.md](DEVICES.md) 第 6 节。
-- `sources` 列出终端来自哪些来源，顺序固定为 `table`、`neighbour`、`lease`、`reservation`。
-- `interface`、`addresses` 取自当前邻居表，终端不在线时为空。`addresses` 先 IPv4 后 IPv6，各自按地址排序。`online` 表示某个 LAN 接口的邻居表里有它。
-- `port` 是 `interface` 为网桥时，网桥学到该终端所在的成员端口；不是网桥或没学到时为空串。
-- `hostname` 是终端在 DHCPv4 请求里带的主机名（选项 12），没有时为空串。
-- `lease` 是终端的 DHCPv4 租约（`interface` 是 DHCPv4 服务器所在的网桥），`reservation` 是它的保留地址；没有时省略这两个字段。
-- 不在终端表里的终端计数为 0，没有策略，`first_seen`、`last_seen` 为空串。终端表开启时，LAN 接口邻居表里的终端照旧登记进终端表；只出现在租约或保留地址里的终端不登记。
-- 列表时会先让内核确认 LAN 接口上过期（STALE）的邻居，整个进程 30 秒最多一次（API 和插件的 `devices.list` 一起算）。
-- 计数是累计值：数据库里保存的基数加上本次运行数据面里的数。字节数是线路上的 IPv4 字节数，包数是线路上的包数（GSO 大包按分段计）；`*_dropped` 是因断流或超限丢弃的包数。
-- `upload_kbps`、`download_kbps` 为 0 表示不限速。
-- `last_seen` 是最后一次在邻居事件里见到它，或读计数时发现计数动过的时间。
-- 终端表关闭时 `enabled` 为 `false`，`devices` 同样列出合并后的全部终端：数据库里存着的终端带着上次保存的计数和策略，其余终端计数为 0。以前这里只列数据库里存着的终端。
-- `sampled_at_ms` 是读这批计数时的 Unix 毫秒时间（终端表关闭时为 0）。算速率时用两次列表的计数差除以两次 `sampled_at_ms` 的差，不要用客户端收到响应的时间。
-- `removable` 表示这台终端的记录能不能删（11.4）：有记录、离线、没有限速和断流、没有固定 IP。列表顶层的 `cleanup` 是 `{"auto_cleanup_days": 30, "removable": 12}`：自动清理的天数设置和现在能删的终端数。
-- 带 `connections=1`（或 `true`）时，终端表里的每台终端多一个 `connections`：数据面 TC 引擎 IPv4 流表里属于它的活跃连接数，口径与 Egress NAT 的当前连接数相同（一条 TCP 连接、一个 UDP 五元组、一个 ICMP echo 标识各算 1）；不在终端表里的终端没有这个字段。`connections_sampled_at_ms` 是数这些连接的时间：结果在 5 秒内复用，同时来的请求共用一次扫描。终端表关闭、或数据面没有 TC 引擎时，两个字段都省略。不带这个参数时不扫流表。XDP 引擎的连接不计。
+- The list merges four sources and is sorted by MAC: the device table (when enabled) or the devices stored in the database, the neighbour tables of the LAN interfaces, leases the DHCPv4 server has acknowledged and that have not expired, and the DHCPv4 reservations of managed networks. LAN interfaces are the ingress interfaces of egress NAT plus the bridges with DHCPv4 enabled. The rules for merging are in section 6 of [DEVICES.md](DEVICES.md).
+- `sources` lists where the device comes from, always in the order `table`, `neighbour`, `lease`, `reservation`.
+- `interface` and `addresses` come from the current neighbour table and are empty when the device is offline. `addresses` has IPv4 first and IPv6 after it, each sorted by address. `online` means that the device is in the neighbour table of a LAN interface.
+- `port` is the member port on which the bridge learned the device, when `interface` is a bridge; it is an empty string when the interface is not a bridge or nothing was learned.
+- `name` is the name the device was given (11.7), or an empty string.
+- `hostname` is the host name the device sent in its DHCPv4 request (option 12), or an empty string.
+- `lease` is the device's DHCPv4 lease (`interface` is the bridge of the DHCPv4 server) and `reservation` its reserved address; the fields are left out when there is none.
+- Devices that are not in the device table have counters of 0 and no policy, and `first_seen` and `last_seen` are empty strings. With the device table on, devices in the neighbour table of a LAN interface are still registered in it; devices that appear only in leases or reservations are not.
+- Listing first has the kernel confirm neighbours on the LAN interfaces that are out of date (STALE), at most once in 30 seconds for the whole process (the API and `devices.list` of plugins together).
+- The counters are totals: the base stored in the database plus the numbers in the dataplane of this run. Bytes are IP bytes on the wire (IPv4 and IPv6 together) and packets are packets on the wire (a large GSO packet counts by segments); `*_dropped` are packets dropped by a block or over the limit.
+- `upload_kbps` and `download_kbps` being 0 means no limit.
+- `last_seen` is the last time the device was seen in a neighbour event, or its counters were found to have moved.
+- With the device table off, `enabled` is `false` and `devices` still lists all devices after merging: those stored in the database have the counters and policy saved last, and the others have counters of 0. Earlier versions listed only the devices stored in the database here.
+- `sampled_at_ms` is the time these counters were read, in Unix milliseconds (0 when the device table is off). To compute a rate, divide the difference of the counters of two lists by the difference of their `sampled_at_ms`; do not use the time the client received the response.
+- `removable` says whether the record of this device can be deleted (11.4): it has a record, is offline, and has no speed limit, block or fixed IP. `cleanup` at the top level of the list is `{"auto_cleanup_days": 30, "removable": 12}`: the number of days set for the automatic cleanup and the number of devices that can be deleted now.
+- `pacing` (only with the device table on): `available` says whether the dataplane can pace the speed limits (Linux 5.18 or later), `upload` and `download` whether that direction is paced now: a packet over the limit then waits in fq on the interface it leaves by instead of being dropped. A direction is paced when every interface it leaves by has fq (section 3.6 of [DEVICES.md](DEVICES.md)).
+- With `connections=1` (or `true`), every device in the device table has `connections`: the active connections that belong to it in the IPv4 flow table of the TC engine, counted like the current connections of egress NAT (a TCP connection, a UDP 5-tuple and an ICMP echo identifier each count 1). Devices that are not in the device table do not have the field. `connections_sampled_at_ms` is when these connections were counted: the result is reused for 5 seconds, and requests that come at the same time share one scan. Both fields are left out when the device table is off or the dataplane has no TC engine. Without this parameter the flow table is not scanned. Connections of the XDP engine are not counted.
+- With the handshake times on (config `tcp_latency`), every device in the device table has `tcp_latency`: `{"samples", "late", "median_us", "p90_us"}` of its own connections, as in `GET /api/dataplane/latency`.
 
-### 11.2 设置终端策略
+### 11.2 Set the policy of a device
 
 `PUT /api/devices/{device}/policy`
 
-`{device}` 是 MAC 地址（`aa:bb:cc:dd:ee:ff`，不分大小写，也接受 `-` 分隔），或者一个 IP 地址：按当前邻居表在 LAN 接口上解析成 MAC，策略记在 MAC 上。
+`{device}` is a MAC address (`aa:bb:cc:dd:ee:ff`, upper or lower case, also with `-` as the separator) or an IP address, which is resolved to a MAC with the current neighbour table of the LAN interfaces; the policy is stored for the MAC.
 
 ```json
 { "upload_kbps": 0, "download_kbps": 10000, "blocked": false }
 ```
 
-整体替换：省略的字段等于 0 或 `false`。速率单位 kbit/s，0 到 10000000。立刻生效，已有连接的下一个包就按新策略处理。成功返回 200 和该终端的对象（同 11.1，带同样的合并字段）。
+It replaces the policy as a whole: fields left out are 0 or `false`. Rates are in kbit/s, from 0 to 10000000. It takes effect at once, and the next packet of an existing connection is handled by the new policy. On success it returns 200 and the object of the device (as in 11.1, with the same merged fields).
 
-`blocked` 由 `false` 变成 `true` 时，标志写入后还会驱逐这台终端的连接（按邻居表取它的地址，与 `POST /api/dataplane/flows/evict` 的 `client_mac` 相同），所以解除断流后旧连接不会续上。响应里多一个 `evicted`：删掉的流表条目数。已经断流时再写断流、只改限速、解除断流都不驱逐，也没有这个字段。驱逐失败只写日志，请求照样成功，断流照样生效。见 [DEVICES.md](DEVICES.md) 8.2。
+When `blocked` changes from `false` to `true`, the device's connections are also evicted after the flag has been written (its addresses come from the neighbour table, as with `client_mac` of `POST /api/dataplane/flows/evict`), so old connections do not go on after the block is lifted. The response then has `evicted`: the number of flow table entries deleted. Blocking a device that is already blocked, changing only the speed limit and lifting the block evict nothing and have no such field. A failed eviction is only logged; the request still succeeds and the block still works. See 8.2 of [DEVICES.md](DEVICES.md).
 
-| 状态 | 情况 |
+| Status | Case |
 |---|---|
-| 400 | MAC 或 IP 格式不对，速率超出范围，MAC 不是单播地址，请求体不是 JSON 对象 |
-| 404 | IP 在 LAN 接口的邻居表里找不到 |
-| 409 | 终端表没有开启 |
-| 507 | 终端表已满，且每个终端都带策略 |
+| 400 | The MAC or IP is malformed, a rate is out of range, the MAC is not a unicast address, or the body is not a JSON object |
+| 404 | The IP is not in the neighbour table of any LAN interface |
+| 409 | The device table is not enabled |
+| 507 | The device table is full and every device has a policy |
 
-### 11.3 清除终端策略
+### 11.3 Clear the policy of a device
 
 `DELETE /api/devices/{device}/policy`
 
-清掉该终端的限速和断流，终端和计数保留。成功返回 200 和该终端的对象。`{device}` 同 11.2；终端不在表里返回 404，终端表没有开启返回 409。
+Clears the device's speed limit and block and keeps the device and its counters. On success it returns 200 and the object of the device. `{device}` is as in 11.2; it returns 404 when the device is not in the table and 409 when the device table is not enabled.
 
-### 11.4 删除终端记录
+### 11.4 Delete the record of a device
 
 `DELETE /api/devices/{mac}`
 
-删掉一台终端的记录：数据库里的那一行（策略、累计计数、首次和最后见到的时间），终端表开着时还有内存里的终端和它在 eBPF map 里的条目。它再上线时重新登记，计数从 0 开始；DHCPv4 租约不动，租约到期前它仍在列表里。终端表关着时也能用，删的是数据库里的行。
+Deletes the record of a device: its row in the database (policy, totals, first and last time seen) and, with the device table on, the device in memory and its entry in the eBPF map. When it comes online again it is registered anew with counters from 0; its DHCPv4 lease is not touched, and it stays in the list until the lease expires. It works with the device table off too and then deletes the row in the database.
 
-只能删同时满足这几条的终端：有记录（`sources` 里有 `table`）、离线、没有限速和断流、没有 DHCPv4 保留地址。`{mac}` 只接受 MAC 地址（格式同 11.2），不接受 IP 地址。
+A device can be deleted only when all of these hold: it has a record (`table` in `sources`), it is offline, it has no speed limit or block, and it has no DHCPv4 reservation. `{mac}` accepts only a MAC address (in the formats of 11.2), not an IP address.
 
-成功返回 200：`{"removed": ["aa:bb:cc:dd:ee:ff"], "count": 1}`。
+On success it returns 200: `{"removed": ["aa:bb:cc:dd:ee:ff"], "count": 1}`.
 
-| 状态 | 情况 |
+| Status | Case |
 |---|---|
-| 400 | MAC 格式不对、不是单播地址，或者给的是 IP 地址 |
-| 404 | 这台终端没有记录 |
-| 409 | 终端在线；有限速或断流；有保留地址。错误信息说明是哪一条 |
+| 400 | The MAC is malformed or not a unicast address, or an IP address was given |
+| 404 | There is no record of this device |
+| 409 | The device is online, has a speed limit or a block, or has a reservation. The error says which |
 
-`/api/devices/{mac}` 的其他方法返回 405。
+Other methods on `/api/devices/{mac}` return 405.
 
-### 11.5 清理离线终端
+### 11.5 Clean up offline devices
 
 `POST /api/devices/cleanup`
 
-请求体可省略，或 `{"offline_days": 7}`（0 到 3650）。删掉所有能删的终端（11.4 的条件）；`offline_days` 大于 0 时只删最后见到（`last_seen`，没有时 `first_seen`）早于这么多天以前的。返回 200 和 `{"removed": [...], "count": n}`。`offline_days` 不合法、请求体不是 JSON 对象返回 400。
+The body can be left out, or be `{"offline_days": 7}` (0 to 3650). Deletes all devices that can be deleted (the conditions of 11.4); with `offline_days` above 0, only those last seen (`last_seen`, or `first_seen` when there is none) more than that many days ago. Returns 200 and `{"removed": [...], "count": n}`. An invalid `offline_days` or a body that is not a JSON object returns 400.
 
-### 11.6 自动清理的设置
+### 11.6 Settings of the automatic cleanup
 
-`GET /api/devices/settings` 返回 `{"auto_cleanup_days": 30}`；`PUT /api/devices/settings` 的请求体同样，字段必填，0 到 3650 的整数，返回保存后的值。
+`GET /api/devices/settings` returns `{"auto_cleanup_days": 30}`; the body of `PUT /api/devices/settings` is the same, with the field required, an integer from 0 to 3650, and the response is the stored value.
 
-daemon 每小时（第一次在启动 10 分钟后）删掉离线超过这么多天的终端的记录，条件同 11.5。默认 30 天，0 为关闭。只读模式不影响自动清理。见 [DEVICES.md](DEVICES.md) 第 9 节。
+Every hour (the first time 10 minutes after it starts) the daemon deletes the records of devices that have been offline for more than that many days, under the conditions of 11.5. The default is 30 days, and 0 turns it off. Read-only mode does not affect the automatic cleanup. See section 9 of [DEVICES.md](DEVICES.md).
 
-## 对接建议
+### 11.7 Name a device
 
-- 上层系统应保存本地资源 ID 与 Veer 对象 `id` 的映射
-- 写接口成功后，不要立刻假设 runtime 已完全切换完成，建议再查列表或 `workers`
-- 如果依赖真实客户端源地址，启用 `transparent` 前先确认回程路由
-- 非透传 full-NAT 且出口接口有多个同族地址时，建议显式传 `out_source_ip` 或 `backend_source_ip`
-- 如果要消费 `kernel/runtime`，请按松耦合方式解析 JSON
+`PUT /api/devices/{mac}/name`
 
-## curl 示例
+```json
+{ "name": "Office printer" }
+```
 
-### 新增一条规则
+Gives a device on the list a name, stored by MAC address: it needs no record, works with the device table off, and stays when the record is deleted. `name` is required, at most 64 characters without control characters; spaces around it are removed, and an empty string takes the name back. `{mac}` accepts only a MAC address (in the formats of 11.2). On success it returns 200 and the object of the device. See section 10 of [DEVICES.md](DEVICES.md).
+
+| Status | Case |
+|---|---|
+| 400 | The MAC is malformed or not a unicast address, an IP address was given, or the name is missing, too long or has control characters |
+| 404 | The device is not on the list |
+
+## 12. Settings
+
+What the Settings page of the WebUI uses. Refusals have an `error` text and, where the reason is known, a `code`. Every route takes the API Key or a session; backups with keys need nothing more. A [read-only key](#read-only-keys) reads 12.1 and the status of the certificate, and nothing else here.
+
+### 12.1 Version and host
+
+`GET /api/settings/system` returns the version, `release` (whether it is a tagged release), the commit, the platform, the edition (empty for the full one), the host name and kernel, the state of the [kernel extension](KERNEL.md) (`kernel_helper`), the binary kept by the last upgrade (`rollback`: `present`, `bytes`, `saved_at`), `install_dir`, `service_manager` (`systemd`, `openrc` or empty) and `started_at`.
+
+### 12.2 Certificate of the panel
+
+`GET /api/settings/certificate`
+
+```json
+{
+  "enabled": true,
+  "origin": "generated",
+  "path": "/opt/veer/tls/panel.crt",
+  "certificate": {
+    "sha256": "AB:CD:...",
+    "common_name": "router",
+    "self_signed": true,
+    "dns_names": ["localhost", "router"],
+    "ip_addresses": ["127.0.0.1", "192.0.2.10"],
+    "not_before": "2026-12-06T08:00:00Z",
+    "not_after": "2036-12-03T08:00:00Z",
+    "key_type": "ECDSA P-384",
+    "chain_length": 1,
+    "warnings": []
+  }
+}
+```
+
+- With `web_tls` off there is only `"enabled": false`, and changes return `409` with `code: tls_off`.
+- `origin`: `generated` (made by Veer), `uploaded` (through this API) or `files` (the files named in the configuration).
+- `warnings`: `expired`, `not_yet_valid`, `expires_soon` (30 days), `p256_key`, `p256_issuer`, `chain_order`.
+- `GET .../download` returns the certificate without its key as a `.crt` file in PEM.
+- `POST .../check` and `POST .../upload` take `{"certificate": "<PEM chain>", "private_key": "<PEM>"}`, at most 256 KiB each. `check` changes nothing and also returns `covers_host` (whether the certificate covers the `host` of this request) and `current` (whether it is the one in use). A pair that cannot be used returns `422` with a `code`: `certificate_pem`, `key_pem`, `key_encrypted`, `key_unsupported`, `key_mismatch`, `switched`, `expired`, `not_yet_valid`, `not_for_servers`, `no_names`, `too_large` or `invalid`.
+- `POST .../self-signed` goes back to the self-signed certificate; with `{"renew": true}` it is made again, with a new fingerprint.
+- Changes are used from the next connection on, without a restart.
+
+### 12.3 Back up
+
+`POST /api/settings/backup/export` with `{"include_secrets": false}` makes a backup (see [Backup and restore](README.md#backup-and-restore)) and returns `id`, `name`, `bytes`, `sha256`, `includes_secrets` and the `url` to download it from. The file is deleted after 10 minutes, and when another one is made. Exporting works in read-only mode too.
+
+```bash
+curl -X POST "https://192.0.2.10:8080/api/settings/backup/export" \
+  -H "Authorization: Bearer your-token-here" \
+  -H "Content-Type: application/json" \
+  -d '{"include_secrets": false}'
+```
+
+### 12.4 Restore
+
+1. `POST /api/settings/backup/upload?name=<file name>` with the file as the body (`application/gzip`). It is unpacked, every digest is checked, and the answer has a `candidate`: where and when it was made, `counts` now and in the backup, the `plugins` compared with those installed, `panel_access` and `warnings` (`newer_version`, `other_host`, `lost_secrets`, `config`). Nothing is changed yet. It is kept for 30 minutes; `DELETE` on the same path drops it. `panel_access.available` says whether the panel's own settings can come along. If so, `bind`, `port` and `https` are where the panel will be, `address_here` whether this host has that address now, and `certificate_missing` whether it will use a self-signed certificate instead. If not, `error` says why; `code` is `lockout` (whoever asks could not get in any more) or `port_in_use`, with the setting in `field`.
+2. `POST /api/settings/backup/restore` with `{"id": "<candidate id>", "panel_access": false}` refuses panel settings like that too, saves the present state, makes the restore wait for the next start and restarts the service. It returns `id`, `safety_backup` and `restarting`; `restarting` is `false` when no service manager would start Veer again, and then you have to restart it.
+3. Poll `GET /readyz`, then `GET /api/settings/backup` until `last_restore.id` is that id. `last_restore.outcome` is `applied`, `failed` (nothing was changed) or `rolled_back` (Veer did not come up, and the previous state is back); `last_restore.error` is the reason.
+
+`GET /api/settings/backup` also has `pending` (a restore waits; `DELETE /api/settings/backup/restore` cancels it), `saved` (the states saved before earlier restores) and `upload_max_bytes`. `POST /api/settings/backup/saved/{name}/open` makes a saved state the candidate, `.../download` returns a `url` like an export, and `DELETE` deletes it.
+
+Codes: `busy`, `restarting`, `pending`, `no_candidate`, `other_candidate` (someone uploaded another one meanwhile), `invalid_backup`, `too_large`, `upload_failed`, `lockout`, `port_in_use`.
+
+### 12.5 config.json
+
+`GET /api/settings/config` lists the settings of `config.json` the panel may change, with what the file says and what the running Veer uses. Keys and their hashes are never part of it; `api_key` and the files named in the configuration are changed elsewhere (`veer token`, the certificate above).
+
+```json
+{
+  "revision": "a1b2c3d4e5f60718",
+  "restart": { "available": true, "hot": true, "requested": false, "restore_pending": false },
+  "pending_restart": ["web_port"],
+  "fields": [
+    { "key": "web_port", "section": "access", "type": "int", "apply": "restart", "value": 9443, "default": 8080, "set": true, "pending": true, "min": 1, "max": 65535 },
+    { "key": "kernel_flows_map_limit", "section": "dataplane", "type": "int", "apply": "restart", "value": 0, "default": 0, "set": false, "pending": false, "min": 0, "max": 16777216, "auto": true, "auto_value": 131072 }
+  ]
+}
+```
+
+- `section`: `access`, `dataplane` or `plugins`. `type`: `bool`, `int`, `choice` (one of `choices`), `address`, `words` (a list of names), `networks` (addresses or CIDRs) or `subset` (some of `choices`). `experimental_features` and `plugins_resource_limits` are listed one member at a time, as `experimental_features.<name>`.
+- `value` is what the file says, or the default when it says nothing (`set: false`). `int` settings with `auto: true` take `0` for "let Veer choose".
+- `auto_value` is what leaving a setting to Veer comes to on this host now: for the `auto: true` settings, and for `default_engine` (`kernel`, or `userspace` while the kernel dataplane is unavailable). The map sizes and the TCP idle timeout are those of the running kernel dataplane, which change with the rules and the connections; with no engine loaded, or while the running Veer still uses a number of its own, they are what a start begins with. It is given whatever `value` is, and left out when it is not known.
+- `apply: live` settings (`web_session_idle_minutes`, `web_session_max_hours`, `tags`, `managed_network_auto_repair`) are used at once. The others wait for the next start: `pending` says that the file and the running Veer differ, and `pending_restart` lists them all.
+- `locked: true` (`web_ui_enabled`) is shown, never changed here; `available: false` marks a setting this edition does not have.
+
+`PUT /api/settings/config` with `{"revision": "<from GET>", "changes": {"web_port": 9443, "tags": ["edge"], "max_workers": null}}` changes those members of the file and nothing else: other members, their order and unknown members stay as they are. `null` removes a member, which gives its default. The whole file is loaded as Veer would load it before it is written, at mode `0600`; the answer is the new state, like `GET`. `POST .../check` takes the same body and writes nothing. In read-only mode both return `423`.
+
+Refusals have `code` and, for one setting, `field`:
+
+| Status | `code` | Meaning |
+| --- | --- | --- |
+| `409` | `changed` | The file changed since `revision`: read it again |
+| `400` | `unknown_field`, `no_change` | A setting this API does not change, or no change at all |
+| `403` | `locked` | `web_ui_enabled` |
+| `409` | `unavailable` | Not in this edition |
+| `422` | `invalid_value`, `invalid_config` | A value out of range, or a file Veer would not load (for example `kernel_nat_port_min` above `kernel_nat_port_max`) |
+| `422` | `port_in_use` | The panel could not listen on the new `web_port`, or on the new `web_bind` with its present port: something else on this host already does |
+| `422` | `certificate_unreadable` | `web_tls` would be turned on, but the files of `web_tls_cert_file` and `web_tls_key_file` are missing or no pair |
+| `409` | `lockout` | The change would turn the request's own way in away: its sign-in method, a system account under the new groups or root setting, the proxy it comes through, HTTPS for a system account from another host, or a panel that would listen only on this host for a request from another one. The local socket (`veer api`) is never refused |
+
+`POST /api/settings/restart` restarts Veer to apply what waits: a hot restart (`kind: hot`, forwarding keeps running) where one is possible, else the service restarts (`cold`). It needs a service manager (`409` `no_service_manager` without one). Then poll `GET /readyz`. A staged restore is applied by the same restart.
+
+### 12.6 Read-only keys
+
+What these keys may do is described under [Read-only keys](#read-only-keys). Managing them takes the API Key, a session or the local socket.
+
+- `GET /api/settings/read-only-keys` returns `{"keys": [{"id": "3f9a1c02be77", "name": "prometheus", "created_at": "2026-12-23T08:00:00Z"}], "max": 64}`.
+- `POST /api/settings/read-only-keys` with `{"name": "prometheus"}` makes a key and returns its `id`, `name`, `created_at` and, this one time, the `key`.
+- `DELETE /api/settings/read-only-keys/{id}` revokes one key and returns the list that is left.
+
+| Status | `code` | Meaning |
+| --- | --- | --- |
+| `400` | `key_name_invalid` | The name is empty, longer than 64 characters or holds control characters |
+| `409` | `key_name_taken`, `key_limit` | There is a key with this name, or there are 64 keys already |
+| `404` | `key_not_found` | No key has this id; someone else may have revoked it |
+| `423` | `read_only` | Read-only mode is on |
+| `500` | `keys_unusable` | `auth/read-only-keys.json` cannot be used, and no read-only key works; the error says why |
+| `500` | `failed` | the change could not be written, and the keys are as before; the error says why |
+| `501` | `no_network_api` | This edition serves the API on the local socket only and has no use for keys |
+
+## Advice for integrations
+
+- The system above should store the mapping between its own resource IDs and the `id` of Veer's objects
+- After a write has succeeded, do not assume at once that the runtime has switched completely; query the list or `workers` again
+- If you depend on the real source addresses of clients, check the return route before enabling `transparent`
+- For full NAT that is not transparent, with several addresses of the same family on the exit interface, pass `out_source_ip` or `backend_source_ip` explicitly
+- If you consume `kernel/runtime`, parse the JSON loosely
+
+## curl examples
+
+### Add a rule
 
 ```bash
 curl -X POST "http://127.0.0.1:8080/api/rules" \
@@ -2161,7 +2474,7 @@ curl -X POST "http://127.0.0.1:8080/api/rules" \
   }'
 ```
 
-### 新增一条 Egress NAT
+### Add egress NAT
 
 ```bash
 curl -X POST "http://127.0.0.1:8080/api/egress-nats" \
@@ -2177,7 +2490,7 @@ curl -X POST "http://127.0.0.1:8080/api/egress-nats" \
   }'
 ```
 
-### 新增一个托管网络
+### Add a managed network
 
 ```bash
 curl -X POST "http://127.0.0.1:8080/api/managed-networks" \
@@ -2200,7 +2513,7 @@ curl -X POST "http://127.0.0.1:8080/api/managed-networks" \
   }'
 ```
 
-### 查询内核运行时
+### Query the kernel runtime
 
 ```bash
 curl "http://127.0.0.1:8080/api/kernel/runtime" \

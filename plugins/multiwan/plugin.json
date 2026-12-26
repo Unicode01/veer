@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "multiwan",
   "name": "Multi-WAN",
-  "version": "0.1.4",
+  "version": "0.1.8",
   "kind": "pipeline",
   "stability": "lab",
   "description": "Multi-WAN weighted load balancing, source-hash stickiness, net.icmp.ping/TCP/HTTP health probing with automatic failover, and IPv4/IPv6 (route/NPTv6) policy routing using TC new_flows hooks and egress_target_plans.",
@@ -159,6 +159,53 @@
               "id": "tc_mwan_steer",
               "section": "tc/veer/pre_forward",
               "type": "tc"
+            }
+          ],
+          "state_maps": [
+            {
+              "name": "mwan_config",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "mwan_ports",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "mwan_rings",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "mwan_dst_v4",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "mwan_dst_v6",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "mwan_macs",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "mwan_src_v4",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "mwan_src_v6",
+              "policy": "preserve",
+              "schema_version": 1
+            },
+            {
+              "name": "mwan_ifaces",
+              "policy": "preserve",
+              "schema_version": 1
             }
           ]
         }
@@ -601,7 +648,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "ef7632fb4191b989129e7e9f690fb3eada63e013e39d0624ddb9907832ed4243",
+        "sha256": "ae3e2b67e189fbcc073eb1e39697cf759df30b7bb085454de4fce68422f6c5b6",
         "page": "multiwan",
         "page_title": "Multi-WAN",
         "resources": [

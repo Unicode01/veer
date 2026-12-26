@@ -478,6 +478,9 @@ pub struct PluginControlManagerState {
     pub snapshot: PluginRuntimeSnapshot,
     /// Go `plugins` (nil and empty differ: `ensurePluginCatalogForControlEvents`).
     pub plugins: Option<BTreeMap<String, LoadedPlugin>>,
+    /// The plugins as they registered `snapshot.surfaces`. While an update
+    /// registers its versions one by one, `plugins` is ahead. Not in Go.
+    pub surface_plugins: BTreeMap<String, LoadedPlugin>,
     pub timers: HashMap<PluginControlTimerKey, timers::PluginControlTimerState>,
     pub control_vms: Option<HashMap<String, Arc<PluginControlVM>>>,
     pub plugin_workers: Option<HashMap<PluginControlWorkerKey, Arc<PluginControlVM>>>,
@@ -812,6 +815,10 @@ impl PluginControlManager {
                 return PluginRuntimeSnapshot::default();
             }
             st.plugins = Some(registered_by_id.clone());
+            // What the handlers write below reconciles the dataplanes, which
+            // must not look for the files of the previous versions.
+            st.snapshot.surfaces = Some(surfaces.clone());
+            st.surface_plugins = registered_by_id.clone();
             timers::cancel_inactive_plugin_timers_locked(&mut st, &registered_by_id);
             inactive_plugin_control_vms_locked(&mut st, &registered_by_id)
         };
@@ -882,13 +889,18 @@ impl PluginControlManager {
 
     /// Go `Snapshot`.
     pub fn snapshot_state(&self) -> PluginRuntimeSnapshot {
-        let (mut snapshot, plugins, worker_plugins) = {
+        self.snapshot_with_plugins().0
+    }
+
+    /// The snapshot, and the plugins its surfaces were registered by.
+    pub fn snapshot_with_plugins(&self) -> (PluginRuntimeSnapshot, BTreeMap<String, LoadedPlugin>) {
+        let (mut snapshot, plugins, worker_plugins, surface_plugins) = {
             let st = self.mu.lock();
             let snapshot = st.snapshot.clone();
             let plugins = st.plugins.clone().unwrap_or_default();
             let worker_plugins: Vec<String> =
                 plugins.iter().filter(|(_, plugin)| plugin_control_has_permission(plugin, "worker")).map(|(id, _)| id.clone()).collect();
-            (snapshot, plugins, worker_plugins)
+            (snapshot, plugins, worker_plugins, st.surface_plugins.clone())
         };
         if let Some(states) = snapshot.plugins.as_mut() {
             for plugin_id in &worker_plugins {
@@ -899,7 +911,7 @@ impl PluginControlManager {
             let plugin_ids: Vec<String> = states.keys().cloned().collect();
             pending::complete_plugin_runtime_snapshot(self, &plugins, &plugin_ids, states);
         }
-        snapshot
+        (snapshot, surface_plugins)
     }
 
     /// Go `Close`.
@@ -909,6 +921,7 @@ impl PluginControlManager {
             st.closed = true;
             st.snapshot = PluginRuntimeSnapshot::default();
             st.plugins = None;
+            st.surface_plugins.clear();
             st.sync_calls = None;
             for (_, state) in st.timers.drain() {
                 if let Some(timer) = &state.timer {
@@ -1156,6 +1169,7 @@ impl PluginControlManager {
             if let Some(plugins) = st.plugins.as_mut() {
                 plugins.remove(plugin_id);
             }
+            st.surface_plugins.remove(plugin_id);
             timers::clear_plugin_timers_locked(&mut st, plugin_id);
             let mut vms = Vec::new();
             if let Some(vm) = st.control_vms.as_mut().and_then(|vms| vms.remove(plugin_id)) {

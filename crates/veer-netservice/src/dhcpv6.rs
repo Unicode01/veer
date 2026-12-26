@@ -15,7 +15,7 @@ use veer_sys::goip;
 use crate::dhcpv4::{after, internet_checksum, throttle};
 use crate::dhcpv4_helpers::parse_ip_literal;
 use crate::packet::{
-    build_packet_socket_equality_filter, BpfInstruction, PacketSocketEqualityCheck, PACKET_SOCKET_ETHER_TYPE_OFFSET,
+    build_untagged_packet_socket_filter, BpfInstruction, PacketSocketEqualityCheck, PACKET_SOCKET_ETHER_TYPE_OFFSET,
     PACKET_SOCKET_IPV6_NEXT_HEADER_OFFSET, PACKET_SOCKET_IPV6_UDP_DEST_PORT_OFFSET,
     PACKET_SOCKET_IPV6_UDP_SOURCE_PORT_OFFSET,
 };
@@ -92,7 +92,7 @@ pub(crate) struct DHCPv6Reply {
 /// Go `buildIPv6DHCPv6SocketFilter`: IPv6, UDP 546 -> 547 (no extension
 /// headers).
 pub(crate) fn build_ipv6_dhcpv6_socket_filter() -> Vec<BpfInstruction> {
-    build_packet_socket_equality_filter(&[
+    build_untagged_packet_socket_filter(&[
         PacketSocketEqualityCheck { offset: PACKET_SOCKET_ETHER_TYPE_OFFSET, size: 2, value: 0x86dd },
         PacketSocketEqualityCheck { offset: PACKET_SOCKET_IPV6_NEXT_HEADER_OFFSET, size: 1, value: IPV6_NEXT_HEADER_UDP.into() },
         PacketSocketEqualityCheck { offset: PACKET_SOCKET_IPV6_UDP_SOURCE_PORT_OFFSET, size: 2, value: DHCPV6_CLIENT_PORT.into() },
@@ -607,7 +607,8 @@ mod linux {
                     Err(err) => Err(err),
                 };
                 let frame = match result {
-                    Ok(frame) => frame,
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => continue,
                     Err(err) if errno_is(&err, libc::EINTR) => continue,
                     Err(err) if errno_is(&err, libc::EAGAIN) => {
                         if interfaces.run(Instant::now(), || dhcpv6_socket_needs_reopen(&state)) {
@@ -683,15 +684,18 @@ mod linux {
         }
     }
 
-    /// Go `readIPv6DHCPv6Frame`: the next DHCPv6 frame without blocking.
-    fn read_ipv6_dhcpv6_frame(fd: i32) -> anyhow::Result<DHCPv6Frame> {
+    /// Go `readIPv6DHCPv6Frame`: the next DHCPv6 frame without blocking. None
+    /// when the first READ_ATTEMPTS were something else: the server looks
+    /// whether it is to stop.
+    fn read_ipv6_dhcpv6_frame(fd: i32) -> anyhow::Result<Option<DHCPv6Frame>> {
         let mut buf = vec![0u8; DHCPV6_MAX_REQUEST_SIZE];
-        loop {
+        for _ in 0..sys::READ_ATTEMPTS {
             let n = sys::recv_dontwait(fd, &mut buf)?;
             if let Some(frame) = parse_ipv6_dhcpv6_frame(&buf[..n]) {
-                return Ok(frame);
+                return Ok(Some(frame));
             }
         }
+        Ok(None)
     }
 
     /// Go `lookupIPv6DHCPv6NeighborMAC`.

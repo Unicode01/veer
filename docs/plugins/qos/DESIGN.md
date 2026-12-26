@@ -1,32 +1,37 @@
-# QoS / 智能流控 设计
+# Design of QoS / Smart Queue Management
 
-状态：2a（宿主 `net.qdisc`）已实现并验收（第 2 节按实现修订过）。插件 `qos`（2b）的设计是第 3 节，已实现并验收。按终端限速（2c）的设计在 [DEVICES.md](../../DEVICES.md)（第 4 节）。
+English | [简体中文](DESIGN.zh-CN.md)
 
-## 1. 目标与分工
+Status: 2a (the host's `net.qdisc`) is implemented and accepted (section 2 has been revised to match the implementation). The design of the `qos` plugin (2b) is section 3, implemented and accepted. The design of the limit per device (2c) is in [DEVICES.md](../../DEVICES.md) (section 4). Equal upload shares per device (2d) is section 5, implemented. Queueing for the limit per device (2e) is section 6, implemented.
 
-- **2a**：宿主给插件一个管理接口队列的接口 `net.qdisc`。插件自己不能跑 `tc`，也不该能：队列是宿主机的全局状态，要有所有权、冲突检查和崩溃后的恢复。
-- **2b**：插件 `qos`（SQM）。上行在 WAN 物理口的出口挂 cake；下行在 LAN 网桥的出口挂 cake（Veer 在 WAN 入口就把包重定向走了，IFB 接不到包，所以下行只能在 LAN 出口整形）。
-- **2c**：按终端限速，用 core 数据面的终端表做令牌桶，不走 qdisc。
+## 1. Goals and division of work
 
-本文第 2 节是 2a，第 3 节是 2b，第 4 节指向 2c 的设计。
+- **2a**: the host gives plugins an interface to manage interface queues, `net.qdisc`. A plugin cannot run `tc` itself, and should not be able to: queues are global state of the host and need ownership, conflict checks and recovery after a crash.
+- **2b**: the `qos` plugin (SQM). For uploads cake is attached to the egress of the physical WAN interface; for downloads to the egress of the LAN bridge (Veer redirects packets at the WAN ingress already, so an IFB never sees them, and downloads can be shaped only at the LAN egress).
+- **2c**: the limit per device, with token buckets in the device table of the core dataplane, not through a qdisc.
 
-## 2. 宿主接口 `net.qdisc`（2a）
+- **2d**: uploads are shared equally by device even though they are behind NAT: the forwarding program puts a mark for the device on the packet before it rewrites the source address, and the classifier on cake reads it.
+- **2e**: the packets over a limit of 2c wait instead of being dropped: `fq` on the ports they leave by.
 
-### 2.1 范围
+Section 2 of this document is 2a, section 3 is 2b, section 4 points to the design of 2c, section 5 is 2d, and section 6 is 2e.
 
-只管**接口的 root qdisc**，只支持白名单里的种类，第一版只有 `cake`。不提供 class、filter、ingress qdisc，也不让插件传任意的 netlink 属性：能设的选项逐个列在下面，各有取值范围。以后要加种类（`fq_codel`、`fq`）是在白名单里加一项和它的选项表，接口形状不变。
+## 2. The host interface `net.qdisc` (2a)
 
-Veer 自己的 TC 程序挂在 `clsact` 上，和 root qdisc 互不相干。出向快路径遇到带 qdisc 的网桥会让路（b0b82f3），所以网桥上挂了 cake 之后，下行的包确实经过它。
+### 2.1 Scope
 
-### 2.2 方法
+It manages only the **root qdisc of an interface** and supports only the kinds on an allowlist: `cake`, and since SDK contract 44 `fq` (section 6). It offers no classes, filters or ingress qdiscs, and plugins cannot pass arbitrary netlink attributes: the options that can be set are listed one by one below, each with its range of values. Adding a kind later (`fq_codel`) means an entry in the allowlist with its table of options; the shape of the interface does not change.
 
-| 方法 | 参数 | 返回 |
+Veer's own TC programs are attached to `clsact` and have nothing to do with the root qdisc. The egress fast path gives way when it meets a bridge with a qdisc (b0b82f3), so once cake is attached to the bridge, download packets really pass it.
+
+### 2.2 Methods
+
+| Method | Parameters | Returns |
 |---|---|---|
-| `net.qdisc.list` | `{interface?, stats?, namespace?}`（整个参数也可省略） | `{items: [...]}`，每项是一个接口的 root qdisc |
-| `net.qdisc.replace` | `{interface, kind, options?, namespace?}` | 应用之后的那一项（不带 `stats`） |
-| `net.qdisc.delete` | `{interface, namespace?}` | `true`（删了）或 `false`（本来就没有本插件的 qdisc） |
+| `net.qdisc.list` | `{interface?, stats?, namespace?}` (the whole argument can be left out) | `{items: [...]}`, each item the root qdisc of one interface |
+| `net.qdisc.replace` | `{interface, kind, options?, namespace?}` | The item after applying it (without `stats`) |
+| `net.qdisc.delete` | `{interface, namespace?}` | `true` (deleted) or `false` (there was no qdisc of this plugin) |
 
-`list` 的每一项：
+Every item of `list`:
 
 ```json
 {
@@ -42,119 +47,120 @@ Veer 自己的 TC 程序挂在 `clsact` 上，和 root qdisc 互不相干。出�
 }
 ```
 
-- `owned`：这个 root qdisc 是不是本插件通过 `net.qdisc.replace` 设的（本插件建的接口上，白名单种类的非默认 root 都算）。
-- `handle` 是 `tc` 的写法；内核默认的 root 是 `0:`。内核 dump 里没有 root 的接口（没起来过的设备挂的是内置的 `noop`，dump 不列）报 `kind: "noop"`、`handle: "0:"`。
-- `options` 只对白名单里的种类解析；别的种类（`fq_codel`、`mq`、`noqueue`……）只给 `kind` 和 `handle`。
-- `stats` 只在请求里 `stats: true` 时给：通用计数来自 `TCA_STATS2`（`backlog_bytes`/`backlog_packets` 是 `gnet_stats_queue` 的 `backlog`/`qlen`，包数有 `TCA_STATS_PKT64` 时用它），`cake` 一段来自 cake 的 xstats（每个 tin 一项）。内核给的速率是 byte/s，`*_bps` 都已乘 8。页面要画延迟和丢包就靠它。
-- `interface` 省略时列出 `net_access` 里有 `qdisc.read` 的所有接口（按名字排序；至少要有一条 `qdisc.read`）。
-- 内核的 qdisc dump 不按接口过滤，宿主自己按 ifindex 和 `parent == TC_H_ROOT` 挑（`mq` 的子 qdisc、`clsact`/`ingress` 的 parent 不是 root）。
+- `owned`: whether this root qdisc was set by this plugin with `net.qdisc.replace` (on interfaces this plugin created, every non-default root of an allowed kind counts).
+- `handle` is in the notation of `tc`; the kernel's default root is `0:`. Interfaces without a root in the kernel's dump (a device that was never up has the built-in `noop`, which the dump does not list) are reported with `kind: "noop"` and `handle: "0:"`.
+- `options` is parsed only for kinds on the allowlist; other kinds (`fq_codel`, `mq`, `noqueue` …) have only `kind` and `handle`.
+- `stats` is given only with `stats: true` in the request: the general counters come from `TCA_STATS2` (`backlog_bytes`/`backlog_packets` are `backlog`/`qlen` of `gnet_stats_queue`, and the packet count uses `TCA_STATS_PKT64` when it exists), the `cake` part from cake's xstats (one entry per tin). Rates from the kernel are in byte/s; every `*_bps` is already multiplied by 8. This is what a page needs to draw latency and loss.
+- Without `interface` all interfaces with `qdisc.read` in `net_access` are listed (sorted by name; there has to be at least one `qdisc.read`).
+- The kernel's qdisc dump does not filter by interface; the host itself picks by ifindex and `parent == TC_H_ROOT` (the children of `mq` and `clsact`/`ingress` do not have root as their parent).
 
-### 2.3 cake 的选项
+### 2.3 Options of cake
 
-没给的选项用下表的默认值（即不带选项 `tc qdisc add ... cake` 得到的状态，`cake_init`）；`replace` 是整体替换，不是合并——上一次给过、这一次没给的选项回到默认值。内核对同一种类的 root qdisc 做的是原地修改（只改报文里带的属性，计数不清零），所以宿主每次都把全部属性带上，没给的填默认值。唯一的例外是 `TCA_CAKE_NAT`：没有 `CONFIG_NF_CONNTRACK` 的内核见到这个属性就返回 `EOPNOTSUPP`，哪怕值是 0，所以只在 `nat: true` 或者现在的 root 是开着 nat 的 cake（要把它关掉）时才带；新建的 cake 本来就是 nat 关。这样“回到默认”在任何内核上都是一条消息。
+Options that are not given take the defaults of the table below (the state that `tc qdisc add ... cake` without options gives, `cake_init`); `replace` replaces everything and does not merge: an option that was given last time and is not given this time goes back to its default. For a root qdisc of the same kind the kernel changes it in place (only the attributes in the message, and counters are not cleared), so the host always sends all attributes, with the defaults for those not given. The only exception is `TCA_CAKE_NAT`: a kernel without `CONFIG_NF_CONNTRACK` returns `EOPNOTSUPP` as soon as it sees this attribute, even with the value 0, so it is sent only with `nat: true` or when the present root is a cake with nat on (to turn it off); a new cake has nat off anyway. In this way "back to the defaults" is one message on every kernel.
 
-`list` 给出的 `options` 包含全部选项，原样传回 `replace` 得到同样的状态。
+The `options` that `list` gives contain all options, and passing them back to `replace` unchanged gives the same state.
 
-| 选项 | 取值 | 内核属性 |
+| Option | Values | Kernel attribute |
 |---|---|---|
-| `bandwidth_bps` | 整数，bit/s，0…10¹²；`0` 或不给 = 不限速 | `TCA_CAKE_BASE_RATE64`（换成 byte/s，向下取整） |
-| `diffserv` | `besteffort` / `diffserv3` / `diffserv4` / `diffserv8` / `precedence`；默认 `diffserv3` | `TCA_CAKE_DIFFSERV_MODE` |
-| `flow_mode` | `flowblind` / `srchost` / `dsthost` / `hosts` / `flows` / `dual-srchost` / `dual-dsthost` / `triple-isolate`；默认 `triple-isolate` | `TCA_CAKE_FLOW_MODE` |
-| `nat` | 布尔：按 conntrack 里 NAT 之前的地址分主机；默认关（见上文） | `TCA_CAKE_NAT` |
-| `ack_filter` | `off` / `on` / `aggressive`；默认 `off` | `TCA_CAKE_ACK_FILTER` |
-| `overhead` | 整数 -64…256，每个包加的字节数；默认 0 | `TCA_CAKE_OVERHEAD` |
-| `mpu` | 整数 0…256，最小包长；默认 0 | `TCA_CAKE_MPU` |
-| `link_layer` | `none` / `atm` / `ptm`；默认 `none` | `TCA_CAKE_ATM` |
-| `raw` | 布尔：不做开销补偿。不给时：给了 `overhead` 就是 false（同 `tc ... overhead N`），都没给是 true（内核默认）。`raw: true` 只能配 `overhead` 为 0 或不给 | `TCA_CAKE_RAW`（只看有没有这个属性；`OVERHEAD` 总是带，raw 时为 0） |
-| `rtt_us` | 整数 1 000…1 000 000；默认 100 000 | `TCA_CAKE_RTT`，同时 `TCA_CAKE_TARGET` = rtt/20（至少 1，同 `tc`；默认 5 000） |
-| `memory_limit` | 整数字节：`0` = 自动（默认），否则 64 KiB…256 MiB | `TCA_CAKE_MEMORY` |
-| `wash` | 布尔：清掉 DSCP；默认关 | `TCA_CAKE_WASH` |
-| `ingress` | 布尔：按入向整形的口径算丢包；默认关 | `TCA_CAKE_INGRESS` |
-| `split_gso` | 布尔；默认开 | `TCA_CAKE_SPLIT_GSO` |
-| `autorate_ingress` | 布尔；默认关 | `TCA_CAKE_AUTORATE` |
-| `fwmark` | 整数掩码 0…4294967295（给以后按终端公平用）；默认 0 | `TCA_CAKE_FWMARK` |
+| `bandwidth_bps` | Integer, bit/s, 0…10¹²; `0` or not given = unlimited | `TCA_CAKE_BASE_RATE64` (converted to byte/s, rounded down) |
+| `diffserv` | `besteffort` / `diffserv3` / `diffserv4` / `diffserv8` / `precedence`; default `diffserv3` | `TCA_CAKE_DIFFSERV_MODE` |
+| `flow_mode` | `flowblind` / `srchost` / `dsthost` / `hosts` / `flows` / `dual-srchost` / `dual-dsthost` / `triple-isolate`; default `triple-isolate` | `TCA_CAKE_FLOW_MODE` |
+| `nat` | Boolean: tell hosts apart by the addresses before NAT in conntrack; off by default (see above) | `TCA_CAKE_NAT` |
+| `veer_nat` | Boolean: tell hosts apart by the addresses before Veer's NAT (section 5); off by default, only in the host's namespace | Not an attribute of cake: the cls_bpf filter named `veer_lan_sender` on cake |
+| `ack_filter` | `off` / `on` / `aggressive`; default `off` | `TCA_CAKE_ACK_FILTER` |
+| `overhead` | Integer -64…256, bytes added to every packet; default 0 | `TCA_CAKE_OVERHEAD` |
+| `mpu` | Integer 0…256, the smallest packet length; default 0 | `TCA_CAKE_MPU` |
+| `link_layer` | `none` / `atm` / `ptm`; default `none` | `TCA_CAKE_ATM` |
+| `raw` | Boolean: no overhead compensation. When not given: false if `overhead` was given (as in `tc ... overhead N`), true if neither was given (the kernel's default). `raw: true` allows only an `overhead` of 0 or none | `TCA_CAKE_RAW` (only the presence of the attribute counts; `OVERHEAD` is always sent, 0 with raw) |
+| `rtt_us` | Integer 1 000…1 000 000; default 100 000 | `TCA_CAKE_RTT`, with `TCA_CAKE_TARGET` = rtt/20 (at least 1, as in `tc`; default 5 000) |
+| `memory_limit` | Integer, bytes: `0` = automatic (default), otherwise 64 KiB…256 MiB | `TCA_CAKE_MEMORY` |
+| `wash` | Boolean: clear DSCP; off by default | `TCA_CAKE_WASH` |
+| `ingress` | Boolean: count drops the way shaping incoming traffic needs; off by default | `TCA_CAKE_INGRESS` |
+| `split_gso` | Boolean; on by default | `TCA_CAKE_SPLIT_GSO` |
+| `autorate_ingress` | Boolean; off by default | `TCA_CAKE_AUTORATE` |
+| `fwmark` | Integer mask 0…4294967295: choose the priority tin by these bits of the mark. It cannot tell hosts apart, for equal shares per device use `veer_nat`; default 0 | `TCA_CAKE_FWMARK` |
 
-不认识的选项名、越界的值、类型不对（整数要整数，布尔要布尔，枚举要字符串），一律拒绝并指出是哪一项，不悄悄丢掉；`null` 当作没给。`kind` 不在白名单里也拒绝。
+Unknown option names, values out of range and wrong types (an integer has to be an integer, a boolean a boolean, an enumeration a string) are all refused with the name of the option and never dropped silently; `null` counts as not given. A `kind` that is not on the allowlist is refused as well.
 
-### 2.4 所有权与冲突
+### 2.4 Ownership and conflicts
 
-- `net_access` 新增两个操作：`qdisc.read`（`list`）和 `qdisc.write`（`replace` / `delete`），和别的网络操作一样按接口名模式授权，需要 `net.admin` 权限。
-- `replace` 只在两种情况下动手：接口现在的 root qdisc 是**内核默认的**（handle 主号为 0：`noqueue`、`pfifo_fast`、`fq_codel`、`mq` 这些自动挂上的），或者**是本插件之前设的**。别的情况——管理员手工 `tc qdisc add` 的、别的插件设的——拒绝，错误里写明现在是什么种类、谁设的。没有“强制”选项。
-- 所有权用宿主现成的“接口属性租约”（`net.link.setOffloads`、`setGSO`、`setMTU` 用的那一套，`PluginOwnedLinkMutation`）：属性名 `qdisc`，原值永远是 `"default"`（内核默认，因为只允许从默认状态接手），资源类型单独一个 `net.link.qdisc`（和 `net.link.offload` 一样按属性分流；单独的类型让 `net.lease.list` 一眼能认出来，清理顺序也和 offload 一样排在地址之后、删接口之前），键 `<接口>/qdisc`（命名 namespace 里是 `<ns>/<接口>/qdisc`）。恢复动作是删掉 root qdisc，内核自己换回默认的；只删白名单种类的非默认 root，已经是默认的就算恢复好了。**先登记租约，再改内核**；改内核失败就撤掉这次新登记的租约（之前就有的租约留着）——一次 qdisc 替换在内核里要么成功要么什么都没变，不用回滚内核。判断“是本插件之前设的”要求租约属于本插件、并且和接口现在的样子对得上（启动标识、namespace 实例、ifindex、种类、MAC，和新登记时的比较方法一样）；对不上的租约不算数。于是：
-  - 插件被停用、卸载，或者 daemon 崩了之后插件已经不在：宿主清理租约时删掉它名下的 root qdisc。
-  - daemon 崩了、重启后插件还在：租约还在，qdisc 留着，插件下一次 reconcile 再 `replace` 一遍就是它要的状态。单个 qdisc 的替换在内核里是一步完成的，不存在改了一半的中间状态，所以不需要路由那样的事务日志。
-  - 热重启：qdisc 留在内核里不动，租约随数据库带过去。
-  - 整机重启：内核里已经没有这个 qdisc，租约按启动标识作废，什么都不碰。
-  - 接口被删了再建（ifindex、种类或 MAC 变了）：旧租约作废，不去碰新接口；插件收到 net 事件后重新 `replace`。
-  - 接口本来就是这个插件建的：不登记租约（接口随插件一起删），`replace` 不看现在是什么；只有一个例外：别的插件在这个接口上登记了 qdisc 租约时，`replace` 拒绝（`the root qdisc of <接口> is owned by plugin <id>`），`delete` 返回 `false`，`list` 报 `owned: false`。
-  - 接口是**别的插件**建的（例如 lan_core 的 LAN 网桥）：qdisc 租约和接口归谁无关，有 `qdisc.write` 授权就能设，规则和没人管的接口完全一样（只接手内核默认的或自己租约下的 root，先登记租约再改内核）。接口的主人反过来不能替换或删除这个 root。接口的其他属性（master、up、MTU、地址……）照旧只有主人能改。主人删掉接口时 qdisc 随接口一起没了，删接口不受 qdisc 租约影响；剩下的租约对不上任何接口，清理时只释放。
-- `delete` 只删本插件名下的，随后释放租约；删掉之后内核自动换回默认 qdisc。租约对不上现在的接口时只释放租约、不动内核，返回 `false`。别的插件的、手工加的，返回 `false`，不报错。
-- 同一接口同一时刻只有一个改动在进行（沿用现有的按接口加锁）。
+- `net_access` gets two new operations: `qdisc.read` (`list`) and `qdisc.write` (`replace` / `delete`), granted by interface name patterns like the other network operations, with the permission `net.admin`.
+- `replace` acts in only two cases: the present root qdisc of the interface is the **kernel's default** (the major number of the handle is 0: `noqueue`, `pfifo_fast`, `fq_codel`, `mq` and others attached automatically), or it **was set by this plugin before**. In other cases, when an administrator added it by hand with `tc qdisc add` or another plugin set it, it is refused, and the error says what kind it is and who set it. There is no "force" option.
+- Ownership uses the host's existing "leases of interface attributes" (the same as for `net.link.setOffloads`, `setGSO` and `setMTU`, `PluginOwnedLinkMutation`): the attribute is called `qdisc`, the original value is always `"default"` (the kernel's default, because taking over is allowed only from the default state), the resource type is one of its own, `net.link.qdisc` (like `net.link.offload`, separated by attribute; with a type of its own it is recognizable at once in `net.lease.list`, and like offloads it is cleaned up after addresses and before interfaces are deleted), and the key is `<interface>/qdisc` (in a named namespace `<ns>/<interface>/qdisc`). Restoring means deleting the root qdisc, and the kernel goes back to its default by itself; only a non-default root of an allowed kind is deleted, and when it is the default already, it counts as restored. **The lease is registered first, then the kernel is changed**; when changing the kernel fails, the lease registered just now is withdrawn (a lease from before stays). Replacing a qdisc either succeeds in the kernel or changes nothing, so the kernel needs no rollback. For "was set by this plugin before" the lease has to belong to this plugin and match the interface as it is now (boot ID, namespace instance, ifindex, kind, MAC, compared in the same way as for a new registration); a lease that does not match does not count. Therefore:
+  - The plugin is disabled or uninstalled, or the plugin is gone after a crash of the daemon: the host deletes the root qdiscs under its name when it cleans up leases.
+  - The daemon crashed and the plugin is still there after the restart: the lease and the qdisc are still there, and the next `replace` in the plugin's reconcile gives the state it wants. Replacing one qdisc is a single step in the kernel without a half-changed state, so no transaction journal as for routes is needed.
+  - Hot restart: the qdisc stays in the kernel untouched, and the lease goes along with the database.
+  - Reboot of the machine: the qdisc is gone from the kernel, the lease is invalid by its boot ID, and nothing is touched.
+  - The interface was deleted and created again (another ifindex, kind or MAC): the old lease is invalid and the new interface is not touched; the plugin calls `replace` again after the net event.
+  - The interface was created by this plugin itself: no lease is registered (the interface is deleted with the plugin), and `replace` does not look at what is there now; with one exception: when another plugin has registered a qdisc lease on this interface, `replace` is refused (`the root qdisc of <interface> is owned by plugin <id>`), `delete` returns `false`, and `list` reports `owned: false`.
+  - The interface was created by **another plugin** (for example the LAN bridge of lan_core): the qdisc lease has nothing to do with who owns the interface; with the grant `qdisc.write` it can be set by exactly the same rules as for an interface nobody manages (only a root that is the kernel's default or under its own lease is taken over, and the lease is registered before the kernel is changed). The owner of the interface in turn cannot replace or delete this root. The other attributes of the interface (master, up, MTU, addresses …) can still be changed only by the owner. When the owner deletes the interface, the qdisc goes with it, and deleting is not affected by the qdisc lease; the lease that is left matches no interface and is only released in the clean-up.
+- `delete` only deletes what is under this plugin's name and then releases the lease; the kernel goes back to the default qdisc automatically. When the lease does not match the present interface, only the lease is released, the kernel is not touched and `false` is returned. For qdiscs of other plugins or added by hand it returns `false` without an error.
+- Only one change is in progress on an interface at any time (with the existing lock per interface).
 
-### 2.5 错误
+### 2.5 Errors
 
-- 内核没有 `sch_cake`（模块不存在或加载失败，`RTM_NEWQDISC` 返回 `ENOENT`）：`net.qdisc.replace: the kernel has no cake qdisc (module sch_cake is not available)`。不退而求其次换别的种类，由插件决定怎么办。
-- `nat: true` 而内核没有 conntrack（`EOPNOTSUPP`）：`net.qdisc.replace: cake nat needs connection tracking in the kernel: <errno 文字>`。
-- root 不归本插件：`net.qdisc.replace: eth0 has a root qdisc fq_codel 8001: that this plugin did not set; refusing to replace it`；别的插件的租约：`net.qdisc.replace: the root qdisc of eth0 is owned by plugin <id>`。
-- 接口不存在、没有 `qdisc.write` 授权、root qdisc 不归本插件、选项不合法：各有明确的错误文字。
-- 非 Linux：方法存在，返回 `net.admin is supported only on linux`（和别的 net 方法一样）。
+- The kernel has no `sch_cake` (the module does not exist or cannot be loaded, `RTM_NEWQDISC` returns `ENOENT`): `net.qdisc.replace: the kernel has no cake qdisc (module sch_cake is not available)`. It does not settle for another kind; the plugin decides what to do.
+- `nat: true` on a kernel without conntrack (`EOPNOTSUPP`): `net.qdisc.replace: cake nat needs connection tracking in the kernel: <errno text>`.
+- The root does not belong to this plugin: `net.qdisc.replace: eth0 has a root qdisc fq_codel 8001: that this plugin did not set; refusing to replace it`; a lease of another plugin: `net.qdisc.replace: the root qdisc of eth0 is owned by plugin <id>`.
+- The interface does not exist, there is no grant for `qdisc.write`, the root qdisc does not belong to this plugin, an option is invalid: each has a clear error text.
+- Not on Linux: the methods exist and return `net.admin is supported only on linux` (like the other net methods).
 
-### 2.6 落点
+### 2.6 Where it lives
 
-- `crates/veer-sys/src/netlink/`：`RTM_NEWQDISC` / `RTM_DELQDISC` / `RTM_GETQDISC`，`tcmsg`，cake 选项的编码和解码，`TCA_STATS2` 与 cake xstats 的解码。属性编号对着内核头文件 `linux/pkt_sched.h` 核对。
-- `crates/veer-app`：`plugin_control_net_qdisc.rs`（请求解析、选项校验、授权、加锁、所有权、Linux 实现）、`plugin_control_net.rs`（admin trait 的 `qdisc_admin()`）、`plugin_control_net_other.rs`（非 Linux 桩）、`plugin_control_net_scope.rs`（namespace）、`plugin_resource_ownership.rs`（`net.link.qdisc` 的登记、恢复、清理顺序）、`plugin_host_capabilities.rs`（登记方法）、`plugin_manifest.rs`（`net_access` 的两个新操作）。
-- `sdk/plugin/api-contract.json`：SDK contract 升到 24，加上三个方法。没有新加 runtime feature。
-- 文档：`docs/PLUGIN.md`（宿主接口与 `net_access` 操作表）。
+- `crates/veer-sys/src/netlink/`: `RTM_NEWQDISC` / `RTM_DELQDISC` / `RTM_GETQDISC`, `tcmsg`, encoding and decoding of cake's options, decoding of `TCA_STATS2` and cake's xstats. The attribute numbers were checked against the kernel header `linux/pkt_sched.h`.
+- `crates/veer-app`: `plugin_control_net_qdisc.rs` (parsing requests, checking options, grants, locking, ownership, the Linux implementation), `plugin_control_net.rs` (`qdisc_admin()` of the admin trait), `plugin_control_net_other.rs` (the stub for other systems), `plugin_control_net_scope.rs` (namespaces), `plugin_resource_ownership.rs` (registering, restoring and the clean-up order of `net.link.qdisc`), `plugin_host_capabilities.rs` (registering the methods), `plugin_manifest.rs` (the two new operations of `net_access`).
+- `sdk/plugin/api-contract.json`: the SDK contract goes up to 24 with three more methods. No new runtime feature.
+- Documents: `docs/PLUGIN.md` (host interface and the table of `net_access` operations).
 
-### 2.7 测试与验收（2a）
+### 2.7 Tests and acceptance (2a)
 
-- 单元测试：选项的校验（每一项的边界、未知项、互斥）；netlink 编码与解码（往返，和内核头文件一致的属性号）；授权（没有 `qdisc.write`、接口不匹配）；所有权（默认 qdisc 上可以设、别人的不行、自己的可以改和删）；失败时的恢复（用假的 admin 让第二步失败）。
-- root 测试（测试机，netns 里的 veth）：
-  - 建：`replace` 之后 `tc qdisc show` 是 cake，选项与请求一致；`list` 读回来的也一致。
-  - 改：换带宽和隔离模式，内核里跟着变；没给的选项回到默认。
-  - 删：`delete` 之后回到默认 qdisc；再删一次返回 `false`。
-  - 冲突：先手工 `tc qdisc add ... root fq_codel`，`replace` 被拒绝，手工的那个还在。
-  - 越权：manifest 里没有授权的接口被拒绝。
-  - 崩溃：`replace` 之后 `kill -9` daemon。重启后插件还启用：qdisc 还在，`list` 仍然说是它的，能改能删。重启前把插件停用：启动时 root 被删掉，回到默认。租约登记之后、改内核之前失败（让内核拒绝）：租约被撤掉，接口没动。
-  - 插件停用：它名下的 qdisc 被删掉。
-  - 没有 `sch_cake`：让模块加载不了，错误文字如 2.5。
-  - 统计：打一点流量过去，`stats` 里的字节数和包数在涨，cake 一段有 tin。
+- Unit tests: checking options (the limits of each, unknown ones, exclusions); netlink encoding and decoding (round trip, attribute numbers as in the kernel headers); grants (no `qdisc.write`, interfaces that do not match); ownership (possible on the default qdisc, not on somebody else's, own ones can be changed and deleted); recovery after a failure (a fake admin makes the second step fail).
+- Root tests (on the test machine, a veth in a netns):
+  - Create: after `replace`, `tc qdisc show` has cake with the requested options; what `list` reads back is the same.
+  - Change: another bandwidth and isolation mode, and the kernel follows; options not given go back to their defaults.
+  - Delete: after `delete` it is the default qdisc again; deleting once more returns `false`.
+  - Conflict: after `tc qdisc add ... root fq_codel` by hand, `replace` is refused and the one added by hand is still there.
+  - Beyond the grant: interfaces not granted in the manifest are refused.
+  - Crash: `kill -9` of the daemon after `replace`. When the plugin is still enabled after the restart: the qdisc is still there, `list` still says it is the plugin's, and it can be changed and deleted. When the plugin is disabled before the restart: the root is deleted at the start and the default is back. A failure after registering the lease and before changing the kernel (the kernel is made to refuse): the lease is withdrawn and the interface was not touched.
+  - Disabling the plugin: the qdiscs under its name are deleted.
+  - Without `sch_cake`: the module is kept from loading, and the error text is as in 2.5.
+  - Statistics: after some traffic the bytes and packets in `stats` grow, and the cake part has tins.
 
-实测（2026-12-13，测试机，内核 6.12.117，iproute2 6.1.0，`sch_cake` 是模块）：
+Measured (2026-12-13, test machine, kernel 6.12.117, iproute2 6.1.0, `sch_cake` as a module):
 
-- 本机：全量 2218 项通过（比这一阶段之前多 22 项），clippy `-D clippy::correctness` 通过。
-- 测试机上的 Linux 测试二进制：`netlink::qdisc` 7 项、`plugin_control_net_qdisc` 15 项、`root_qdisc_*` 4 项（建改删对照 `tc -j`、流量后的统计、手工 root 被拒、没有 `sch_cake`）全部通过；跑完后 `kernel.modprobe` 复原，主机的接口没有变化。
-- `scripts/qos-box`（真实 daemon，探针插件经 HTTP 发起每一次宿主调用）：74 项全部通过，daemon 日志里没有 panic。其中：
-  - 设 8 Mbit/s，4 秒内通过 4 054 090 字节（设定值是 4 000 000，多 1.4%）；`stats` 里有包数、丢包数和 3 个 tin。
-  - 没给的选项回到默认：`dual-srchost` / `nat` / `rtt 50ms` / `overhead 34` 改成只给带宽之后，是 `triple-isolate` / `nonat` / `rtt 100ms` / `raw`。
-  - 从没 up 过的接口（内核的转储里没有它的 root）：`list` 报 `noop`、handle `0:`，可以接管；up 之后还是 cake；删掉后是 `noqueue`。
-  - 多队列接口（默认 root 是 `mq`，每个队列一个子 qdisc）：`list` 报 root 而不是子 qdisc；`replace` 之后只剩 cake 一个；删掉后 `mq` 回来。
-  - 没有 `sch_cake`（`kernel.modprobe` 指到 `/bin/false`）：错误文字如 2.5，接口没动，没有留下租约；模块能加载之后再设成功。
-  - daemon 被 `kill -9`：qdisc 在没有 daemon 的时候还在；插件仍启用时重启后还是它的、能改；重启前把插件目录挪走：启动时 root 被删掉。
-  - 插件停用：它的 qdisc 被删，手工挂的 `fq_codel` 不动。
-  - 租约期间接口被删掉重建（同名，上面是别人的 qdisc）：`list` 说不是它的，`replace` 被拒，停用插件时不碰新接口。
+- On the development machine: all 2218 tests pass (22 more than before this phase), and clippy `-D clippy::correctness` passes.
+- The Linux test binaries on the test machine: `netlink::qdisc` 7, `plugin_control_net_qdisc` 15 and `root_qdisc_*` 4 (create, change and delete compared with `tc -j`, statistics after traffic, a manual root refused, no `sch_cake`) all pass; afterwards `kernel.modprobe` is restored and the host's interfaces have not changed.
+- `scripts/qos-box` (a real daemon, a probe plugin makes every host call through HTTP): all 74 checks pass, without a panic in the daemon log. Among them:
+  - With 8 Mbit/s set, 4 054 090 bytes pass in 4 seconds (the setting gives 4 000 000, so 1.4% more); `stats` has packets, drops and 3 tins.
+  - Options not given go back to their defaults: `dual-srchost` / `nat` / `rtt 50ms` / `overhead 34` changed to only a bandwidth becomes `triple-isolate` / `nonat` / `rtt 100ms` / `raw`.
+  - An interface that was never up (the kernel's dump has no root for it): `list` reports `noop` with handle `0:`, and it can be taken over; after up it is still cake, and after deleting `noqueue`.
+  - A multi-queue interface (the default root is `mq` with a child qdisc per queue): `list` reports the root and not a child; after `replace` only the one cake is left; after deleting `mq` is back.
+  - Without `sch_cake` (`kernel.modprobe` pointing to `/bin/false`): the error text is as in 2.5, the interface was not touched and no lease is left; once the module can be loaded, setting it works.
+  - The daemon is killed with `kill -9`: the qdisc is there while there is no daemon; with the plugin still enabled it is still the plugin's after the restart and can be changed; with the plugin directory moved away before the restart, the root is deleted at the start.
+  - The plugin is disabled: its qdisc is deleted, and an `fq_codel` attached by hand is not touched.
+  - The interface is deleted and created again during the lease (with the same name and somebody else's qdisc on it): `list` says it is not the plugin's, `replace` is refused, and disabling the plugin does not touch the new interface.
 
-## 3. 插件 `qos`（2b）
+## 3. The `qos` plugin (2b)
 
-### 3.1 做什么
+### 3.1 What it does
 
-SQM：给每条 WAN 线路一个上行整形器，给每个 LAN 网桥一个下行整形器，都是 cake。目标是线路跑满时延迟不涨：不让包在运营商那一侧的大缓冲里排队，而是在路由器上、在略低于线路速率的地方排队并做公平调度。
+SQM: an upload shaper for every WAN line and a download shaper for every LAN bridge, all of them cake. The goal is that latency does not grow when the line is full: packets do not queue in the large buffers on the provider's side but on the router, slightly below the line rate, with fair scheduling.
 
-- **上行**：cake 挂在 WAN 的**物理口**出口（WAN Core 状态里的 `real_interface`）。PPPoE 的封装在 Veer 的数据面里完成，发到物理口时已经是 PPPoE 帧，cake 的流分类器（内核 flow dissector）认得 PPPoE session 里的 IP。
-- **下行**：cake 挂在 **LAN 网桥**的出口（LAN Core 状态里的网桥）。Veer 在 WAN 入口就把包重定向走了，IFB 接不到包，所以下行在包离开路由器、进 LAN 的地方整形。这是在瓶颈之后整形，cake 开 `ingress` 模式（丢掉的包也算进速率，和 IFB 上的入向整形同一个口径）。
-- 上行在 NAT 之后，cake 只看得到路由器自己的 WAN 地址，所以上行只有按流公平（`triple-isolate`，源主机都是同一个，实际退化成按流和按目的主机）。cake 的 `nat` 选项查的是 conntrack，Veer 的 NAT 不在 conntrack 里，用不上。上行按终端公平是 2d。
-- 下行的目的地址就是终端，用 `dual-dsthost`：先在终端之间公平，再在每个终端的流之间公平。
+- **Uploads**: cake is attached to the egress of the WAN's **physical interface** (`real_interface` in WAN Core's state). PPPoE encapsulation is done in Veer's dataplane, so what reaches the physical interface is already a PPPoE frame. Its network header stays on the IP packet inside (pppoe_client 1.13.13 and the kernel module 1.3.2 on), so cake reads the DSCP, the flow and the ACKs there as on any other line.
+- **Downloads**: cake is attached to the egress of the **LAN bridge** (the bridge in LAN Core's state). Veer redirects packets at the WAN ingress already and an IFB never sees them, so downloads are shaped where packets leave the router for the LAN. This is shaping behind the bottleneck, so cake runs in `ingress` mode (dropped packets count towards the rate too, the same way as shaping incoming traffic on an IFB).
+- Uploads are behind NAT, where cake sees only the router's own WAN address, and by itself it could be fair only per flow (`triple-isolate` with always the same source host, which in effect means per flow and per destination host). The `nat` option of cake looks up conntrack, and Veer's NAT is not in conntrack, so it is of no use. When the host has `veer_nat` (section 5), uploads use `dual-srchost` with `veer_nat`: fair between devices first, then between the flows of each device; on older hosts or when the kernel cannot attach cls_bpf to cake it is still `triple-isolate`, and in the latter case the state has the notice `upload_per_flow`.
+- The destination address of downloads is the device, so `dual-dsthost` is used: fair between devices first, then between the flows of each device.
 
-不整形的流量，写进文档和页面说明：
+Traffic that is not shaped, said in the documentation and on the page:
 
-- 发给路由器自己的下行（路由器本机的下载）不经过 LAN 网桥，不整形。
-- LAN 内部互访不经过网桥设备的队列（网桥在端口之间直接转发），不受影响。
-- 路由器自己发往 LAN 的流量（DNS 应答、管理页面）和跨 LAN 的路由流量会经过目的 LAN 的下行整形器，算在下行额度里。
-- XDP 转发引擎（`kernel_engine_order` 里有 `xdp`，默认没有）直接把包交给网卡驱动，不经过 qdisc：走 XDP 的流量不被整形。插件从 `plugin.host()` 的 `kernel_engine_order` 看到 `xdp` 时在状态里给出警告。
+- Downloads to the router itself (the router's own downloads) do not pass the LAN bridge and are not shaped.
+- Traffic between devices inside the LAN does not pass the queue of the bridge device (the bridge forwards directly between ports) and is not affected.
+- Traffic from the router itself to the LAN (DNS answers, the management page) and traffic routed between LANs passes the download shaper of the destination LAN and counts towards the download rate.
+- The XDP forwarding engine (with `xdp` in `kernel_engine_order`, which is not the default) gives packets directly to the network driver without a qdisc: traffic through XDP is not shaped. When the plugin sees `xdp` in `kernel_engine_order` of `plugin.host()`, its state has a warning.
 
-### 3.2 配置
+### 3.2 Configuration
 
-资源 `settings`，单条记录 `default`：
+The resource `settings` with the single record `default`:
 
 ```json
 {
@@ -169,54 +175,55 @@ SQM：给每条 WAN 线路一个上行整形器，给每个 LAN 网桥一个下�
       "ack_filter": "auto"
     }
   ],
-  "lan_shares": {"lan": 100}
+  "lan_shares": {"lan": 100},
+  "pace_limits": false
 }
 ```
 
-- `lines[].wan`：WAN Core 的状态记录 id，上行挂在它的 `real_interface` 上，线路是否可用看它的 `usable`。没有用 WAN Core 的部署（LAN Core 直接指定出口接口的 IPoE）改写 `lines[].interface`：直接给物理口名，接口存在就算可用。两者必须有且只有一个。
-- 一条线路一项；`upload_kbps` 或 `download_kbps` 为 0 表示这个方向不整形。范围 100…10 000 000（100 kbit/s 到 10 Gbit/s）。
-- `link`：线路类型，决定每个包按多大算（cake 的开销补偿）。数值是 IP 包之上的开销，取自 `tc-cake(8)` 的同名关键字：
+- `lines[].wan`: the ID of a state record of WAN Core; uploads are attached to its `real_interface`, and whether the line is usable follows its `usable`. Deployments without WAN Core (IPoE with the exit interface given directly in LAN Core) use `lines[].interface` instead: the name of the physical interface, and it counts as usable when the interface exists. There has to be exactly one of the two.
+- One entry per line; `upload_kbps` or `download_kbps` of 0 means that this direction is not shaped. The range is 100…10 000 000 (100 kbit/s to 10 Gbit/s).
+- `link`: the type of the line, which decides how large every packet counts (cake's overhead compensation). The numbers are the overhead on top of the IP packet, taken from the keywords of the same name in `tc-cake(8)`:
 
-  | `link` | overhead | mpu | link_layer | 说明 |
+  | `link` | overhead | mpu | link_layer | Note |
   |---|---|---|---|---|
-  | `auto` | | | | WAN Core 状态里 `driver` 是 `pppoe` 时取 `pppoe`，否则（包括直接给接口名时）`ethernet` |
-  | `ethernet` | 38 | 84 | none | 以太网 / 光纤 IPoE（14 + 4 FCS + 8 前导 + 12 帧间隔） |
-  | `pppoe` | 46 | 84 | none | 以太网上的 PPPoE（再加 8） |
-  | `docsis` | 18 | 64 | none | 有线电视 |
-  | `vdsl2` | 22 | 0 | ptm | VDSL2 桥接 |
-  | `vdsl2-pppoe` | 30 | 0 | ptm | VDSL2 上的 PPPoE |
-  | `adsl-pppoe` | 40 | 0 | atm | ADSL，PPPoE LLC/SNAP |
-  | `raw` | | | | 不补偿，按内核看到的包长算 |
-  | `custom` | 自填 | 自填 | 自填 | 用 `overhead`/`mpu`/`link_layer` |
+  | `auto` | | | | `pppoe` when `driver` in WAN Core's state is `pppoe`, otherwise (also with an interface given directly) `ethernet` |
+  | `ethernet` | 38 | 84 | none | Ethernet / fibre IPoE (14 + 4 FCS + 8 preamble + 12 interframe gap) |
+  | `pppoe` | 46 | 84 | none | PPPoE over Ethernet (8 more) |
+  | `docsis` | 18 | 64 | none | Cable |
+  | `vdsl2` | 22 | 0 | ptm | VDSL2, bridged |
+  | `vdsl2-pppoe` | 30 | 0 | ptm | PPPoE over VDSL2 |
+  | `adsl-pppoe` | 40 | 0 | atm | ADSL, PPPoE LLC/SNAP |
+  | `raw` | | | | No compensation, by the packet length the kernel sees |
+  | `custom` | Own value | Own value | Own value | Uses `overhead`/`mpu`/`link_layer` |
 
-  下行和上行用同一组数：下行的瓶颈也是这条线路，虽然整形的地方是 LAN 网桥。cake 开了开销补偿后按“网络层长度 + overhead”计费，和设备上的二层头无关。**实测（3.7）**：Veer 的 PPPoE 帧发到物理口时，内核记的网络层偏移是 14，指向 PPPoE 头（`tc -s qdisc` 的 average network hdr offset 为 14，MTU 1492 时最大的网络层长度是 1500）。上行那一侧 cake 量到的长度已经含 8 字节 PPPoE 头，而线路类型的数都是从 IP 包算起的，所以插件给上行少加 8（`pppoe` 在物理口上是 38）。实现里这是 `plan.rs` 的常量 `PPPOE_UPLOAD_OVERHEAD_ADJUST = -8`，只加在 WAN Core `driver` 为 `pppoe` 的线路的上行上（不管 `link` 是 `auto`、手选的预设还是 `custom`，`raw` 除外）。不减这 8 字节时，19 Mbit/s 的设置实际放行 18.9 Mbit/s（19000 × 1538 / 1546）。
-- `overhead` / `mpu` / `link_layer`：`null` 取线路类型的值；给了就覆盖预设里的那一项（`custom` 的起点是 0 / 0 / none）。`overhead` -64…256，`mpu` 0…256，`link_layer` 为 `none/atm/ptm`。`raw` 不接受这三项。
-- `ack_filter`：`auto` 在下行 ≥ 上行的 10 倍时打开（很不对称的线路上，ACK 会占满上行），`on` / `off` 强制。只用于上行；同口共用的几条线路按它们的上行、下行之和比较，取第一条的 `ack_filter` 和线路类型。
-- `lan_shares`：有多个 LAN 时每个 LAN 分到下行的百分比（键是 LAN Core 状态记录的 id）。没写的 LAN 平分剩下的；只有一个 LAN 时不用写；写了的加起来超过 100 在保存时拒绝。算出来不足 100 kbit/s 的按 100 算（写满 100% 后没写的 LAN 就是这样），各 LAN 分到的加起来超过下行总额时状态里给出警告 `lan_shares`。写给不存在的 LAN 的额度不占别的 LAN 的份。第一版的限制：各 LAN 的额度不能互相借用。
-- 下行整形器挂在 LAN Core 状态里每一个有网桥的 LAN 上（记录启用、`phase` 为 `applied` 或 `partial`）；用的线路类型取第一条可用的、有下行速率的线路（下行不加上面的 PPPoE 修正）。没有可用线路时下行记 `waiting`。多条线路时，下行总额 = 各条**可用**线路的 `download_kbps` 之和（线路掉线后重新算），不看某个 LAN 绑定的是哪条线路（第一版的限制）。多条线路落在同一个物理口上时（同一网卡上的多个 PPPoE 会话），上行取它们的和，状态里注明是共用。
-- `diffserv`：上行 `diffserv3`（终端自己打的 DSCP），下行 `besteffort`（公网来的 DSCP 不可信）。第一版不开放成选项。
+  Downloads and uploads use the same numbers: the bottleneck of downloads is this line too, although they are shaped on the LAN bridge. With overhead compensation cake counts "network layer length + overhead", which is independent of the layer 2 header on the device. That holds for the uploads of a PPPoE line too: the kernel's network header of Veer's PPPoE frames is the one of the IP packet inside, so on the physical interface `pppoe` is 46 as well, without a correction. Up to pppoe_client 1.13.12 it pointed to the PPPoE header, whose 8 bytes cake then counted itself, and the plugin added 8 less for uploads (up to qos 0.2.1). Where only one side is new the setting is off by 8 bytes per packet, about 0.5%: a new qos with an older kernel module that is still loaded lets 18.9 Mbit/s through at a setting of 19 Mbit/s (19000 × 1538 / 1546).
+- `overhead` / `mpu` / `link_layer`: `null` takes the value of the line type; a given value overrides that one of the preset (`custom` starts from 0 / 0 / none). `overhead` -64…256, `mpu` 0…256, `link_layer` one of `none/atm/ptm`. `raw` does not accept these three.
+- `ack_filter`: `auto` turns it on when the download rate is at least 10 times the upload rate (on a very asymmetric line the ACKs would fill the upload), `on` / `off` force it. Only for uploads; lines that share an interface are compared by the sums of their upload and download rates, with the `ack_filter` and line type of the first.
+- `lan_shares`: with several LANs, the percentage of the download rate for each LAN (the key is the ID of LAN Core's state record). LANs that are not listed share the rest equally; with a single LAN it is not needed; a sum over 100 is refused when saving. A result below 100 kbit/s counts as 100 (which is the case for unlisted LANs once 100% is used up); when the shares of all LANs together exceed the total download rate, the state has the warning `lan_shares`. A share for a LAN that does not exist takes nothing from the others. A limit of the first version: LANs cannot borrow from each other's share.
+- Download shapers are attached to every LAN with a bridge in LAN Core's state (records that are enabled with `phase` `applied` or `partial`); the line type is that of the first usable line with a download rate. Without a usable line the download is `waiting`. With several lines the total download rate is the sum of `download_kbps` of all **usable** lines (computed again when a line goes down), regardless of which line a LAN is bound to (a limit of the first version). When several lines are on the same physical interface (several PPPoE sessions on one card), the upload takes their sum, and the state says that it is shared.
+- `diffserv`: `diffserv3` for uploads (the DSCP that devices set themselves, IPv4 and IPv6, on PPPoE lines too), `besteffort` for downloads (the DSCP from the Internet cannot be trusted). Not an option in the first version.
 
-校验分两层。manifest 里的 JSON Schema（`control.resource_schema.v1`）在保存时拒绝未知字段、类型不对和越界的值，速率在 1…99 之间的空档也在这一层（HTTP 400，记录不写入）。Schema 表达不了的——`wan` / `interface` 二选一、同一线路写两次、`lan_shares` 加起来超过 100——由插件在 `onResourceApply` 里拒绝并指出是哪一项：这时记录已经写入（宿主先提交记录再应用，HTTP 500 带应用错误，所有插件都是这个约定），插件不动已经挂着的整形器和状态，直到写入一份能用的设置。页面在提交前做同样的检查。最多 8 条线路、32 个 LAN 额度。
+Checks have two layers. The JSON Schema in the manifest (`control.resource_schema.v1`) refuses unknown fields, wrong types and values out of range when saving, and also rates in the gap 1…99 (HTTP 400, the record is not written). What a schema cannot express, either `wan` or `interface`, the same line twice, a sum of `lan_shares` over 100, is refused by the plugin in `onResourceApply` with the name of the entry: the record has been written by then (the host commits the record before it is applied, HTTP 500 with the apply error, a convention for all plugins), and the plugin leaves the attached shapers and the state as they are until usable settings are written. The page does the same checks before submitting. At most 8 lines and 32 LAN shares.
 
-### 3.3 应用
+### 3.3 Applying
 
-一次 reconcile：
+One reconcile:
 
-1. 读 `settings`；经 `wan.adapter` 服务找到 WAN Core，用 `plugins.resources.get` 读线路的 `status`（`usable`、`driver`、`real_interface`）；经 `lan.adapter` 找到 LAN Core，用 `plugins.resources.list` 读它的 `status`（每个 LAN 的网桥名）。没有装 WAN Core 或 LAN Core 不是错误：用 `wan` 指定的线路记 `waiting`，没有 LAN 就没有下行整形器。
-2. 算出期望：接口 → cake 选项。WAN 不可用、接口还不存在的先不挂，状态记 `waiting`。
-3. 对每个期望的接口：`net.qdisc.list` 读现状，选项不同才 `net.qdisc.replace`（同值不重复下发；`replace` 是整体值，本身幂等）。
-4. 对 `net.qdisc.list` 里 `owned: true` 而不在期望里的接口：`net.qdisc.delete`。不另记自己挂过哪些：宿主的租约就是这份账。
-5. 写 `status`（见下）。
+1. Read `settings`; find WAN Core through the `wan.adapter` service and read the `status` of the lines with `plugins.resources.get` (`usable`, `driver`, `real_interface`); find LAN Core through `lan.adapter` and read its `status` with `plugins.resources.list` (the bridge name of every LAN). WAN Core or LAN Core not being installed is not an error: lines given with `wan` are `waiting`, and without LANs there are no download shapers.
+2. Compute what is wanted: interface → cake options. Where the WAN is not usable or the interface does not exist yet, nothing is attached, and the state is `waiting`.
+3. For every wanted interface: read the present state with `net.qdisc.list`, and `net.qdisc.replace` only when the options differ (the same values are not sent again; `replace` is a whole value and idempotent).
+4. For interfaces with `owned: true` in `net.qdisc.list` that are not wanted: `net.qdisc.delete`. What it has attached is not recorded separately: the host's leases are this record.
+5. Write `status` (see below).
 
-触发：`settings` 写入（`runtime_apply`）；其他插件的 `status` 记录变化（`resource.changed`，宿主只投递有读权限的，即 WAN Core 和 LAN Core）；`net.link` 事件里的接口是当前计划提到的（上行口、按名字给的线路接口、LAN 网桥，网桥重建后旧租约作废，要重新挂），或事件丢失后的 `resync`；宿主的 reconcile。记录事件和 net 事件先合并 250 ms 再做一次。**一切如愿时没有定时器**：启用后空闲唤醒不增加。只有当这一次 reconcile 里有 `net.qdisc.replace` 被宿主拒绝（状态里是 `conflict`、`unsupported`，或内核报错的 `error`）时，才另有一个 30 秒的重试定时器（`qos_retry`）：删掉别人的 qdisc、后来才加载 `sch_cake` 都不发事件，而保存同样的设置宿主不会再调 `onResourceApply`。它在 reconcile 结束时按需设定（已设定时不往后推），没有被拒的时清掉，停用 / 关闭时也清掉；`waiting` 不触发它（它有自己的触发：状态记录和链路事件），设置本身用不了的 `error`（LAN 网桥同时是某条线路的上行口）也不触发，那要等设置改了。
+Triggers: a write of `settings` (`runtime_apply`); changes of `status` records of other plugins (`resource.changed`, of which the host delivers only those with read permission, that is WAN Core and LAN Core); `net.link` events for interfaces that the present plan mentions (uplink ports, interfaces given by name for a line, LAN bridges: when a bridge is rebuilt, the old lease is invalid and it has to be attached again), or a `resync` after lost events; the host's reconcile. Record events and net events are merged for 250 ms before one run. **When everything is as wanted, there is no timer**: enabling it adds no idle wake-ups. Only when a `net.qdisc.replace` of this reconcile was refused by the host (`conflict` or `unsupported` in the state, or `error` with an error of the kernel) is there a 30-second retry timer (`qos_retry`): somebody else's qdisc being deleted or `sch_cake` being loaded later sends no event, and saving the same settings does not make the host call `onResourceApply` again. It is set as needed at the end of a reconcile (not pushed back when already set), cleared when nothing was refused, and also cleared when disabled; `waiting` does not trigger it (that has triggers of its own: state records and link events), nor does an `error` of settings that cannot work (a LAN bridge that is also the uplink port of a line), which waits for other settings.
 
-`enabled: false`、插件停用或卸载：自己的 qdisc 全部删掉（停用和卸载由宿主的租约清理兜底）。
+With `enabled: false`, or when the plugin is disabled or uninstalled, all its own qdiscs are deleted (for the latter two the host's clean-up of leases is the safety net).
 
-错误不重试成死循环：`replace` 被拒（别人的 qdisc、内核没有 `sch_cake`）记进状态，每 30 秒重试一次，直到挂上或设置变了；重试时已经生效的整形器不重发，状态没变不重写。`delete` 失败记进 `warnings`（`remove_failed`）。
+Errors are not retried in a tight loop: a refused `replace` (somebody else's qdisc, a kernel without `sch_cake`) goes into the state and is retried every 30 seconds until it is attached or the settings change; a retry does not send again shapers that are in effect and does not rewrite an unchanged state. A failed `delete` goes into `warnings` (`remove_failed`).
 
-### 3.4 状态与统计
+### 3.4 State and statistics
 
-资源 `status`，单条记录 `default`：
+The resource `status` with the single record `default`:
 
 ```json
 {
@@ -229,72 +236,143 @@ SQM：给每条 WAN 线路一个上行整形器，给每个 LAN 网桥一个下�
 }
 ```
 
-`state`：`active`（已挂上）、`waiting`（WAN 没起来或接口不存在）、`conflict`（接口上有不属于本插件的 root qdisc，`message` 里是宿主的原话）、`unsupported`（内核没有 cake）、`error`（其他）。上行项的 `lines` 是挂在这个口上的所有线路（同口共用时多于一条，`message` 写 `shared by lines …`），`line` 是其中第一条。一个网桥同时是某条线路的上行口时下行项记 `error`。`warnings` 放全局提示，每项 `{code, message}`，页面按 `code` 翻译：`xdp_engine`（XDP 转发引擎）、`lan_shares`（各 LAN 分到的超过下行总额）、`remove_failed`（摘不掉的整形器）。
+`state`: `active` (attached), `waiting` (the WAN is not up or the interface does not exist), `conflict` (the interface has a root qdisc that does not belong to this plugin, with the host's words in `message`), `unsupported` (the kernel has no cake), `error` (anything else). `lines` of an upload entry are all lines attached to this interface (more than one when shared, with `shared by lines …` in `message`), and `line` is the first of them. When a bridge is also the uplink port of a line, the download entry is `error`. `warnings` has global notices, each `{code, message}`, which the page translates by `code`: `xdp_engine` (the XDP forwarding engine), `lan_shares` (the LAN shares exceed the total download rate), `remove_failed` (a shaper that cannot be removed).
 
-动作 `stats`（`runtime_query`）：调一次 `net.qdisc.list({stats: true})`，只留 `owned` 的项，返回 `{status, interfaces: [{interface, kind, handle, options, stats}], sampled_at_ms}`：`status` 是上面那条记录，`stats` 原样是宿主的计数和每个 tin 的延迟、丢包、ECN、积压。页面开着时每 2 秒取一次，速率由页面用两次计数的差算；页面关了就没有任何轮询。
+The action `stats` (`runtime_query`): calls `net.qdisc.list({stats: true})` once, keeps only the `owned` items and returns `{status, interfaces: [{interface, kind, handle, options, stats}], sampled_at_ms}`: `status` is the record above, `stats` the host's counters as they are, with latency, drops, ECN and backlog of every tin. While the page is open it asks every 2 seconds and computes rates from the difference of two counts; with the page closed there is no polling at all.
 
-### 3.5 宿主配合：快路径立即让路
+### 3.5 Support in the host: the fast path gives way at once
 
-下一跳在网桥后面的快路径记录直接发往成员端口，不经过网桥设备（b0b82f3）；网桥上有非默认 qdisc 时守护进程不再镜像这个网桥，记录作废，包重新走网桥。现在这个判断只在整体核对时做（reconcile 之后、链路变化时、每 30 秒），所以 cake 刚挂上的头 30 秒里，已有连接的下行还在绕过它。
+Fast path records whose next hop is behind a bridge send directly to the member port, without the bridge device (b0b82f3); when the bridge has a non-default qdisc, the daemon no longer mirrors this bridge, the records become invalid, and packets go through the bridge again. This is decided only in a full comparison (after a reconcile, on link changes, every 30 seconds), so for up to 30 seconds after cake is attached, the downloads of existing connections still go around it.
 
-改动：netlink 监视器加订阅 `RTNLGRP_TC`。收到 `RTM_NEWQDISC` / `RTM_DELQDISC`，且是 root（parent 为 `TC_H_ROOT`）、所在接口是上一次核对认识的网桥时，立刻做一次整体核对（`resync_held`）。Veer 自己的 clsact 和过滤器变化不满足这个条件，不触发。手工 `tc qdisc add` 也因此立即生效，不只是插件挂的。
+The change: the netlink monitor also subscribes to `RTNLGRP_TC`. On an `RTM_NEWQDISC` / `RTM_DELQDISC` for a root (parent `TC_H_ROOT`) on an interface that the last comparison knew as a bridge, it does a full comparison at once (`resync_held`). Veer's own clsact and the filters on it do not meet this condition and trigger nothing. A manual `tc qdisc add` therefore takes effect at once too, not only what the plugin attaches.
 
-实现：`veer-sys` 的 `qdisc_subscribe_with_options` 订阅这个组，只把 `RTM_NEWQDISC` / `RTM_DELQDISC` 解析成 `QdiscUpdate` 交出来（class 和 filter 消息直接丢掉）。监视器在自己的循环里先丢掉非 root 的（clsact 的 parent 是 `TC_H_CLSACT`），root 的交给 `spawn_blocking` 去调运行时的 `note_bridge_qdisc`，监视器不等它；`BridgePortMirror::note_qdisc` 只取镜像自己的锁，用上一次核对留下的链路表判断这个 ifindex 是不是网桥（被镜像的和因为别的原因跳过的都算），是才调 `resync_held`，从不等 reconcile。订阅断了按其他订阅的办法重订，重订成功后做一次完整 reconcile。在 Linux 上的检查办法：daemon 运行时 `tc qdisc replace dev br-lan root cake bandwidth 100mbit`，日志在 1 秒内出现 `next hops behind br-lan are sent through the bridge: qdisc cake`（以前最长要等 30 秒）；`tc qdisc del dev br-lan root` 后立即出现 `sent straight to its member ports`。
+Implementation: `qdisc_subscribe_with_options` of `veer-sys` subscribes to this group and gives out only `RTM_NEWQDISC` / `RTM_DELQDISC` and messages about filters on a qdisc (used by section 5), parsed as `QdiscUpdate`; class messages and filters on clsact / ingress are dropped directly. The monitor first drops qdiscs that are not a root in its own loop (the parent of clsact is `TC_H_CLSACT`) and gives roots to `spawn_blocking`, which calls `note_bridge_qdisc` of the runtime without the monitor waiting for it; `BridgePortMirror::note_qdisc` only takes the mirror's own lock, decides with the link table of the last comparison whether this ifindex is a bridge (a mirrored one or one skipped for another reason), calls `resync_held` only then, and never waits for a reconcile. When the subscription breaks, it is renewed like the others, followed by a complete reconcile. How to check on Linux: with the daemon running, `tc qdisc replace dev br-lan root cake bandwidth 100mbit` makes the log show `next hops behind br-lan are sent through the bridge: qdisc cake` within 1 second (it took up to 30 seconds before), and after `tc qdisc del dev br-lan root` `sent straight to its member ports` appears at once.
 
-代价写进文档：LAN 网桥挂了整形之后，下行不再走“直达成员端口”的捷径（这是整形的前提，包必须经过网桥的队列）。
+The price is in the documentation: once a LAN bridge is shaped, downloads no longer take the shortcut "directly to the member port" (a precondition of shaping: packets have to pass the bridge's queue).
 
-### 3.6 页面
+### 3.6 The page
 
-`ui/index.html`，和其他自带插件同一套样式与只读模式处理：
+`ui/index.html`, with the same styles and the same handling of read-only mode as the other bundled plugins:
 
-- 顶部状态：每个接口一行（方向、接口、速率、状态、原因）。
-- 表单：启用开关；每条 WAN 一行：上行 / 下行（Mbit/s，页面换算成 kbit/s）、线路类型；“高级”里是 overhead / mpu / link_layer / ACK 过滤；多个 LAN 时出现额度分配。提示“填实测速率的 90%–95%”。
-- 实时：每个接口的吞吐、丢包、ECN 标记、各 tin 的平均 / 峰值排队延迟（页面可见时轮询 `stats`）。
-- 警告条：XDP 引擎、cake 不可用、冲突。
+- State at the top: a row per interface (direction, interface, rate, shared by device or by connection, state, reason).
+- Form: the enable switch; a row per WAN with upload / download (Mbit/s, converted to kbit/s by the page) and the type of line; under "Advanced" overhead / mpu / link_layer / ACK filtering; with several LANs also the shares. A hint says to enter 90%–95% of the measured rate.
+- Live: throughput, drops, ECN marks of every interface and the average / peak queueing delay of every tin (`stats` is polled while the page is visible).
+- Warnings: the XDP engine, cake not available, conflicts.
 
-### 3.7 测试与验收（2b）
+### 3.7 Tests and acceptance (2b)
 
-- 单元测试（`FakeHost` + `Harness`）：选项计算（各 `link` 预设、`auto`、ACK 过滤的 `auto`、额度分配、多线路求和、同口合并）；reconcile（同值不重发、不在期望里的被删、WAN 掉线后重算、冲突和不支持记进状态、停用后全删）；配置校验。
-- 宿主：`RTNLGRP_TC` 事件触发核对的单元测试（root + 认识的网桥才触发）。
-- 页面：`test-ui.test.js` 与 Playwright 用例（表单、状态、只读）。
-- 测试机（`scripts/qos-box`，部分 `sqm`）：客户端 netns — 路由器（真实 daemon，LAN Core 网桥和出向 NAT、qos；线路按接口名指定）— “运营商” netns（两个方向各一个带深缓冲的限速器，100 / 20 Mbit）— 服务器 netns。
-  - 不开 qos：上行、下行各自满载（iperf3 多流）时，客户端到服务器的 ping 延迟增量是几百毫秒（确认拓扑确实有问题可治）。
-  - 开 qos（95 / 19 Mbit）：同样的负载，延迟增量 < 15 ms；吞吐 ≥ 设定值的 95%。吞吐按设定值的口径算（每个包的 IP 长度加线路开销），用“运营商”一侧接口的字节数和包数计数器换算，不用 cake 自己的计数；同时给出 iperf3 的净荷速率。
-  - 两个终端同时下载，一个 1 条流、一个 8 条流：各得约一半（`dual-dsthost`）。
-  - cake 挂上后 1 秒内，已有的下行连接改经网桥（快路径让路，3.5）；摘掉后回到直达。
-  - 改速率：原地生效，连接不断。
-  - 关闭（`enabled: false`）和停用插件：两个接口回到默认 qdisc；空闲唤醒与没装插件时一样；吞吐与没装插件时一样（零开销）。
-  - PPPoE（`QOS_WAN=pppoe`，对端是 accel-ppp）：读 `tc -s` 的网络层偏移，定下 3.2 里上行开销的修正值，并确认上行按设定值限速。
+- Unit tests (`FakeHost` + `Harness`): computing the options (every `link` preset, `auto`, `auto` of the ACK filter, the shares, sums over several lines, lines on one interface); the reconcile (the same values are not sent again, what is not wanted is deleted, recomputing after a WAN goes down, conflict and unsupported in the state, everything deleted after disabling); checks of the configuration.
+- Host: unit tests for the comparison triggered by `RTNLGRP_TC` events (only a root on a known bridge triggers it).
+- Page: `test-ui.test.js` and Playwright cases (form, state, read-only).
+- Test machine (`scripts/qos-box`, part `sqm`): client netns — router (a real daemon with LAN Core's bridge and egress NAT, and qos; the line is given by interface name) — "provider" netns (a rate limiter with a deep buffer for each direction, 100 / 20 Mbit) — server netns.
+  - Without qos: with the upload and the download saturated in turn (iperf3, several streams), the ping latency from client to server grows by hundreds of milliseconds (which confirms that the topology has a problem to solve).
+  - With qos (95 / 19 Mbit): under the same load the latency grows by < 15 ms, with a throughput of ≥ 95% of the setting. Throughput is counted the way the setting is (the IP length of every packet plus the line overhead), converted from the byte and packet counters of the interfaces on the "provider" side and not from cake's own counters; iperf3's payload rate is given as well.
+  - Two devices downloading at the same time, one with 1 stream and one with 8: each gets about half (`dual-dsthost`).
+  - Within 1 second after cake is attached, existing download connections go through the bridge (the fast path gives way, 3.5); after it is removed they go directly again.
+  - Changing the rate: in place, without cutting connections.
+  - Turning it off (`enabled: false`) and disabling the plugin: both interfaces go back to the default qdisc; idle wake-ups are the same as without the plugin; so is the throughput (no cost).
+  - PPPoE (`QOS_WAN=pppoe`, the peer is accel-ppp): confirm that uploads are limited to the setting with the overhead of 3.2.
+  - Part `class`: 40 UDP packets from 40 ports with DSCP 0, EF and CS1, over IPv4 from a device and over IPv6 from the router: they leave in the tins best effort, voice and bulk, and 40 flows wait in queues of their own.
 
-实测（2026-12-13，2b，测试机，内核 6.12.117，iproute2 6.1.0，iperf 3.12；线路 20 / 100 Mbit/s，设置 19 000 / 95 000 kbit/s，16 条流 40 秒）：
+Measured (2026-12-13, 2b, test machine, kernel 6.12.117, iproute2 6.1.0, iperf 3.12; line 20 / 100 Mbit/s, settings 19 000 / 95 000 kbit/s, 16 streams for 40 seconds):
 
-- 本机：全量 2250 项通过、0 失败、18 项忽略；其中插件 26 项。clippy `-D clippy::correctness` 通过（`veer-plugin-qos`、`veer-sys`、`veer-app`）。插件页面测试 65 项、WebUI 测试 186 项通过；Playwright 的“QoS page”和“bundled plugin pages”6 项通过。
-- 测试机上的 Linux 测试二进制：`netlink::qdisc` 8 项、`plugin_control_net_qdisc` 20 项、`kernel_tc_bridge_ports` 7 项、`procmgr_kernel_netlink` 39 项、`root_qdisc_*` 5 项（新增的一项：LAN Core 的身份建网桥，qos 的身份在上面挂 cake、删、再挂，LAN Core 删网桥，qos 清理）。2a 的 `run.sh api` 用新的 daemon 重跑，74 项通过。
-- `run.sh sqm`（真实 daemon，带内核数据面；LAN Core、出向 NAT、qos，PPPoE 时加 WAN Core 和 PPPoE Client 对 accel-ppp）：IPoE 90 项、PPPoE 92 项全部通过，daemon 日志里没有 panic，跑完主机上没有留下接口和 netns。
+- On the development machine: all 2250 tests pass, 0 failed, 18 ignored; 26 of them for the plugin. clippy `-D clippy::correctness` passes (`veer-plugin-qos`, `veer-sys`, `veer-app`). 65 plugin page tests and 186 WebUI tests pass; the 6 Playwright cases "QoS page" and "bundled plugin pages" pass.
+- The Linux test binaries on the test machine: `netlink::qdisc` 8, `plugin_control_net_qdisc` 20, `kernel_tc_bridge_ports` 7, `procmgr_kernel_netlink` 39, `root_qdisc_*` 5 (the new one: a bridge is created with LAN Core's identity, cake attached to it with qos's identity, deleted and attached again, LAN Core deletes the bridge, and qos cleans up). `run.sh api` of 2a was run again with the new daemon, and its 74 checks pass.
+- `run.sh sqm` (a real daemon with the kernel dataplane; LAN Core, egress NAT and qos, with PPPoE also WAN Core and PPPoE Client against accel-ppp): all 90 checks for IPoE and 92 for PPPoE pass, without a panic in the daemon log and without interfaces or netns left on the host.
 
 | | IPoE | PPPoE |
 |---|---|---|
-| 不开 qos，上行满载时 RTT p50 | 571 ms | 502 ms |
-| 不开 qos，下行满载时 RTT p50 | 172 ms | 173 ms |
-| 开 qos，上行满载时 RTT 平均 / p50 / p95 / 最大 | 0.6 / 0.4 / 1.5 / 5.4 ms | 0.6 / 0.4 / 1.8 / 2.5 ms |
-| 开 qos，下行满载时 RTT 平均 / p50 / p95 / 最大 | 0.1 / 0.1 / 0.3 / 0.4 ms | 0.1 / 0.1 / 0.3 / 0.5 ms |
-| 上行吞吐，设定值口径（iperf3 净荷） | 18 998 kbit/s，99.99%（17 879） | 18 986 kbit/s，99.93%（17 773） |
-| 下行吞吐，设定值口径（iperf3 净荷） | 91 290 kbit/s，96.1%（85 963） | 91 031 kbit/s，95.8%（85 253） |
-| 两个终端同时下载，1 条流 / 8 条流 | 44 669 / 43 020 kbit/s | 44 431 / 42 692 kbit/s |
-| 下行改成 50 000 kbit/s（连接不断） | 49 798 kbit/s | 49 232 kbit/s |
-| 物理口 / 网桥上的 overhead | 38 / 38 | 38 / 46 |
+| Without qos, RTT p50 with the upload saturated | 571 ms | 502 ms |
+| Without qos, RTT p50 with the download saturated | 172 ms | 173 ms |
+| With qos, RTT average / p50 / p95 / maximum with the upload saturated | 0.6 / 0.4 / 1.5 / 5.4 ms | 0.6 / 0.4 / 1.8 / 2.5 ms |
+| With qos, RTT average / p50 / p95 / maximum with the download saturated | 0.1 / 0.1 / 0.3 / 0.4 ms | 0.1 / 0.1 / 0.3 / 0.5 ms |
+| Upload throughput, counted like the setting (iperf3 payload) | 18 998 kbit/s, 99.99% (17 879) | 18 986 kbit/s, 99.93% (17 773) |
+| Download throughput, counted like the setting (iperf3 payload) | 91 290 kbit/s, 96.1% (85 963) | 91 031 kbit/s, 95.8% (85 253) |
+| Two devices downloading at the same time, 1 stream / 8 streams | 44 669 / 43 020 kbit/s | 44 431 / 42 692 kbit/s |
+| Download changed to 50 000 kbit/s (connections kept) | 49 798 kbit/s | 49 232 kbit/s |
+| overhead on the physical interface / the bridge | 38 / 38 | 38 / 46 (46 / 46 since 2026-12-24) |
 
-空闲时的 RTT 是 0.1 ms，所以表里的数就是延迟增量。
+The idle RTT is 0.1 ms, so the numbers in the table are the added latency.
 
-- 下行比设定值低 4% 左右是 `ingress` 模式的本意：被 cake 丢掉的包也算进速率（它们已经占用过线路），这一次 355 984 个包里丢了 12 807 个（3.6%）。流越少丢得越少，越接近设定值。上行没有这一项，所以贴着设定值。
-- PPPoE 上行：`tc -s` 报网络层偏移 14、网络层长度 16 … 1500（MTU 1492 加 8 字节 PPPoE 头），所以上行少加 8（3.2）。不减时同样的设置实测 18 901 kbit/s（99.5%，等于 19 000 × 1538 / 1546）。
-- 快路径让路（3.5）：cake 挂上后的 1 秒里，正在跑的下载有 99%（PPPoE 100%）的包经过网桥；摘掉后新的下载回到直达成员口（经过网桥的 3% / 0%）。
-- 同样的设置再保存一次：内核里没有 qdisc 事件（`tc monitor`）。只改下行速率：只有网桥上的 1 个事件，物理口的没有重发。
-- 冲突：物理口上有手工加的 `fq_codel` 时状态是 `conflict`、原话里写着种类和 handle，网桥照常整形，手工的那个没被碰；把它删掉之后 29 秒（PPPoE 30 秒）自己恢复成 `active`。
-- 被拒的设置：未知字段、1…99 的速率是 400，记录没有存；额度超过 100% 是 500、应答里写着原因，记录存了，整形器和状态没动。
-- daemon 停了再起：两个 cake 一直在，起来后状态是 `active`、速率没变。LAN Core 停用再启用：网桥没了的时候状态里没有下行项、上行照旧；新的网桥（ifindex 变了）重新挂上，终端通。`enabled: false` 和停用插件：两个接口回到 `noqueue`。
-- 空闲 45 秒窗口，daemon 加 worker 的唤醒：没启用插件 1.09 次/秒，启用但不整形 0.80，整形中 0.76（PPPoE：4.04 / 5.47 / 3.96，是 PPPoE 会话自己的开销）；三个窗口里插件自己的线程一次都没有被唤醒，差别来自 LAN Core 处理邻居事件。
+- Downloads being about 4% below the setting is the purpose of `ingress` mode: packets that cake drops count towards the rate too (they have already used the line), and in this run 12 807 of 355 984 packets were dropped (3.6%). The fewer the streams, the fewer the drops and the closer to the setting. Uploads have no such part and stay right at the setting.
+- PPPoE uploads (pppoe_client up to 1.13.12, qos up to 0.2.1): `tc -s` reports a network layer offset of 14 and network layer lengths of 16 … 1500 (the MTU 1492 plus the 8-byte PPPoE header), so 8 less is added for uploads (3.2). Without this the same setting measured 18 901 kbit/s (99.5%, which is 19 000 × 1538 / 1546).
+- PPPoE uploads again on 2026-12-24 (pppoe_client 1.13.13, qos 0.2.2, with the part `class`; IPoE 109 and PPPoE 111 checks, all pass): the offset is 22 and the overhead 46 without a correction; 18 984 kbit/s (99.9%), RTT 0.5 / 0.5 / 1.2 / 2.6 ms with the upload saturated. Two devices uploading with 1 and with 8 streams get 8 945 / 8 843 kbit/s. DSCP 0, EF and CS1 leave in best effort, voice and bulk, for IPv4 and IPv6, and 40 flows wait in 39 queues. The old versions put EF and CS1 of IPv4 in best effort, all IPv6 in voice, and the 40 flows in one queue. The same test with the kernel module (1.3.2, veth and direct boundary) gives the same tins and queues; module 1.3.1 put everything in best effort.
+- The fast path gives way (3.5): within the second after cake is attached, 99% (PPPoE 100%) of the packets of running downloads pass the bridge; after it is removed, new downloads go directly to the member port again (3% / 0% pass the bridge).
+- Saving the same settings again: no qdisc event in the kernel (`tc monitor`). Changing only the download rate: one event, on the bridge, and nothing sent again for the physical interface.
+- Conflict: with an `fq_codel` added by hand on the physical interface the state is `conflict` with the kind and the handle in the host's words, the bridge is shaped as usual, and the one added by hand was not touched; 29 seconds (PPPoE 30 seconds) after it was deleted, the state became `active` by itself.
+- Refused settings: unknown fields and rates of 1…99 give 400 and the record is not stored; shares over 100% give 500 with the reason in the response, the record is stored, and shapers and state were not touched.
+- The daemon stops and starts again: both cakes are there all the time, and afterwards the state is `active` with the same rates. LAN Core is disabled and enabled again: while the bridge is gone, the state has no download entry and the upload goes on; the new bridge (another ifindex) gets its shaper again and devices can connect. `enabled: false` and disabling the plugin: both interfaces go back to `noqueue`.
+- Wake-ups of daemon plus worker in a 45-second idle window: 1.09 per second without the plugin enabled, 0.80 enabled without shaping, 0.76 while shaping (PPPoE: 4.04 / 5.47 / 3.96, the cost of the PPPoE session itself); the plugin's own thread was not woken once in any of the three windows, and the difference comes from LAN Core handling neighbour events.
 
-## 4. 按终端限速（2c）
+## 4. The limit per device (2c)
 
-按终端计数、限速和断流不是 `qos` 插件的一部分：它在 core 的 TC 数据面里（终端表，配置 `device_table`），由宿主的 `/api/devices` 接口管理，设计、接口和验收见 [DEVICES.md](../../DEVICES.md)。它和 cake 互不依赖，可以同时开：终端限速在 TC 里先丢超限的包，cake 再在接口队列上调度剩下的流量。
+Counting, limiting and blocking per device are not part of the `qos` plugin: they are in the core's TC dataplane (the device table, configured with `device_table`) and managed through the host's `/api/devices` interface; for design, interface and acceptance see [DEVICES.md](../../DEVICES.md). It and cake are independent of each other and can both be on: the limit per device first drops excess packets in TC, and cake then schedules the remaining traffic in the interface queue.
+
+## 5. Equal upload shares per device (2d)
+
+### 5.1 How it works
+
+The upload cake is attached to the WAN interface, where the source address of all IPv4 packets is already the router's. cake itself has three ways to tell hosts apart, and the first two do not help: by the addresses in the packet (all the same), by conntrack (`nat`, and Veer's NAT is not in it), and by the result of a tc filter. The `fwmark` option of cake only chooses the priority tin and has nothing to do with hosts. The third way works: for the classid returned by a filter on the root cake, the major number 1…1024 is the number of the host, and a minor number of 0 means that the flow is hashed as usual (tc-cake(8), "OVERRIDING CLASSIFICATION WITH TC FILTERS"). So there are two steps:
+
+- **The mark** (`mark_lan_sender_v4` in `internal/app/ebpf/forward-tc-bpf.c`): before the forwarding program rewrites the source address it writes `skb->mark = 0x76660000 + number`, where the number is the source address folded into 10 bits plus 1, so that all addresses within one /22 have different numbers. In larger LANs two devices can have the same number and then share one part. Marked are: the upload packets of egress NAT (symmetric and full cone, the full path and the flow cache); the reply packets of port forwards (the data that a server in the LAN sends out is its upload too, with full NAT as well as transparent forwarding); and later fragments of these packets. Downloads are not marked.
+- **The classifier** (`crates/veer-app/src/lan_sender_mark_linux.rs`): a cls_bpf filter of 9 instructions on cake, `veer_lan_sender`, returns `number << 16` when the upper 16 bits of the mark are `0x7666` and 0 otherwise (no match, cake hashes by the addresses in the packet).
+
+The upper 16 bits `0x7666` of the mark belong to the host, and plugins must not use them (`0x7665` is for IPv6 exit targets, see [PLUGIN.md](../../PLUGIN.md)). The mark is kept in `bpf_redirect` and by a veth within the same namespace, so it works equally for segmented PPPoE (`veerl0` → `veerp0` → physical interface); the kernel clears it when a packet crosses namespaces, so `veer_nat` can be used only in the host's namespace.
+
+What can be told apart by the addresses in the packet needs no mark: for IPv6 without NAT (NPTv6 is one to one as well) `dual-srchost` of cake uses the source address directly.
+
+### 5.2 The switch
+
+When no cake reads marks, none are written, and this is the default. The switch is not stored separately but follows the state of the kernel: when any root cake in the host's namespace has this filter, marks are on. The daemon looks again after every reconcile, on `RTNLGRP_TC` messages about a root qdisc or a qdisc filter, and when an interface with a filter is deleted, and writes the result into the flags of `nat_config_v4` (the full path) and one bit of `tc_flow_cache_state_v4.enabled` (the flow cache); records of the flow cache stay valid. After a restart or a hot restart cake and the filter are still there, and the first reconcile finds them again. The log has a line whenever the switch changes (`packets to the uplinks carry a mark for their LAN sender`).
+
+### 5.3 Interface
+
+The cake option `veer_nat` of `net.qdisc.replace` (boolean, default false), reported in `options` by `net.qdisc.list`. Like the other options it is part of a whole value: when it is not given, the filter is removed. When the filter cannot be attached (the kernel has no `cls_bpf`, or there is already another filter at priority 1), the whole `replace` fails, cake goes back to its previous settings, and the error says `cake veer_nat`. The runtime feature is `control.net_qdisc.veer_nat.v1` (SDK contract 38).
+
+### 5.4 Limits
+
+- Traffic through a VPN core leaves from a process on the router and counts as one device together with the router's own traffic.
+- IPv4 and IPv6 of the same device count as two (cake recognizes hosts by address).
+- Packets forwarded by the XDP engine do not pass a qdisc, as in 3.1.
+
+### 5.5 Tests and acceptance
+
+- Unit tests: the range of numbers and no repetition within a /22; parsing the option, the round trip, the restriction to the namespace; the plugin's options and notices with the feature, without it, and with a kernel that cannot attach the filter.
+- Root tests (`lan_sender_mark_linux/tests.rs`, `plugin_control_net_linux/tests.rs`): what the classifier returns for all kinds of marks; marks of real traffic checked packet by packet (symmetric / full cone × with and without the flow cache, fragments, replies with full NAT and transparent forwarding), and none at all when no cake asks for them; the switch follows cake being added and removed, is found again after a restart, and follows deleted interfaces; the filter is added and removed with the option, stays in an in-place change, and is restored when it cannot be attached.
+- Test machine (`scripts/qos-box`, part `up`): two clients upload at the same time, one with 1 stream and one with 8, and each should get about half; without the filter the shares are per stream (the one with 1 stream gets only about a ninth). Once with IPoE and once with PPPoE.
+- Cost (`QOS_AB_VARIANTS="marks flows" run.sh bpftime`): the same cake, once attached by the plugin (with marks and filter) and once by hand with tc (with neither), a UDP upload of 200 Mbit/s, and the TC program time per packet compared.
+- Verifier: `forward-tc` built with clang 14 / 18 / 21 loads on the kernels 5.10.0-32, 5.15.0-25, 5.15.0-203 and 6.12; the largest program went from 598,874 to 648,364 instructions (the limit is 1 million).
+
+Measured (2026-12-18, test machine, kernel 6.12, line 20 / 100 Mbit/s, uploads shaped to 19 Mbit/s):
+
+| Uploading at the same time (kbit/s) | The client with 1 stream | The client with 8 streams |
+| --- | --- | --- |
+| IPoE, with the filter | 9,024 | 8,864 |
+| IPoE, without the filter | 1,929 | 15,963 |
+| PPPoE, with the filter | 8,918 | 8,873 |
+| PPPoE, without the filter | 1,965 | 15,833 |
+
+The TC program time per upload packet went from 577 ns to 668 ns (the median of 6 runs each; the additional 90 ns or so include one run of the filter itself). When uploads are not shaped, or are shaped with a cake without the filter, no marks are written and this cost does not exist. Latency under load, throughput and idle wake-ups are the same as the results in 3.7.
+
+## 6. Queueing for the limit per device (2e)
+
+A limit per device (2c) can hold a packet over the rate back until its time instead of dropping it (section 3.6 of [DEVICES.md](../../DEVICES.md), Linux 5.18 or later), but only where the port it leaves by has `fq`. Few distributions have `fq` as their default, so the plugin can set it: `pace_limits` in `settings` (off by default), "Queue packets over a device limit instead of dropping them" on the page. It is independent of `enabled`: a router can pace its limits without shaping its lines.
+
+Which ports (`pacers` in `plan.rs`):
+
+- Uploads: the `real_interface` of every **usable** line in WAN Core's state, whether it has an entry in `lines` or not, and the interfaces `lines` gives directly. For PPPoE that is the physical port under the session, where the daemon looks for it (`output_interface`).
+- Downloads: every port of every LAN bridge. The bridge itself has no queue, or has the cake of section 3, and both may stay: the departure time survives them, the shaper on the bridge decides who goes next, and the port holds the packet until its time.
+- A VLAN without a queue of its own counts by its parent.
+- A port with an upload shaper keeps it. cake sends a packet without waiting for its departure time, so that direction goes on dropping; the state is `shaped`.
+
+What it does there: nothing when the root is `fq` already, or `mq` with `fq` on every queue, also when that is the default of the machine (`net.core.default_qdisc`). Otherwise `net.qdisc.replace` with `fq` and these options:
+
+| Option | Value | Why |
+|---|---|---|
+| `limit` | 10000 | The kernel's default |
+| `flow_limit` | 1000 | One connection may have 50 ms waiting (the horizon of a limit). At the default of 100 packets a connection limited to more than about 24 Mbit/s would lose packets here |
+| `orphan_mask` | 65535 | Forwarded packets have no socket, so fq tells them apart by some bits of their hash, 10 by default. A connection that falls together with a paced one waits behind it, although it belongs to a device without a limit; with 16 bits that is rare |
+
+The rows of `status` have `role: "pace"`, the interface of the line or the bridge, `line` or `lan`, `ports` and `state`: the states of 3.4, and `shaped`. The rules of 3.3 hold: the same values are not sent again, a refused port is tried again every 30 seconds, ports no longer wanted are given back, and there is no timer when everything is as wanted. A port that joins a paced bridge is a reason to look again (`master_index` in the link event). A Veer without `control.net_qdisc.fq.v1` gives `unsupported`.
+
+`stats` leaves these ports out: their traffic is not shaped, and the ports of a bridge would count it twice.

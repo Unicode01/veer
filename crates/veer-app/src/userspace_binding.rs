@@ -56,12 +56,6 @@ pub struct UserspaceEndpoint {
     listener_id: u64,
 }
 
-impl UserspaceEndpoint {
-    fn serving(&self) -> bool {
-        self.done.as_ref().is_some_and(|done| !done.is_closed())
-    }
-}
-
 /// Go `userspaceBindingGroup`.
 #[derive(Debug)]
 pub struct UserspaceBindingGroup {
@@ -224,20 +218,10 @@ impl UserspaceBindingGroup {
         self.ctx.cancel();
     }
 
-    /// The number of endpoints.
-    pub fn endpoint_count(&self) -> usize {
-        self.endpoints.lock().len()
-    }
-
     /// Which listener endpoint `index` has now (Go's `closer` identity);
     /// 0 when it has none.
     pub fn endpoint_listener_id(&self, index: usize) -> u64 {
         self.endpoints.lock().get(index).map(|e| e.listener_id).unwrap_or(0)
-    }
-
-    /// Whether endpoint `index`'s serve loop runs.
-    pub fn endpoint_serving(&self, index: usize) -> bool {
-        self.endpoints.lock().get(index).is_some_and(UserspaceEndpoint::serving)
     }
 
     /// Closes endpoint `index`'s listener (Go `endpoints[i].closer.Close()`).

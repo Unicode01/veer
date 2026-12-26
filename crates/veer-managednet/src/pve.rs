@@ -40,10 +40,34 @@ pub fn parse_pve_guest_nics(vmid: &str, content: &str) -> Vec<PVEGuestNIC> {
             config_key: key.clone(),
             bridge: parse_pve_bridge_from_config_value(value),
             mac_address: parse_pve_network_mac_address(value),
+            tag: pve_network_option(value, "tag").and_then(|tag| tag.parse().ok()).unwrap_or(0),
+            firewall: pve_network_option(value, "firewall").is_some_and(|on| ["1", "on", "yes", "true"].iter().any(|yes| equal_fold(on, yes))),
         });
     }
     sort_pve_guest_nics(&mut out);
     out
+}
+
+/// The value of option key in a `net<slot>` line.
+fn pve_network_option<'a>(value: &'a str, key: &str) -> Option<&'a str> {
+    value.split(',').find_map(|token| {
+        let (name, option) = token.split_once('=')?;
+        equal_fold(name.trim(), key).then(|| option.trim())
+    })
+}
+
+/// The part of a guest config that describes the guest as it is: without
+/// the pending changes and the snapshots, whose sections follow it and
+/// repeat its keys.
+pub(crate) fn current_pve_config(content: &str) -> &str {
+    let mut end = 0;
+    for line in content.split_inclusive('\n') {
+        if line.trim_start().starts_with('[') {
+            return &content[..end];
+        }
+        end += line.len();
+    }
+    content
 }
 
 pub(crate) fn sort_pve_guest_nics(out: &mut [PVEGuestNIC]) {
@@ -225,6 +249,7 @@ mod tests {
                 config_key: "net0".to_string(),
                 bridge: "vmbr1".to_string(),
                 mac_address: "bc:24:11:31:53:db".to_string(),
+                ..Default::default()
             }],
         );
         assert_eq!(got.len(), 1);
@@ -242,6 +267,7 @@ mod tests {
                 config_key: "net0".to_string(),
                 bridge: "vmbr1".to_string(),
                 mac_address: "bc:24:11:31:53:db".to_string(),
+                ..Default::default()
             }],
         );
         assert_eq!(got.len(), 1);

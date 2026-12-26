@@ -181,6 +181,17 @@ declare global {
       onClose?: () => void;
     }): HTMLDivElement;
     /**
+     * Shows `nodes` in `parent` like `parent.replaceChildren(...nodes)`, but in
+     * place: what is on the page changes only where it differs, so a redraw
+     * loses no click, focus or selected text. A node with a `patchKey` property
+     * is found again wherever it went; null and undefined are left out. Set
+     * listeners as properties: `onclick`, `onchange`, `oninput`, `onkeydown`,
+     * `onfocus`, `onblur`, `onmouseenter`, `onmouseleave` and `ontoggle` go over
+     * to the node that stays, others do not. Missing on older hosts: check
+     * before calling, and fall back to `replaceChildren`.
+     */
+    patch(parent: Element, nodes: Iterable<Node | null | undefined>): void;
+    /**
      * Scrolls the dashboard (the frame is as tall as its page) by the least
      * amount that shows `element` below the top bar; `block: "start"` aligns
      * its top. Missing on older hosts: check before calling.
@@ -258,6 +269,11 @@ declare global {
       dataURL(path: string): Promise<string>;
     };
     action<T = unknown>(name: string, payload?: unknown): Promise<T>;
+  }
+
+  interface Element {
+    /** Under which `VeerPluginHost.patch` finds this node again. */
+    patchKey?: string | number;
   }
 
   interface Window {

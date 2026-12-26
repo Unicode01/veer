@@ -89,7 +89,7 @@ usage() {
   FORWARD_SKIP_APT 仍作为旧版 FORWARD_SKIP_DEPS 的兼容别名。
 
 部署阶段透传给 deploy.sh 的常用环境变量:
-  INSTALL_DIR WEB_PORT WEB_TOKEN VEER_BPF_STATE_DIR VEER_RUNTIME_STATE_DIR VEER_INSTALL_PLUGINS
+  INSTALL_DIR WEB_PORT API_KEY VEER_BPF_STATE_DIR VEER_RUNTIME_STATE_DIR VEER_INSTALL_PLUGINS
   VEER_INSTALL_KERNEL_MODULE
 
 示例:
@@ -145,9 +145,9 @@ if [[ -z "${FORWARD_SKIP_DEPS}" ]]; then
 fi
 FORWARD_INSTALL_PLUGINS="${VEER_INSTALL_PLUGINS:-0}"
 FORWARD_INSTALL_RUST="${VEER_INSTALL_RUST:-ask}"
-# cargo-zigbuild 0.24 needs Rust 1.88.
+# cargo-zigbuild 0.25 needs Rust 1.88; before 0.25, Rust 1.101 cannot link arm64 through it.
 FORWARD_RUST_MIN_VERSION="1.88.0"
-FORWARD_CARGO_ZIGBUILD_VERSION="0.24.1"
+FORWARD_CARGO_ZIGBUILD_VERSION="0.25.1"
 FORWARD_ZIG_VERSION="${VEER_ZIG_VERSION:-0.15.2}"
 FORWARD_ZIG_SHA256="${VEER_ZIG_SHA256:-}"
 FORWARD_ZIG_BASE_URL="${VEER_ZIG_BASE_URL:-}"
@@ -1138,7 +1138,7 @@ download_release() {
 build_release_kernel_module() {
     [[ "${FORWARD_BUILD_KERNEL_MODULE}" == "1" ]] || return 0
     "${FORWARD_DEPLOY_DIR}/veer-linux-${GOARCH}" kfuncs build --install-dir "${FORWARD_DEPLOY_DIR}" ||
-        fail "构建内核扩展失败；需要当前内核的 headers、make 和编译器，详见 docs/KERNEL.md"
+        fail "构建内核扩展失败；需要当前内核的 headers、make 和编译器，详见 docs/KERNEL.zh-CN.md"
     ok "内核扩展已构建: ${FORWARD_DEPLOY_DIR}/kernel/$(uname -r)/veer_kfuncs.ko"
 }
 

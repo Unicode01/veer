@@ -41,15 +41,23 @@ use crate::dataplane::RULE_ENGINE_KERNEL;
 use crate::dataplane_perf_test_support::*;
 use crate::db::test_support::TempDir;
 use crate::egress_nat::{build_egress_nat_synthetic_rule, EGRESS_NAT_TYPE_FULL_CONE, EGRESS_NAT_TYPE_SYMMETRIC};
-use crate::kernel_dualstack_maps_linux::{TcFlowFastV6, TcFlowKeyV6, TcFlowValueV6, KERNEL_FLOWS_MAP_NAME_V4, KERNEL_FLOWS_MAP_NAME_V6};
+use crate::kernel_dualstack_maps_linux::{
+    TcFlowFastV6, TcFlowKeyV6, TcFlowValueV6, TcRuleKeyV6, TcRuleValueV6, KERNEL_FLOWS_MAP_NAME_V4, KERNEL_FLOWS_MAP_NAME_V6, KERNEL_RULES_MAP_NAME_V6,
+};
 use crate::kernel_runtime::{KernelRuleApplyResults, KernelRuleRuntime, KERNEL_ENGINE_TC};
 use crate::kernel_runtime_diag_linux::{aggregate_kernel_per_cpu_diag, KernelDiagValueV4};
 use crate::kernel_runtime_linux::{
-    KernelTCAttachmentProgramMode, TcFlowFastV4, TcFlowKeyV4, TcFlowValueV4, KERNEL_DIAG_MAP_NAME, KERNEL_FLOW_FLAG_EGRESS_NAT,
-    KERNEL_FLOW_FLAG_FRONT_ENTRY, KERNEL_FLOW_FLAG_FULL_CONE, KERNEL_FLOW_FLAG_FULL_NAT, KERNEL_FLOW_FLAG_REPLY_CLOSING, KERNEL_FORWARD_DISPATCH_PROGRAM_NAME,
-    KERNEL_FORWARD_PROGRAM_NAME_V6, KERNEL_IF_PARENT_MAP_NAME, KERNEL_REPLY_DISPATCH_PROGRAM_NAME, KERNEL_REPLY_PROGRAM_NAME_V6,
+    KernelLocalMACValue, KernelTCAttachmentProgramMode, TcFlowFastV4, TcFlowKeyV4, TcFlowValueV4, TcRuleKeyV4, TcRuleValueV4, KERNEL_DIAG_MAP_NAME,
+    KERNEL_FLOW_FLAG_EGRESS_NAT, KERNEL_FLOW_FLAG_FRONT_ENTRY, KERNEL_FLOW_FLAG_FULL_CONE, KERNEL_FLOW_FLAG_FULL_NAT, KERNEL_FLOW_FLAG_REPLY_CLOSING,
+    KERNEL_FORWARD_DISPATCH_PROGRAM_NAME, KERNEL_FORWARD_PROGRAM_NAME, KERNEL_FORWARD_PROGRAM_NAME_V6, KERNEL_IF_PARENT_MAP_NAME, KERNEL_LOCAL_MAC_MAP_NAME,
+    KERNEL_REPLY_DISPATCH_PROGRAM_NAME, KERNEL_REPLY_PROGRAM_NAME_V6, KERNEL_RULES_MAP_NAME, KERNEL_RULE_FLAG_BRIDGE_L2, KERNEL_RULE_FLAG_FULL_NAT,
+    KERNEL_RULE_FLAG_PASSTHROUGH, KERNEL_RULE_FLAG_TRAFFIC_STATS, KERNEL_STATS_MAP_NAME,
 };
-use crate::kernel_tc_ifindex_hints_linux::{KERNEL_TC_IFINDEX_HINTS_MAP_NAME, KERNEL_TC_IFINDEX_HINT_KNOWN, KERNEL_TC_IFINDEX_HINT_RULE_ANY};
+use crate::kernel_runtime_stats_linux::KernelStatsValueV4;
+use crate::kernel_tc_ifindex_hints_linux::{
+    KERNEL_TC_IFINDEX_HINTS_MAP_NAME, KERNEL_TC_IFINDEX_HINT_FRONT, KERNEL_TC_IFINDEX_HINT_KNOWN, KERNEL_TC_IFINDEX_HINT_RULE_ANY,
+    KERNEL_TC_IFINDEX_HINT_RULE_ANY_ADDR, KERNEL_TC_IFINDEX_HINT_RULE_EXACT, KERNEL_TC_IFINDEX_HINT_TRANSPARENT,
+};
 use crate::model::{Config, EgressNAT, Rule};
 
 const IPPROTO_TCP: u8 = 6;
@@ -259,6 +267,20 @@ fn root_tc_flow_cache_serves_only_matching_packets() {
         }
         let _ = hints.put(&ARRIVAL, &0u32);
 
+        // The reply program passes on what is no reply: a packet whose
+        // connection it does not know, and the other direction of a
+        // full-NAT connection, whose entry it finds under the same key.
+        if !tc.reply {
+            let entry = flows.put(&key, &value);
+            let known = run_program_for_test(reply_prog, &frame);
+            let _ = flows.delete(&key);
+            entry.unwrap_or_else(|err| panic!("{name}: write flow entry again: {err}"));
+            for (what, (ret, out)) in [("in the other direction", known), ("of no connection", run_program_for_test(reply_prog, &frame))] {
+                assert!(ret == TC_ACT_UNSPEC && out == frame, "{name}: packet {what} through the reply program: returned {}, changed {}", ret as i32, out != frame);
+            }
+            assert_eq!(flow_cache_hits_for_test(diag) - before, hits, "{name}: flow cache hits of the reply program");
+        }
+
         if !tc.hit {
             assert_eq!(hits, 0, "{name}: flow cache served a packet its record does not describe (returned {})", ret as i32);
             // The forward dispatcher finds no rule for it and passes it on untouched.
@@ -395,6 +417,12 @@ fn root_tc_flow_cache_v6_serves_only_matching_packets() {
         let before = flow_cache_hits_for_test(diag);
         let (ret, out) = run_program_for_test(prog, &frame);
         let hits = flow_cache_hits_for_test(diag) - before;
+        // As in the IPv4 test: the reply program passes on what is no reply.
+        if !reply {
+            let (ret, out) = run_program_for_test(reply_prog, &frame);
+            assert!(ret == TC_ACT_UNSPEC && out == frame, "{name}: forward packet through the reply program: returned {}, changed {}", ret as i32, out != frame);
+            assert_eq!(flow_cache_hits_for_test(diag) - before, hits, "{name}: flow cache hits of the reply program");
+        }
         let _ = flows.delete(&key);
         if !hit {
             assert_eq!(hits, 0, "{name}: flow cache served a packet its record does not describe (returned {})", ret as i32);
@@ -409,6 +437,421 @@ fn root_tc_flow_cache_v6_serves_only_matching_packets() {
         assert_eq!(u16::from_be_bytes([out[54], out[55]]), want_src_port, "{name}: source port");
         assert_eq!(u16::from_be_bytes([out[56], out[57]]), want_dst_port, "{name}: destination port");
     }
+}
+
+veer_ebpf::pod! {
+    /// struct tc_l2_key_v4.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct TcL2KeyV4 {
+        if_index: u32,
+        src_addr: u32,
+        dst_addr: u32,
+    }
+}
+
+veer_ebpf::pod! {
+    /// struct tc_l2_value_v4.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct TcL2ValueV4 {
+        dst_mac: [u8; 6],
+        src_mac: [u8; 6],
+        out_if_index: u32,
+        max_len: u32,
+        pad: u32,
+        confirmed_ns: u64,
+    }
+}
+
+/// What a transparent forward's packet meets.
+struct TransparentSetup {
+    hints: u32,
+    rule_key: TcRuleKeyV4,
+    rule: Option<TcRuleValueV4>,
+    flow_key: TcFlowKeyV4,
+    flow: Option<TcFlowValueV4>,
+    /// tc_l2_cache_v4's entry toward the backend.
+    hop: Option<TcL2ValueV4>,
+    local_mac: Option<[u8; 6]>,
+    parent_of_out: Option<u32>,
+    now: u64,
+}
+
+/// A case's change to the setup the fast path serves.
+type TransparentChange<'a> = Box<dyn Fn(&mut TransparentSetup) + 'a>;
+
+// A transparent port forward's packet toward the backend leaves from the fast
+// path when its rule names a flow inside the fast-path window that this
+// client opened through this front address and interface, and the next hop is
+// the rule's own or one the FIB confirmed within a window. Everything else
+// goes on to the full dispatcher, except a packet no rule can take, which is
+// passed on untouched at once. The fast path leaves the flow's one entry,
+// which the replies are recorded in, as it was. The same holds for the program
+// attached when every IPv4 rule is transparent.
+#[test]
+#[ignore = "root: loads the embedded tc object's dispatchers"]
+fn root_tc_flow_cache_serves_transparent_forward_packets() {
+    for program in [KERNEL_FORWARD_DISPATCH_PROGRAM_NAME, KERNEL_FORWARD_PROGRAM_NAME] {
+        tc_flow_cache_serves_transparent_forward_packets(program);
+    }
+}
+
+fn tc_flow_cache_serves_transparent_forward_packets(program: &str) {
+    let Some(coll) = load_tc_programs_with_stats_for_test(true, &[program]) else { return };
+    let prog = &coll.programs[program];
+    let the = |name: &str| map(&coll, name).unwrap_or_else(|| panic!("{program} uses no {name} map"));
+    let (flows, rules, hints, diag) = (the(KERNEL_FLOWS_MAP_NAME_V4), the(KERNEL_RULES_MAP_NAME), the(KERNEL_TC_IFINDEX_HINTS_MAP_NAME), the(KERNEL_DIAG_MAP_NAME));
+    let (hops, local_macs, parents, stats) = (the("tc_l2_cache_v4"), the(KERNEL_LOCAL_MAC_MAP_NAME), the(KERNEL_IF_PARENT_MAP_NAME), the(KERNEL_STATS_MAP_NAME));
+    the(KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME).put(&0u32, &TcFlowCacheStateV4 { generation: 3, enabled: 1 }).expect("write cache state");
+    // BPF_PROG_TEST_RUN runs on the loopback device unless told otherwise.
+    const ARRIVAL: u32 = 1;
+    const OUT: u32 = 42;
+    const BRIDGE: u32 = 9;
+    const RULE_ID: u32 = 7;
+    const RECENTLY: u64 = 200_000_000;
+    const LONG_AGO: u64 = 2_000_000_000;
+    let router_mac = [0x02, 0, 0, 0, 0, 0xaa];
+    let other_mac = [0x02, 0, 0, 0, 0, 0xbb];
+    let (rule_dst_mac, rule_src_mac) = ([0x02, 0, 0, 0, 0, 0xcc], [0x02, 0, 0, 0, 0, 0xdd]);
+    let (hop_dst_mac, hop_src_mac) = ([0x02, 0, 0, 0, 0, 0xee], [0x02, 0, 0, 0, 0, 0xef]);
+    let client = Ipv4Addr::new(192, 0, 2, 10);
+    let front = Ipv4Addr::new(198, 51, 100, 7);
+    let backend = Ipv4Addr::new(10, 0, 0, 5);
+    let (client_port, front_port, backend_port) = (51000u16, 443u16, 8443u16);
+    let exact = KERNEL_TC_IFINDEX_HINT_KNOWN | KERNEL_TC_IFINDEX_HINT_RULE_EXACT | KERNEL_TC_IFINDEX_HINT_TRANSPARENT;
+    let any_addr = KERNEL_TC_IFINDEX_HINT_KNOWN | KERNEL_TC_IFINDEX_HINT_RULE_ANY_ADDR | KERNEL_TC_IFINDEX_HINT_TRANSPARENT;
+
+    // The two ways a rule can differ: its next hop comes from the FIB (and
+    // it counts no traffic), or it takes any address of the interface.
+    fn rule(s: &mut TransparentSetup) -> &mut TcRuleValueV4 {
+        s.rule.as_mut().expect("a rule")
+    }
+    fn flow(s: &mut TransparentSetup) -> &mut TcFlowValueV4 {
+        s.flow.as_mut().expect("a flow")
+    }
+    let from_fib = |s: &mut TransparentSetup, confirmed_ago: u64, max_len: u32| {
+        rule(s).flags = 0;
+        s.hop = Some(TcL2ValueV4 { dst_mac: hop_dst_mac, src_mac: hop_src_mac, out_if_index: OUT, max_len, pad: 0, confirmed_ns: s.now - confirmed_ago });
+    };
+    let any_address = |s: &mut TransparentSetup, local_mac: [u8; 6]| {
+        s.hints = any_addr;
+        s.rule_key.dst_addr = 0;
+        s.local_mac = Some(local_mac);
+    };
+    let rule_macs = Some((rule_dst_mac, rule_src_mac));
+    let hop_macs = Some((hop_dst_mac, hop_src_mac));
+    // The MACs a served packet leaves with; None: not served.
+    let cases: Vec<(&str, TransparentChange<'_>, Option<([u8; 6], [u8; 6])>)> = vec![
+        ("the rule names the next hop", Box::new(|_| {}), rule_macs),
+        ("beside full NAT rules", Box::new(|s| s.hints |= KERNEL_TC_IFINDEX_HINT_FRONT), rule_macs),
+        ("an any-address rule", Box::new(|s| any_address(s, router_mac)), rule_macs),
+        (
+            "an any-address rule, beside an exact one",
+            Box::new(|s| {
+                any_address(s, router_mac);
+                s.hints |= exact;
+            }),
+            rule_macs,
+        ),
+        (
+            "a flow under the out interface's bridge",
+            Box::new(|s| {
+                s.parent_of_out = Some(BRIDGE);
+                s.flow_key.if_index = BRIDGE;
+            }),
+            rule_macs,
+        ),
+        ("a next hop the FIB confirmed", Box::new(|s| from_fib(s, RECENTLY, 1500)), hop_macs),
+        ("a next hop confirmed too long ago", Box::new(|s| from_fib(s, LONG_AGO, 1500)), None),
+        ("a next hop never confirmed", Box::new(|s| {
+                let now = s.now;
+                from_fib(s, now, 1500)
+            }), None),
+        ("a packet too long for the next hop", Box::new(|s| from_fib(s, RECENTLY, 59)), None),
+        ("no next hop yet", Box::new(|s| rule(s).flags = 0), None),
+        ("an any-address rule and another MAC", Box::new(|s| any_address(s, other_mac)), None),
+        (
+            "an interface without transparent rules",
+            Box::new(|s| s.hints = KERNEL_TC_IFINDEX_HINT_KNOWN | KERNEL_TC_IFINDEX_HINT_RULE_EXACT | KERNEL_TC_IFINDEX_HINT_FRONT),
+            None,
+        ),
+        ("no flow yet", Box::new(|s| s.flow = None), None),
+        ("a flow after its window", Box::new(|s| flow(s).last_seen_ns -= LONG_AGO), None),
+        ("a closing flow", Box::new(|s| flow(s).flags |= KERNEL_FLOW_FLAG_REPLY_CLOSING), None),
+        ("another rule's flow", Box::new(|s| flow(s).rule_id += 1), None),
+        ("a flow through another front port", Box::new(|s| flow(s).front_port += 1), None),
+        ("a flow through another front address", Box::new(|s| flow(s).front_addr += 1), None),
+        ("a flow from another interface", Box::new(|s| flow(s).in_if_index += 1), None),
+        ("a full NAT flow under the key", Box::new(|s| flow(s).flags |= KERNEL_FLOW_FLAG_FULL_NAT), None),
+        ("a passthrough rule", Box::new(|s| rule(s).flags = KERNEL_RULE_FLAG_PASSTHROUGH), None),
+        ("a full NAT rule", Box::new(|s| rule(s).flags |= KERNEL_RULE_FLAG_FULL_NAT), None),
+        ("no rule", Box::new(|s| s.rule = None), None),
+        (
+            "no rule, beside an any-address one",
+            Box::new(|s| {
+                s.hints |= any_addr;
+                s.rule = None;
+            }),
+            None,
+        ),
+        (
+            "no rule for the port, beside one for the whole interface",
+            Box::new(|s| {
+                s.hints |= KERNEL_TC_IFINDEX_HINT_RULE_ANY;
+                s.rule = None;
+            }),
+            None,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, change, want) in &cases {
+        let now = monotonic_now_ns_for_test();
+        let mut s = TransparentSetup {
+            hints: exact,
+            rule_key: TcRuleKeyV4 { if_index: ARRIVAL, dst_addr: h(front), dst_port: front_port, proto: IPPROTO_UDP, pad: 0 },
+            rule: Some(TcRuleValueV4 {
+                rule_id: RULE_ID,
+                backend_addr: h(backend),
+                backend_port,
+                flags: KERNEL_RULE_FLAG_BRIDGE_L2 | KERNEL_RULE_FLAG_TRAFFIC_STATS,
+                out_if_index: OUT,
+                src_mac: rule_src_mac,
+                dst_mac: rule_dst_mac,
+                revision: 1,
+                ..Default::default()
+            }),
+            flow_key: TcFlowKeyV4 {
+                if_index: OUT,
+                src_addr: h(backend),
+                dst_addr: h(client),
+                src_port: backend_port,
+                dst_port: client_port,
+                proto: IPPROTO_UDP,
+                pad: [0; 3],
+            },
+            flow: Some(TcFlowValueV4 {
+                rule_id: RULE_ID,
+                front_addr: h(front),
+                front_port,
+                client_addr: h(client),
+                client_port,
+                in_if_index: ARRIVAL,
+                last_seen_ns: now - RECENTLY,
+                rule_revision: 1,
+                session_id: 77,
+                ..Default::default()
+            }),
+            hop: None,
+            local_mac: None,
+            parent_of_out: None,
+            now,
+        };
+        change(&mut s);
+        let hop_key = TcL2KeyV4 { if_index: OUT, src_addr: h(client), dst_addr: h(backend) };
+        hints.put(&ARRIVAL, &s.hints).expect("write interface hints");
+        if let Some(rule) = &s.rule {
+            rules.put(&s.rule_key, rule).expect("write rule");
+        }
+        if let Some(flow) = &s.flow {
+            flows.put(&s.flow_key, flow).expect("write flow entry");
+        }
+        if let Some(hop) = &s.hop {
+            hops.put(&hop_key, hop).expect("write next hop");
+        }
+        if let Some(mac) = s.local_mac {
+            local_macs.put(&ARRIVAL, &KernelLocalMACValue { mac, pad: [0; 2] }).expect("write local MAC");
+        }
+        if let Some(parent) = s.parent_of_out {
+            parents.put(&OUT, &parent).expect("write parent mapping");
+        }
+        let frame = flow_cache_test_frame(router_mac, client, front, client_port, front_port);
+        let bytes_in = || -> u64 {
+            stats.lookup_per_cpu::<u32, KernelStatsValueV4>(&RULE_ID).map(|values| values.iter().map(|value| value.bytes_in).sum()).unwrap_or(0)
+        };
+        let (hits_before, bytes_before) = (flow_cache_hits_for_test(diag), bytes_in());
+        let (ret, out) = run_program_for_test(prog, &frame);
+        let (hits, counted) = (flow_cache_hits_for_test(diag) - hits_before, bytes_in() - bytes_before);
+        let entry = flows.lookup::<TcFlowKeyV4, TcFlowValueV4>(&s.flow_key).ok();
+        // Every case starts from empty maps; the core may have made a flow
+        // under another key.
+        for key in flows.keys().expect("list flow entries") {
+            let _ = flows.delete_raw(&key);
+        }
+        let _ = rules.delete(&s.rule_key);
+        let _ = hops.delete(&hop_key);
+        let _ = local_macs.delete(&ARRIVAL);
+        let _ = parents.delete(&OUT);
+        let _ = hints.put(&ARRIVAL, &0u32);
+
+        let mut check = |ok: bool, what: String| {
+            if !ok {
+                failures.push(format!("{name}: {what}"));
+            }
+        };
+        let Some((dst_mac, src_mac)) = want else {
+            check(hits == 0, format!("{hits} flow cache hits (returned {})", ret as i32));
+            if s.rule.is_none() {
+                check(ret == TC_ACT_UNSPEC && out == frame, format!("returned {}, changed {}", ret as i32, out != frame));
+            }
+            continue;
+        };
+        check(hits == 1 && ret == TC_ACT_REDIRECT, format!("returned {} with {hits} flow cache hits, want a redirect from the fast path", ret as i32));
+        check(out[0..6] == *dst_mac && out[6..12] == *src_mac, format!("MACs = {:02x?} -> {:02x?}, want {src_mac:02x?} -> {dst_mac:02x?}", &out[6..12], &out[0..6]));
+        let source = (Ipv4Addr::new(out[26], out[27], out[28], out[29]), u16::from_be_bytes([out[34], out[35]]));
+        let destination = (Ipv4Addr::new(out[30], out[31], out[32], out[33]), u16::from_be_bytes([out[36], out[37]]));
+        check((source, destination) == ((client, client_port), (backend, backend_port)), format!("{source:?} -> {destination:?}"));
+        check(u16::from_be_bytes([out[24], out[25]]) == ipv4_header_checksum_for_test(&out[14..34]), "IPv4 checksum".into());
+        check(entry == s.flow, format!("the flow's entry changed: {entry:?}, was {:?}", s.flow));
+        let counts = s.rule.is_some_and(|rule| rule.flags & KERNEL_RULE_FLAG_TRAFFIC_STATS != 0);
+        let want_bytes = if counts { (frame.len() - 42) as u64 } else { 0 };
+        check(counted == want_bytes, format!("counted {counted} bytes of traffic, want {want_bytes}"));
+    }
+    assert!(failures.is_empty(), "{program}:\n{}", failures.join("\n"));
+}
+
+// A full NAT forward whose rule names its next hop (the member port its
+// bridge learned the backend on) is recorded with that hop: the first packet
+// inside the window takes the full path and records, the next one leaves from
+// the record, both the same way, and a packet after the window takes the full
+// path again. For IPv4 and IPv6 alike.
+#[test]
+#[ignore = "root: loads the embedded tc object's forward programs"]
+fn root_tc_flow_cache_records_the_next_hop_a_rule_names() {
+    const ARRIVAL: u32 = 1;
+    const OUT: u32 = 42;
+    const RECENTLY: u64 = 200_000_000;
+    const LONG_AGO: u64 = 2_000_000_000;
+    let router_mac = [0x02, 0, 0, 0, 0, 0xaa];
+    let (dst_mac, src_mac) = ([0x02, 0, 0, 0, 0, 0xcc], [0x02, 0, 0, 0, 0, 0xdd]);
+    let (client_port, front_port, nat_port, backend_port) = (51000u16, 443u16, 40000u16, 8443u16);
+    let rule_flags = KERNEL_RULE_FLAG_FULL_NAT | KERNEL_RULE_FLAG_BRIDGE_L2;
+    let state = TcFlowCacheStateV4 { generation: 3, enabled: 1 };
+    // Two packets inside the window, then one after it.
+    let exchange = |family: &str, prog: &veer_ebpf::Program, diag: &Map, frame: &[u8], expire: &dyn Fn()| {
+        let mut outputs = Vec::new();
+        for (step, want_hits) in [("the packet that records", 0), ("the next packet", 1), ("a packet after the window", 0)] {
+            if outputs.len() == 2 {
+                expire();
+            }
+            let before = flow_cache_hits_for_test(diag);
+            let (ret, out) = run_program_for_test(prog, frame);
+            let hits = flow_cache_hits_for_test(diag) - before;
+            assert!(ret == TC_ACT_REDIRECT && hits == want_hits, "{family}, {step}: returned {} with {hits} flow cache hits, want {want_hits}", ret as i32);
+            assert!(out[0..6] == dst_mac && out[6..12] == src_mac, "{family}, {step}: MACs {:02x?} -> {:02x?}", &out[6..12], &out[0..6]);
+            outputs.push(out);
+        }
+        assert_eq!(outputs[0], outputs[1], "{family}: the record sends as the full path does");
+        assert_eq!(outputs[0], outputs[2], "{family}: the full path after the window");
+    };
+
+    let Some(coll) = load_tc_programs_for_test(&[KERNEL_FORWARD_DISPATCH_PROGRAM_NAME]) else { return };
+    let the = |name: &str| map(&coll, name).unwrap_or_else(|| panic!("the dispatcher uses no {name} map"));
+    the(KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME).put(&0u32, &state).expect("write cache state");
+    let (client, front) = (Ipv4Addr::new(192, 0, 2, 10), Ipv4Addr::new(198, 51, 100, 7));
+    let (nat_addr, backend) = (Ipv4Addr::new(203, 0, 113, 1), Ipv4Addr::new(10, 0, 0, 5));
+    let rule = TcRuleValueV4 {
+        rule_id: 7,
+        backend_addr: h(backend),
+        backend_port,
+        flags: rule_flags,
+        out_if_index: OUT,
+        nat_addr: h(nat_addr),
+        src_mac,
+        dst_mac,
+        revision: 1,
+        ..Default::default()
+    };
+    let rule_key = TcRuleKeyV4 { if_index: ARRIVAL, dst_addr: h(front), dst_port: front_port, proto: IPPROTO_UDP, pad: 0 };
+    the(KERNEL_RULES_MAP_NAME).put(&rule_key, &rule).expect("write rule");
+    let flows = the(KERNEL_FLOWS_MAP_NAME_V4);
+    let key = |if_index: u32, src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16| TcFlowKeyV4 {
+        if_index,
+        src_addr: h(src),
+        dst_addr: h(dst),
+        src_port,
+        dst_port,
+        proto: IPPROTO_UDP,
+        pad: [0; 3],
+    };
+    let front_key = key(ARRIVAL, client, front, client_port, front_port);
+    let reply_key = key(OUT, backend, nat_addr, backend_port, nat_port);
+    let put_flow = |ago: u64| {
+        let reply = TcFlowValueV4 {
+            rule_id: 7,
+            front_addr: h(front),
+            front_port,
+            client_addr: h(client),
+            client_port,
+            nat_addr: h(nat_addr),
+            nat_port,
+            in_if_index: ARRIVAL,
+            flags: KERNEL_FLOW_FLAG_FULL_NAT,
+            last_seen_ns: monotonic_now_ns_for_test() - ago,
+            rule_revision: 1,
+            session_id: 77,
+            ..Default::default()
+        };
+        flows.put(&reply_key, &reply).expect("write reply entry");
+        // The front entry keeps the record it holds.
+        let fast = flows.lookup::<TcFlowKeyV4, TcFlowValueV4>(&front_key).map(|front| front.fast).unwrap_or_default();
+        flows.put(&front_key, &TcFlowValueV4 { flags: reply.flags | KERNEL_FLOW_FLAG_FRONT_ENTRY, fast, ..reply }).expect("write front entry");
+    };
+    put_flow(RECENTLY);
+    let frame = flow_cache_test_frame(router_mac, client, front, client_port, front_port);
+    exchange("IPv4", &coll.programs[KERNEL_FORWARD_DISPATCH_PROGRAM_NAME], the(KERNEL_DIAG_MAP_NAME), &frame, &|| put_flow(LONG_AGO));
+
+    let Some(coll) = load_tc_programs_for_test(&[KERNEL_FORWARD_PROGRAM_NAME_V6]) else { return };
+    let the = |name: &str| map(&coll, name).unwrap_or_else(|| panic!("the IPv6 program uses no {name} map"));
+    the(KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME).put(&0u32, &state).expect("write cache state");
+    let addr = |text: &str| text.parse::<Ipv6Addr>().unwrap();
+    let (client, front, nat_addr, backend) = (addr("2001:db8:1::10"), addr("2001:db8:2::1"), addr("2001:db8:3::1"), addr("2001:db8:4::5"));
+    let rule = TcRuleValueV6 {
+        rule_id: 7,
+        backend_addr: backend.octets(),
+        backend_port,
+        flags: rule_flags,
+        out_if_index: OUT,
+        nat_addr: nat_addr.octets(),
+        src_mac,
+        dst_mac,
+        revision: 1,
+    };
+    let rule_key = TcRuleKeyV6 { if_index: ARRIVAL, dst_addr: front.octets(), dst_port: front_port, proto: IPPROTO_UDP, pad: 0 };
+    the(KERNEL_RULES_MAP_NAME_V6).put(&rule_key, &rule).expect("write rule");
+    let flows = the(KERNEL_FLOWS_MAP_NAME_V6);
+    let key = |if_index: u32, src: Ipv6Addr, dst: Ipv6Addr, src_port: u16, dst_port: u16| TcFlowKeyV6 {
+        if_index,
+        src_addr: src.octets(),
+        dst_addr: dst.octets(),
+        src_port,
+        dst_port,
+        proto: IPPROTO_UDP,
+        pad: [0; 3],
+    };
+    let front_key = key(ARRIVAL, client, front, client_port, front_port);
+    let reply_key = key(OUT, backend, nat_addr, backend_port, nat_port);
+    let put_flow = |ago: u64| {
+        let reply = TcFlowValueV6 {
+            rule_id: 7,
+            front_addr: front.octets(),
+            front_port,
+            client_addr: client.octets(),
+            client_port,
+            nat_addr: nat_addr.octets(),
+            nat_port,
+            in_if_index: ARRIVAL,
+            flags: KERNEL_FLOW_FLAG_FULL_NAT,
+            last_seen_ns: monotonic_now_ns_for_test() - ago,
+            rule_revision: 1,
+            session_id: 77,
+            ..Default::default()
+        };
+        flows.put(&reply_key, &reply).expect("write reply entry");
+        let fast = flows.lookup::<TcFlowKeyV6, TcFlowValueV6>(&front_key).map(|front| front.fast).unwrap_or_default();
+        flows.put(&front_key, &TcFlowValueV6 { flags: reply.flags | KERNEL_FLOW_FLAG_FRONT_ENTRY, fast, ..reply }).expect("write front entry");
+    };
+    put_flow(RECENTLY);
+    let frame = flow_cache_test_frame_v6(router_mac, client, front, client_port, front_port);
+    exchange("IPv6", &coll.programs[KERNEL_FORWARD_PROGRAM_NAME_V6], the(KERNEL_DIAG_MAP_NAME), &frame, &|| put_flow(LONG_AGO));
 }
 
 // ---- the integration helpers ----
@@ -850,9 +1293,10 @@ fn log_port_forward_flow_cache_state(rt: &Tc) {
 // TestPortForwardTCFlowCacheServesEstablishedTCP: port forwards in the flow
 // cache. With full NAT, the packets of an established connection leave from
 // fast-path records in both directions, the forward ones translated to the
-// backend their record names. With a transparent rule only the replies do:
-// its flow entry is keyed by the reply, so a forward packet has no entry to
-// be found by before its rule lookup. The records go with the connection.
+// backend their record names. With a transparent rule only the replies have
+// records: its flow entry is keyed by the reply, and a forward packet leaves
+// from the fast path by its rule and that entry. The records go with the
+// connection.
 #[test]
 #[ignore = "root: needs a forwarding topology and the wrapper's namespaces"]
 fn root_port_forward_tc_flow_cache_serves_established_tcp() {
@@ -929,13 +1373,14 @@ fn port_forward_tc_flow_cache_serves_established_tcp(transparent: bool) {
     std::thread::sleep(Duration::from_secs(1));
     let hits = flow_cache_hits_for_test(diag) - hits_before;
     let (forward_packets, reply_packets) = (sent.close(), replied.close());
-    eprintln!("within one second {forward_packets} forward and {reply_packets} reply packets entered, {hits} left from fast-path records");
-    // Each recorded direction still takes the full path for the first packet
-    // of a window and the next one, which records.
-    let served = if transparent { reply_packets } else { forward_packets + reply_packets };
+    eprintln!("within one second {forward_packets} forward and {reply_packets} reply packets entered, {hits} left from the fast path");
+    // Each direction still takes the full path for the first packet of a
+    // window and the next one, which records or asks the FIB again. One
+    // direction alone cannot reach two thirds of both.
+    let served = forward_packets + reply_packets;
     assert!(
         !(served < 50 || hits > served || hits * 3 < served * 2),
-        "{hits} packets left from fast-path records, want most of the {served} the cache serves (forward {forward_packets}, reply {reply_packets})"
+        "{hits} packets left from the fast path, want most of the {served} (forward {forward_packets}, reply {reply_packets})"
     );
 
     if let Err(err) = client.wait() {
@@ -1883,7 +2328,7 @@ struct BridgedForwardSample {
     bridge_tx: u64,
     /// Packets the member port sent.
     port_tx: u64,
-    /// Packets that left from fast-path records, both directions.
+    /// Packets that left from the fast path, both directions.
     hits: u64,
     /// Fast-path records keyed by the uplink: the forward direction's.
     forward_records: usize,
@@ -1893,7 +2338,7 @@ impl std::fmt::Display for BridgedForwardSample {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} packets toward the guest, the bridge sent {} and the port {}; {} left from fast-path records; {} forward records",
+            "{} packets toward the guest, the bridge sent {} and the port {}; {} of both directions left from the fast path; {} forward records",
             self.forward, self.bridge_tx, self.port_tx, self.hits, self.forward_records
         )
     }
@@ -1907,7 +2352,7 @@ impl std::fmt::Display for BridgedForwardSample {
 // out interface (its bridge path) until it is applied again. Each case
 // counts, over one second of a steady exchange, the packets toward the
 // guest that went through the bridge's transmit path and those the port
-// sent.
+// sent. The fast path serves both directions in every case.
 #[test]
 #[ignore = "root: needs the egress NAT topology and the wrapper's namespaces"]
 fn root_port_forward_sends_straight_to_the_bridge_port() {
@@ -1924,6 +2369,14 @@ fn root_port_forward_sends_straight_to_the_bridge_port() {
             // which sends through the bridge on a bridge path.
             if sample.forward < 50 || sample.bridge_tx * 10 > sample.forward || sample.port_tx * 10 < sample.forward * 9 {
                 failures.push(format!("{case}: {sample}; want the packets toward the guest sent by the port, not the bridge"));
+            }
+            // The exchange answers each packet with one: more hits than one
+            // direction has packets come from both.
+            if sample.hits * 3 < sample.forward * 4 {
+                failures.push(format!("{case}: {sample}; want most packets of both directions served by the fast path"));
+            }
+            if (sample.forward_records > 0) == transparent {
+                failures.push(format!("{case}: {sample}; want forward records with full NAT and none with a transparent rule"));
             }
         }
     }
@@ -2006,4 +2459,114 @@ fn port_forward_to_bridged_guest(transparent: bool, member_path: bool) -> Bridge
         panic!("steady client failed: {err}\nbackend logs:\n{}", backend.logs());
     }
     sample
+}
+
+// Both directions of a transparent forward share one flow entry, and the
+// packets of either renew its window; each must still follow its own next
+// hop's neighbour within a window. A client sends 200 datagrams a second, all
+// answered, so after most windows its packet comes first: the replies then
+// find the window renewed and have to ask the FIB again all the same.
+#[test]
+#[ignore = "root: needs a forwarding topology and the wrapper's namespaces"]
+fn root_transparent_forward_next_hops_follow_neighbour_changes() {
+    use std::net::UdpSocket;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    if !require_commands(&["ip"]) {
+        return;
+    }
+    let topology = setup_dataplane_perf_topology();
+    seed_dataplane_perf_neighbors(&topology);
+    let rt = Tc::new(&flow_cache_config());
+    let rule = Rule {
+        id: 1,
+        in_interface: topology.client_host_if.clone(),
+        in_ip: DATAPLANE_PERF_FRONT_ADDR.into(),
+        in_port: DATAPLANE_PERF_FRONT_PORT,
+        out_interface: topology.backend_host_if.clone(),
+        out_ip: DATAPLANE_PERF_BACKEND_ADDR.into(),
+        out_port: DATAPLANE_PERF_BACKEND_PORT,
+        protocol: "udp".into(),
+        transparent: true,
+        enabled: true,
+        engine_preference: RULE_ENGINE_KERNEL.into(),
+        ..Default::default()
+    };
+    let results = rt.reconcile(std::slice::from_ref(&rule)).unwrap_or_else(|err| panic!("Reconcile() error = {err:#}"));
+    assert_running_tc(&results, rule.id, "port forward result");
+    let coll = rt.coll();
+    let hops = map(&coll, "tc_l2_cache_v4").expect("the next-hop cache");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let stopped = stop.clone();
+    let echo = spawn_in_named_netns(&topology.backend_ns, move || {
+        let sock = UdpSocket::bind((DATAPLANE_PERF_BACKEND_ADDR, DATAPLANE_PERF_BACKEND_PORT as u16)).expect("echo socket");
+        sock.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let mut buf = [0u8; 256];
+        while !stopped.load(Ordering::Relaxed) && Instant::now() < deadline {
+            if let Ok((n, from)) = sock.recv_from(&mut buf) {
+                let _ = sock.send_to(&buf[..n], from);
+            }
+        }
+    });
+    let stopped = stop.clone();
+    let client = spawn_in_named_netns(&topology.client_ns, move || {
+        let sock = UdpSocket::bind("0.0.0.0:0").expect("client socket");
+        sock.connect((DATAPLANE_PERF_FRONT_ADDR, DATAPLANE_PERF_FRONT_PORT as u16)).expect("connect");
+        sock.set_nonblocking(true).unwrap();
+        let (mut buf, mut answers) = ([0u8; 256], 0u64);
+        while !stopped.load(Ordering::Relaxed) && Instant::now() < deadline {
+            let _ = sock.send(b"veer");
+            std::thread::sleep(Duration::from_millis(5));
+            while sock.recv(&mut buf).is_ok() {
+                answers += 1;
+            }
+        }
+        answers
+    });
+
+    // Polls the cache until its hops toward an address all lead to `mac`.
+    let follows = |what: &str, dst: &str, mac: [u8; 6]| -> Result<(), String> {
+        let dst = h(dst.parse().unwrap());
+        let started = Instant::now();
+        loop {
+            let mut seen = Vec::new();
+            let mut iter = hops.iterate();
+            while let Some((key, value)) = iter.next::<TcL2KeyV4, TcL2ValueV4>() {
+                if key.dst_addr == dst {
+                    seen.push(value);
+                }
+            }
+            if !seen.is_empty() && seen.iter().all(|hop| hop.dst_mac == mac) {
+                eprintln!("{what}: after {:?}", started.elapsed());
+                return Ok(());
+            }
+            if started.elapsed() > Duration::from_millis(2500) {
+                return Err(format!("{what}: {seen:02x?}, want {mac:02x?}"));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let mut failures = Vec::new();
+    for (direction, addr, dev, ns, ns_if) in [
+        ("replies to the client", DATAPLANE_PERF_CLIENT_ADDR, &topology.client_host_if, &topology.client_ns, &topology.client_ns_if),
+        ("packets to the backend", DATAPLANE_PERF_BACKEND_ADDR, &topology.backend_host_if, &topology.backend_ns, &topology.backend_ns_if),
+    ] {
+        let mac = must_read_dataplane_perf_netns_mac(ns, ns_if);
+        let moved = "02:00:5e:10:20:30".to_string();
+        for (what, neighbour, set) in [("the first next hop", &mac, false), ("the moved neighbour", &moved, true), ("the neighbour moved back", &mac, true)] {
+            if set {
+                must_run_dataplane_perf_cmd(&["ip", "neigh", "replace", addr, "lladdr", neighbour, "dev", dev, "nud", "permanent"]);
+            }
+            if let Err(err) = follows(&format!("{direction}, {what}"), addr, parse_mac(neighbour)) {
+                failures.push(err);
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let answers = client.join().expect("client");
+    echo.join().expect("echo");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(answers > 100, "the client got {answers} answers");
 }

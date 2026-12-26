@@ -126,7 +126,7 @@ pub fn read_read_only_file(path: &str) -> std::result::Result<Option<ReadOnlyRec
 }
 
 #[cfg(target_os = "linux")]
-fn check_read_only_file_owner(meta: &std::fs::Metadata) -> std::result::Result<(), String> {
+pub(crate) fn check_read_only_file_owner(meta: &std::fs::Metadata) -> std::result::Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     let euid = rustix::process::geteuid().as_raw();
     if meta.uid() != euid {
@@ -139,7 +139,7 @@ fn check_read_only_file_owner(meta: &std::fs::Metadata) -> std::result::Result<(
 }
 
 #[cfg(not(target_os = "linux"))]
-fn check_read_only_file_owner(_meta: &std::fs::Metadata) -> std::result::Result<(), String> {
+pub(crate) fn check_read_only_file_owner(_meta: &std::fs::Metadata) -> std::result::Result<(), String> {
     Ok(())
 }
 
@@ -291,7 +291,15 @@ pub enum ApiRequestClass {
 }
 
 /// POST routes that change nothing.
-const READ_ONLY_POSTS: &[&str] = &[crate::web_auth_api::WEB_AUTH_LOGIN_PATH, crate::web_auth_api::WEB_AUTH_LOGOUT_PATH, "/api/rules/validate"];
+const READ_ONLY_POSTS: &[&str] = &[
+    crate::web_auth_api::WEB_AUTH_LOGIN_PATH,
+    crate::web_auth_api::WEB_AUTH_LOGOUT_PATH,
+    "/api/rules/validate",
+    // Makes a file for the one who asks, and changes nothing else.
+    "/api/settings/backup/export",
+    // Counts what the kernel drops for some seconds (DELETE ends it).
+    "/api/diagnostics/drops",
+];
 
 /// GET routes that change something. Every GET route has been checked;
 /// list one here if a GET ever writes (api_read_only tests list every
@@ -353,4 +361,4 @@ pub fn read_only_gate_middleware(mode: Arc<ReadOnlyMode>, next: BoxHandler) -> B
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

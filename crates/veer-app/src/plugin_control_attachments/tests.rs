@@ -161,7 +161,8 @@ fn attachments_report_only_the_calling_plugin() {
     assert_eq!(field(field(&result, "worker"), "status"), &want_main);
     let requested = controller.requested.lock().unwrap().clone();
     assert_eq!(requested, vec!["attach_status".to_string(), "attach_status".to_string()], "attachment state requests (main and worker)");
-    assert_eq!(field(&result, "order"), &expected(r#"["xdp","tc"]"#));
+    // A build without XDP keeps tc alone.
+    assert_eq!(field(&result, "order"), &expected(if crate::edition::XDP { r#"["xdp","tc"]"# } else { r#"["tc"]"# }));
     assert_eq!(field(&result, "pinned"), &GoValue::Bool(true));
     let (before, after, now) = (number(field(&result, "before")), number(field(&result, "after")), number(field(field(&result, "worker"), "now")));
     assert!(before > 0.0 && after >= before && now >= before, "monotonic clock went backwards or is unset: before={before} after={after} worker={now}");

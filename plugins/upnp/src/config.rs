@@ -394,7 +394,15 @@ impl Mapping {
         }
     }
 
+    /// What the page is shown.
     pub fn to_json(&self, now_ms: u64) -> Value {
+        let mut shown = self.to_record();
+        shown["remaining_seconds"] = json!(self.remaining_seconds(now_ms));
+        shown
+    }
+
+    /// What is stored: nothing in it changes until the mapping does.
+    pub fn to_record(&self) -> Value {
         json!({
             "key": self.key(),
             "protocol": self.protocol.upper(),
@@ -403,7 +411,6 @@ impl Mapping {
             "internal_port": self.internal_port,
             "description": self.description,
             "lease_duration": self.lease_duration,
-            "remaining_seconds": self.remaining_seconds(now_ms),
             "created_at_ms": self.created_at_ms,
             "expires_at_ms": self.expires_at_ms.unwrap_or(0),
             "permanent": self.expires_at_ms.is_none(),

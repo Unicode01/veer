@@ -307,7 +307,10 @@ impl ProcessManager {
 
     /// Go `requestManagedNetworkRuntimeReloadWithSource`: queues a reload
     /// after delay (an immediate request moves a pending one earlier, a
-    /// delayed one later) for names and wakes the loop.
+    /// delayed one later) for names and wakes the loop. A pending retry
+    /// gives way to the request (not in Go, where a guest that started
+    /// during the backoff waited it out): its backoff is for a state that
+    /// stays the same.
     pub fn request_managed_network_runtime_reload_with_source(&self, delay: GoDuration, source: &str, names: &[String]) {
         let delay = if delay.0 < 0 { GoDuration(0) } else { delay };
         let due_at = GoTime::now().add(delay);
@@ -317,7 +320,13 @@ impl ProcessManager {
                 return;
             }
             let m = &mut st.managed;
-            if !m.managed_runtime_reload_pending {
+            let (is_retry, retry_waiting) = (source == RELOAD_SOURCE_RETRY, m.managed_runtime_reload_retry_waiting);
+            if is_retry && m.managed_runtime_reload_pending && !retry_waiting {
+                // What was asked for meanwhile runs sooner.
+                return;
+            }
+            m.managed_runtime_reload_retry_waiting = is_retry;
+            if !m.managed_runtime_reload_pending || retry_waiting {
                 m.managed_runtime_reload_due_at = due_at;
             } else if delay.0 <= 0 {
                 if m.managed_runtime_reload_due_at.is_zero() || due_at.before(&m.managed_runtime_reload_due_at) {
@@ -389,7 +398,7 @@ impl ProcessManager {
             delay
         };
         log::printf!("managed network runtime: reload left issues, retrying in {}", delay.go_string());
-        self.request_managed_network_runtime_reload_with_source(delay, "retry", &[]);
+        self.request_managed_network_runtime_reload_with_source(delay, RELOAD_SOURCE_RETRY, &[]);
     }
 
     /// Go `clearManagedNetworkRuntimeReloadSuppression`: lets events on
@@ -592,7 +601,9 @@ impl ProcessManager {
 
     /// The locked part of the loop after the timer: takes the queued reload
     /// when it is due, dropping one whose interfaces are all still
-    /// suppressed. `None` when there is nothing to run now.
+    /// suppressed. `None` when there is nothing to run now. A dropped
+    /// reload may have taken the place of a retry, which is then queued
+    /// again.
     fn take_due_managed_network_runtime_reload(&self) -> Option<(String, BTreeSet<String>)> {
         let mut st = self.state.lock();
         if st.shutting_down || !st.managed.managed_runtime_reload_pending {
@@ -610,9 +621,14 @@ impl ProcessManager {
             if reload_interfaces.is_empty() {
                 let skipped = summarize_managed_runtime_reload_interfaces(&m.managed_runtime_reload_interfaces);
                 m.managed_runtime_reload_pending = false;
+                m.managed_runtime_reload_retry_waiting = false;
                 m.managed_runtime_reload_due_at = GoTime::default();
                 m.managed_runtime_reload_interfaces.clear();
+                let retry_delay = m.managed_runtime_reload_retry_delay;
                 drop(st);
+                if retry_delay.0 > 0 {
+                    self.request_managed_network_runtime_reload_with_source(retry_delay, RELOAD_SOURCE_RETRY, &[]);
+                }
                 if !skipped.is_empty() {
                     log::printf!(
                         "managed network runtime: skipped queued {} reload on {skipped} (interfaces still suppressed after recent apply)",
@@ -624,6 +640,7 @@ impl ProcessManager {
             m.managed_runtime_reload_last_request_summary = summarize_managed_runtime_reload_interfaces(&reload_interfaces);
         }
         m.managed_runtime_reload_pending = false;
+        m.managed_runtime_reload_retry_waiting = false;
         m.managed_runtime_reload_due_at = GoTime::default();
         m.managed_runtime_reload_interfaces.clear();
         Some((reload_source, reload_interfaces))
@@ -1076,6 +1093,9 @@ impl ProcessManager {
     pub fn should_auto_repair_managed_network_runtime_reload(&self, source: &str) -> bool {
         if normalize_managed_network_runtime_reload_source(source) != "link_change" {
             return false;
+        }
+        if let Some(live) = self.live_config.get() {
+            return live.managed_network_auto_repair();
         }
         match &self.cfg {
             None => true,
@@ -1531,6 +1551,9 @@ pub fn build_applied_kernel_owner_state(final_active_candidates: &[KernelCandida
     }
     out
 }
+
+/// The source of the reload that tries again after one that left issues.
+const RELOAD_SOURCE_RETRY: &str = "retry";
 
 /// Go `normalizeManagedNetworkRuntimeReloadSource`: "" is "manual".
 pub fn normalize_managed_network_runtime_reload_source(source: &str) -> String {

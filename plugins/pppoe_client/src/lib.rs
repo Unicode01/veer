@@ -294,6 +294,12 @@ impl<'a> Ctx<'a> {
         self.host.call("net.link.get", json!([name]))
     }
 
+    /// Whether the host has no interface of this name, and not merely no
+    /// answer about it.
+    fn link_is_gone(&self, name: &str) -> bool {
+        matches!(self.link_get(name), Err(err) if error_message(&err).contains("link not found"))
+    }
+
     pub fn random_hex(&self, length: u64) -> Result<String> {
         Ok(js::string(&self.host.call("crypto.randomBytes", json!([length]))?))
     }
@@ -345,11 +351,12 @@ impl<'a> Ctx<'a> {
             }
         }
         if let Some(session) = self.res_data("sessions", "last")? {
-            if truthy(g(&session, "session_id")) && truthy(g(&session, "ac_mac")) {
+            // One that waits to dial again would do so once the plugin is back.
+            if (truthy(g(&session, "session_id")) && truthy(g(&session, "ac_mac"))) || lease::waits_for_redial(&session) {
                 let profile_key = token(js::first(&[g(&session, "profile_key"), g(&session, "wan_id"), &json!("default")]));
                 let outcome = (|| -> Result<()> {
                     let mut profile = self.load_profile(&merge(&session, &json!({"profile_key": profile_key, "send_padt": true})))?;
-                    self.resolve_l2_identity(&mut profile)?;
+                    self.resolve_l2_identity_to_leave(&mut profile)?;
                     self.disconnect_session(&profile, &session)?;
                     Ok(())
                 })();
@@ -493,56 +500,148 @@ impl<'a> Ctx<'a> {
             self.cleanup_l2_identity(&key, true)?;
             return Ok(None);
         }
+        if matches!(action.as_str(), "dial" | "traffic_probe") {
+            self.dial_or_go_on_waiting(&action, &payload)?;
+            return Ok(None);
+        }
         let mut profile = self.load_profile(&payload)?;
         if action == "disconnect" {
-            self.resolve_l2_identity(&mut profile)?;
-        } else {
-            self.prepare_l2_identity(&mut profile)?;
+            // Whoever only stops a redial does not mean the session that it
+            // brought up in the meantime.
+            if js::is_true(g(&payload, "redial_only")) && self.active_stored_session(&s(&profile, "profile_key"))?.is_some() {
+                return Ok(None);
+            }
+            if self.session_is_of_another_profile(&s(&profile, "profile_key"))? {
+                self.release_profile(&profile)?;
+            } else {
+                self.resolve_l2_identity_to_leave(&mut profile)?;
+                self.disconnect_session(&profile, &payload)?;
+            }
+            return Ok(None);
         }
+        self.prepare_l2_identity(&mut profile)?;
         match action.as_str() {
             "discover" => {
-                let discovery = self.discover(&profile)?;
+                let mut discovery = self.discover(&profile)?;
+                self.take_left_open_along(&mut discovery)?;
                 self.res_set("sessions", "last", &discovery)?;
             }
             "probe_session" => {
                 let session = self.probe_session(&mut profile)?;
-                self.record_session(&profile, session)?;
-            }
-            "traffic_probe" => {
-                self.timer_clear(REDIAL_RETRY_TIMER)?;
-                profile["install_tunnel"] = json!(true);
-                if !has_own(&payload, "send_padt") {
-                    profile["send_padt"] = json!(false);
-                }
-                self.persist_runtime_profile(&profile)?;
-                let session = self.probe_session(&mut profile)?;
-                let session = self.record_session(&profile, session)?.1;
-                require_installed_tunnel(&session)?;
-                self.arm_session_control(&profile, &session)?;
-                self.arm_keepalive(&profile, &session, 0.0, 0.0)?;
-                self.arm_dhcpv6_lease(&profile, &session)?;
-            }
-            "dial" => {
-                self.timer_clear(REDIAL_RETRY_TIMER)?;
-                if self.active_stored_session(&s(&profile, "profile_key"))?.is_some() {
-                    return Ok(None);
-                }
-                if !has_own(&payload, "send_padt") {
-                    profile["send_padt"] = json!(false);
-                }
-                self.persist_runtime_profile(&profile)?;
-                let session = self.probe_session(&mut profile)?;
-                let session = self.record_session(&profile, session)?.1;
-                self.arm_session_control(&profile, &session)?;
-                self.arm_keepalive(&profile, &session, 0.0, 0.0)?;
-                self.arm_dhcpv6_lease(&profile, &session)?;
-            }
-            "disconnect" => {
-                self.disconnect_session(&profile, &payload)?;
+                self.record_dialed_session(&profile, session)?;
             }
             other => bail!("unsupported action {other}"),
         }
         Ok(None)
+    }
+
+    fn traffic_probe(&self, profile: &mut Value, payload: &Value) -> Result<()> {
+        self.timer_clear(REDIAL_RETRY_TIMER)?;
+        profile["install_tunnel"] = json!(true);
+        if !has_own(payload, "send_padt") {
+            profile["send_padt"] = json!(false);
+        }
+        self.persist_runtime_profile(profile)?;
+        let session = self.probe_session(profile)?;
+        let session = self.record_dialed_session(profile, session)?;
+        require_installed_tunnel(&session)?;
+        self.arm_session_control(profile, &session)?;
+        self.arm_keepalive(profile, &session, 0.0, 0.0)?;
+        self.arm_dhcpv6_lease(profile, &session)
+    }
+
+    /// There is one session, and one redial timer. What waits to be dialed
+    /// again, of this profile or of another one, goes on as it was when a dial
+    /// in between fails: with its own settings and password.
+    fn dial_or_go_on_waiting(&self, action: &str, payload: &Value) -> Result<()> {
+        let key = token(js::first(&[g(payload, "profile_key"), g(payload, "profile"), &json!("default")]));
+        let mut waiting = self.waiting_redial()?;
+        if self.active_stored_session(&key)?.is_some() {
+            if js::is_true(g(payload, "replace")) {
+                waiting = self.hang_up_before_dial(&key, payload)?;
+            } else if action == "dial" {
+                return Ok(());
+            }
+        }
+        let outcome = (|| -> Result<()> {
+            let mut profile = self.load_profile(payload)?;
+            if action == "dial" {
+                return self.dial(&mut profile, payload, waiting.as_ref());
+            }
+            self.prepare_l2_identity(&mut profile)?;
+            self.traffic_probe(&mut profile, payload)
+        })();
+        if let (Err(_), Some(waiting)) = (&outcome, &waiting) {
+            if let Err(err) = self.go_on_waiting(waiting) {
+                self.info(&format!("PPPoE redial was not resumed: {}", error_message(&err)));
+            }
+        }
+        outcome
+    }
+
+    /// The session of this profile that is up is not the one the caller asks
+    /// for: the redial may have brought it up just before. It is dialed again
+    /// when the dial that takes its place fails, and stays for one that cannot
+    /// be made at all.
+    fn hang_up_before_dial(&self, key: &str, payload: &Value) -> Result<Option<lease::WaitingRedial>> {
+        let before = self.load_profile(&json!({"profile_key": key}))?;
+        let mut leaving = before.clone();
+        self.resolve_l2_identity_to_leave(&mut leaving)?;
+        let identity = self.res_data(L2_IDENTITY_RESOURCE, key)?;
+        if let Err(err) = self.load_profile(payload).and_then(|profile| self.link_get(&s(&profile, "interface"))) {
+            self.store_profile_password(&before);
+            return Err(err);
+        }
+        self.disconnect_session(&leaving, &json!({}))?;
+        if !flag(&before, "auto_redial") {
+            return Ok(None);
+        }
+        let mut session = base_result(&before, "redial_wait", json!({"desired_state": "up", "redial_next_attempt": 1}));
+        self.take_left_open_along(&mut session)?;
+        Ok(Some(lease::WaitingRedial { session, keepalive: None, profile: before, identity }))
+    }
+
+    /// Dials the profile. With `redial_on_failure` a profile with automatic
+    /// redial waits to be dialed again after a failure, which is no error then.
+    fn dial(&self, profile: &mut Value, payload: &Value, waiting: Option<&lease::WaitingRedial>) -> Result<()> {
+        let Err(err) = self.prepare_l2_identity(profile).and_then(|_| self.dial_now(profile, payload)) else {
+            return Ok(());
+        };
+        if !js::is_true(g(payload, "redial_on_failure")) || !flag(profile, "auto_redial") {
+            return Err(err);
+        }
+        let (key, message) = (s(profile, "profile_key"), error_message(&err));
+        let attempt = waiting.filter(|waiting| s(&waiting.profile, "profile_key") == key).map(|waiting| num(&waiting.session, "redial_next_attempt"));
+        if let Err(redial) = self.redial_later(profile, &message, attempt.unwrap_or(1.0)) {
+            bail!("{message}; redial later: {}", error_message(&redial));
+        }
+        self.info(&format!("PPPoE dial of {key} failed and is tried again: {message}"));
+        Ok(())
+    }
+
+    fn dial_now(&self, profile: &mut Value, payload: &Value) -> Result<()> {
+        self.timer_clear(REDIAL_RETRY_TIMER)?;
+        if !has_own(payload, "send_padt") {
+            profile["send_padt"] = json!(false);
+        }
+        self.persist_runtime_profile(profile)?;
+        // It is of the session before this one.
+        self.res_delete("sessions", "keepalive")?;
+        let session = self.probe_session(profile)?;
+        if truthy(g(&session, "session_id")) && !flag(&session, "lcp_ready") {
+            // Without a tunnel the probe leaves it to the caller to look.
+            if !flag(&session, "padt_sent") {
+                let left = self.cleanup_failed_redial_session(profile, &session);
+                if !left.is_empty() {
+                    self.info(&format!("pppoe PADT after a failed dial skipped: {left}"));
+                }
+            }
+            bail!("{}", lease::session_failure(&session));
+        }
+        let session = self.record_dialed_session(profile, session)?;
+        self.arm_session_control(profile, &session)?;
+        self.arm_keepalive(profile, &session, 0.0, 0.0)?;
+        self.arm_dhcpv6_lease(profile, &session)
     }
 
     // -------------------------------------------------------- profiles
@@ -671,18 +770,24 @@ impl<'a> Ctx<'a> {
         Ok(p)
     }
 
+    /// Every keepalive and lease timer loads the profile, so the password is
+    /// stored only when it differs from the stored one: each store is an
+    /// encrypted database write. A transient secret-store failure must not
+    /// break the current dial.
+    fn store_profile_password(&self, profile: &Value) {
+        let key = format!("pppoe-password-{}", token(js::or(g(profile, "profile_key"), &json!("default"))));
+        let password = s(profile, "password");
+        let stored = self.host.call("secret.get", json!([key]));
+        if !matches!(&stored, Ok(stored) if js::text(stored) == password) {
+            let _ = self.host.call("secret.set", json!([key, password]));
+        }
+    }
+
     fn resolve_profile_password(&self, profile: &Value) -> String {
         let key = format!("pppoe-password-{}", token(js::or(g(profile, "profile_key"), &json!("default"))));
         let password = s(profile, "password");
         if !password.is_empty() && password != "__redacted__" {
-            // Every keepalive and lease timer loads the profile, so store the
-            // password only when it differs from the stored one: each store
-            // is an encrypted database write. A transient secret-store
-            // failure must not break the current dial.
-            let stored = self.host.call("secret.get", json!([key]));
-            if !matches!(&stored, Ok(Value::String(stored)) if *stored == password) {
-                let _ = self.host.call("secret.set", json!([key, password]));
-            }
+            self.store_profile_password(profile);
             return password;
         }
         match self.host.call("secret.get", json!([key])) {
@@ -756,6 +861,26 @@ impl<'a> Ctx<'a> {
         Ok(data)
     }
 
+    /// The identity for a last word on the way out: the one that is there,
+    /// also when the profile has been given another interface since. A network
+    /// interface that is gone, taken out or renamed, has none, and holds
+    /// nothing up.
+    fn resolve_l2_identity_to_leave(&self, profile: &mut Value) -> Result<()> {
+        let key = token(js::or(g(profile, "profile_key"), &json!("default")));
+        let stored = self.res_data(L2_IDENTITY_RESOURCE, &key)?;
+        if let Some(stored) = &stored {
+            profile["interface"] = stored["interface"].clone();
+        }
+        let Err(err) = self.resolve_l2_identity(profile) else {
+            return Ok(());
+        };
+        // Without an identity there is nothing on the interface to put back.
+        if stored.is_none_or(|stored| self.link_is_gone(&s(&stored, "interface"))) {
+            return Ok(());
+        }
+        Err(err)
+    }
+
     pub fn cleanup_l2_identity(&self, profile_key: &str, _force: bool) -> Result<Value> {
         let key = token(&json!(profile_key));
         let Some(data) = self.res_data(L2_IDENTITY_RESOURCE, &key)? else {
@@ -778,7 +903,12 @@ impl<'a> Ctx<'a> {
                 break;
             }
             if !transferred && !flag(&data, "original_promiscuous") {
-                self.host.call("net.link.setPromiscuous", json!([data["interface"], false]))?;
+                if let Err(err) = self.host.call("net.link.setPromiscuous", json!([data["interface"], false])) {
+                    // An interface that is gone holds nothing up.
+                    if !self.link_is_gone(&s(&data, "interface")) {
+                        return Err(err);
+                    }
+                }
             }
         }
         self.res_delete(L2_IDENTITY_RESOURCE, &key)?;
@@ -793,6 +923,41 @@ impl<'a> Ctx<'a> {
     }
 
     // -------------------------------------------------------- discovery
+
+    /// The provider may keep the session before this one still: it was not
+    /// there to hear of its end, or the network interface was gone. Where an
+    /// account has one session only, the login would wait for that one to time
+    /// out, or be refused.
+    fn close_session_left_open(&self, profile: &Value) {
+        let closed = (|| -> Result<()> {
+            let last = self.res_data("sessions", "last")?.unwrap_or(json!({}));
+            let Some(open) = session_left_open(&last).filter(|open| g(open, "profile_key") == g(profile, "profile_key")) else {
+                return Ok(());
+            };
+            let id = clamp_int(g(&open, "session_id"), 0.0, 65535.0, 0.0) as u64;
+            let ended_there = self.res_data("sessions", "peer_termination")?.is_some_and(|ended| {
+                num(&ended, "session_id") == id as f64 && num(&ended, "at_ms") >= js::number(js::or(g(&open, "established_at_ms"), &json!(0)))
+            });
+            if !ended_there {
+                // The provider knows it by the MAC address it was dialed with.
+                let mac = js::or(g(&open, "local_mac"), g(profile, "mac_address")).clone();
+                self.send_padt(&merge(profile, &json!({"mac_address": mac})), &mac_text(g(&open, "ac_mac"))?, id, 0.0)?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = closed {
+            self.info(&format!("pppoe PADT for the session before was not sent: {}", error_message(&err)));
+        }
+    }
+
+    /// For a record without a session that takes the place of the last one: the
+    /// next login has to know of it still.
+    pub(crate) fn take_left_open_along(&self, record: &mut Value) -> Result<()> {
+        if let Some(open) = self.res_data("sessions", "last")?.as_ref().and_then(session_left_open) {
+            record["left_open"] = open;
+        }
+        Ok(())
+    }
 
     fn discover(&self, profile: &Value) -> Result<Value> {
         let host_uniq = self.random_hex(4)?;
@@ -817,6 +982,7 @@ impl<'a> Ctx<'a> {
         if pado.code != CODE_PADO {
             bail!("expected PADO, got code 0x{}", hb(pado.code));
         }
+        self.close_session_left_open(profile);
         let service = s(profile, "service");
         let mut padr_tags = vec![
             tag_string(TAG_SERVICE_NAME, &if service.is_empty() { first_tag_text(&pado, TAG_SERVICE_NAME) } else { service }),
@@ -853,7 +1019,7 @@ impl<'a> Ctx<'a> {
         if flag(profile, "install_tunnel") {
             let installed = (|| -> Result<Value> {
                 if !session::lcp_ready_for_network_cp(&frames) {
-                    bail!("cannot install tunnel before LCP/auth is ready");
+                    bail!("{}", lease::session_failure(&merge(&frames, &json!({"session_id": pads.session_id}))));
                 }
                 self.install_tunnel(profile, &pads_frame, pads.session_id)
             })();
@@ -887,6 +1053,8 @@ impl<'a> Ctx<'a> {
             "lcp_magic": frames.get("lcp_magic"), "lcp_ack": frames.get("lcp_ack"), "lcp_ready": lcp_ready,
             "peer_lcp_ack_sent": frames.get("peer_lcp_ack_sent"), "peer_auth_method": frames.get("peer_auth_method"),
             "auth_sent": frames.get("auth_sent"), "auth_method": frames.get("auth_method"), "auth_ok": frames.get("auth_ok"),
+            "auth_failed": flag(&frames, "auth_failed"), "auth_message": js::or(g(&frames, "auth_message"), &json!("")),
+            "peer_terminated": flag(&frames, "peer_terminated"),
             "ipcp": frames.get("ipcp"), "ipv6cp": frames.get("ipv6cp"), "ipv6_ra": frames.get("ipv6_ra"), "dhcpv6_pd": frames.get("dhcpv6_pd"),
             "frames": frames.get("items"),
             "post_session_control_armed": !flag(profile, "send_padt") && num(profile, "post_session_control_ms") > 0.0,
@@ -953,7 +1121,7 @@ impl<'a> Ctx<'a> {
             Value::Null
         };
         let offloads = flag(profile, "prepare_offloads");
-        let request = json!({"local_gso": local_gso, "local_offloads": if offloads { self.tunnel_local_offloads() } else { Value::Null },
+        let request = json!({"local_gso": local_gso, "local_offloads": if offloads { self.tunnel_local_offloads(profile) } else { Value::Null },
             "pipeline_offloads": if offloads { self.tunnel_pipeline_offloads() } else { Value::Null }, "allow_unsafe_offloads": flag(profile, "allow_unsafe_offloads")});
         if request["local_gso"].is_null() && request["local_offloads"].is_null() && request["pipeline_offloads"].is_null() {
             return Value::Null;
@@ -961,12 +1129,48 @@ impl<'a> Ctx<'a> {
         request
     }
 
-    fn tunnel_local_offloads(&self) -> Value {
-        let mut features = json!({"sg": self.kfuncs, "tso": self.kfuncs, "gso": self.kfuncs});
+    fn tunnel_local_offloads(&self, profile: &Value) -> Value {
+        let wan = js::string(js::first(&[g(profile, "wan_interface"), g(profile, "interface"), &json!("")]));
+        let mut features = json!({"tx": self.boundary_keeps_checksums_open(&wan), "sg": self.kfuncs, "tso": self.kfuncs, "gso": self.kfuncs});
         if self.kfuncs {
             features["gro"] = json!(true);
         }
         features
+    }
+
+    /// Whether packets of the router itself and of its guests may pass the
+    /// boundary with a checksum that is still to be finished ("tx" on). The
+    /// module finishes it. Without the module the port of the line has to,
+    /// and one that offloads the checksums of plain IP packets only may not
+    /// find the packet behind the PPPoE header: only then the boundary
+    /// finishes them ("tx" off). It has a price: before Linux 6.11 a program
+    /// cannot send segmented UDP (QUIC, Hysteria2) through a device without
+    /// checksum offload and has to send packet by packet.
+    fn boundary_keeps_checksums_open(&self, wan: &str) -> bool {
+        self.kfuncs || self.port_takes_open_checksums(wan, 8)
+    }
+
+    /// `depth` is as deep as Linux stacks interfaces, and ends a loop of ones
+    /// that name each other. What cannot be read (an older host, an interface
+    /// that is gone) counts as fine.
+    fn port_takes_open_checksums(&self, name: &str, depth: u32) -> bool {
+        let Some(link) = (depth > 0 && !name.is_empty()).then(|| self.link_get(name).ok()).flatten() else {
+            return true;
+        };
+        match lower(g(&link, "kind")).as_str() {
+            // Of these and of a VLAN the kernel says that they take any packet,
+            // whatever the card below does.
+            "bridge" | "bond" | "team" => {
+                let links = self.host.call("net.link.list", json!([])).unwrap_or(Value::Null);
+                js::array(&links).iter().filter(|port| s(port, "master_name") == name).all(|port| self.port_takes_open_checksums(&s(port, "name"), depth - 1))
+            }
+            "vlan" | "macvlan" if !s(&link, "parent").is_empty() => self.port_takes_open_checksums(&s(&link, "parent"), depth - 1),
+            // Without any offload the kernel finishes the checksum there.
+            _ => match self.host.call("net.link.getOffloads", json!([name])) {
+                Ok(features) => !flag(&features, "tx") || !js::is_false(g(&features, "tx_generic")),
+                Err(_) => true,
+            },
+        }
     }
 
     fn tunnel_pipeline_offloads(&self) -> Value {
@@ -1024,6 +1228,9 @@ impl<'a> Ctx<'a> {
         if wan_dst_mac.is_empty() {
             bail!("the PADS source MAC is required to install the TC tunnel");
         }
+        // As it is sent to the boundary: preparing may switch the offloads of
+        // the port itself off.
+        let tx_offload = self.boundary_keeps_checksums_open(&s(profile, "wan_interface"));
         let preparation = self.prepare_tunnel_interfaces(profile, Some(&boundary))?;
         let hook_bindings = self.sync_tunnel_hook_bindings(profile, Some(&boundary))?;
         self.clear_tunnel_stats();
@@ -1036,7 +1243,8 @@ impl<'a> Ctx<'a> {
         let lcp_magic = normalize_lcp_magic_hex(g(profile, "lcp_magic"))?;
         let record = json!({
             "profile_key": profile["profile_key"], "object": "pppoe_tunnel", "map": "pppoe_tunnel_config", "value_hex": value,
-            "dataplane": self.dataplane(), "mode": boundary.mode, "local_interface": profile["local_interface"], "pipeline_interface": pipeline_name,
+            "dataplane": self.dataplane(), "boundary_tx_offload": tx_offload, "mode": boundary.mode,
+            "local_interface": profile["local_interface"], "pipeline_interface": pipeline_name,
             "wan_interface": profile["wan_interface"], "wan_link_mac": if truthy(&wan_link) { wan_link["mac"].clone() } else { json!("") },
             "local_dst_mac_explicit": truthy(g(profile, "local_dst_mac")),
             // Snapshot only non-secret preparation settings for this live
@@ -1124,12 +1332,14 @@ impl<'a> Ctx<'a> {
         if wan.is_empty() || pipeline.is_empty() {
             return Ok(json!({"status": "skipped", "reason": "no hook interfaces"}));
         }
+        // The hooks that take what this machine sends over the session put it
+        // on the physical port: device limits can then wait in the fq there.
         let apply = flag(profile, "apply_hook_bindings");
         self.res_set_apply("hook_bindings", "pppoe-ingress", &json!({"hook_id": "pppoe-ingress", "interfaces": [wan]}), true, apply)?;
-        self.res_set_apply("hook_bindings", "pppoe-egress", &json!({"hook_id": "pppoe-egress", "interfaces": if direct { json!([]) } else { json!([pipeline]) }}), !direct, apply)?;
+        self.res_set_apply("hook_bindings", "pppoe-egress", &json!({"hook_id": "pppoe-egress", "interfaces": if direct { json!([]) } else { json!([pipeline]) }, "output_interface": wan}), !direct, apply)?;
         if self.kfuncs {
             let interfaces = if direct { json!([pipeline]) } else { json!([]) };
-            self.res_set_apply("hook_bindings", "pppoe-local-egress", &json!({"hook_id": "pppoe-local-egress", "interfaces": interfaces}), direct, apply)?;
+            self.res_set_apply("hook_bindings", "pppoe-local-egress", &json!({"hook_id": "pppoe-local-egress", "interfaces": interfaces, "output_interface": wan}), direct, apply)?;
         }
         Ok(json!({"status": if apply { "applied" } else { "stored" }, "ingress": [wan], "egress": [pipeline], "applied": apply}))
     }
@@ -1166,7 +1376,7 @@ impl<'a> Ctx<'a> {
         }
         if flag(profile, "prepare_offloads") {
             if !delegated {
-                self.prepare_tunnel_offloads(profile, &mut result, &mut prepared_offloads, &local, "local", self.tunnel_local_offloads())?;
+                self.prepare_tunnel_offloads(profile, &mut result, &mut prepared_offloads, &local, "local", self.tunnel_local_offloads(profile))?;
                 self.prepare_tunnel_offloads(profile, &mut result, &mut prepared_offloads, &pipeline, "pipeline", self.tunnel_pipeline_offloads())?;
             }
             if flag(profile, "prepare_wan_offloads") {
@@ -1363,13 +1573,25 @@ impl<'a> Ctx<'a> {
         let changed = js::string(&next["value_hex"]) != decoded_hex;
         let dataplane = self.dataplane();
         let mode_changed = js::string(js::or(g(&data, "dataplane"), &json!("bpf"))) != dataplane;
+        let tx_offload = self.boundary_keeps_checksums_open(&s(&data, "wan_interface"));
+        let prepared = truthy(g(&data, "repair_preparation")) && truthy(g(&data, "profile_key"));
+        let mut runtime_profile = merge(js::or(g(&data, "repair_preparation"), &json!({})), &json!({"profile_key": data["profile_key"],
+            "interface": data.get("wan_interface"), "wan_interface": data.get("wan_interface"), "local_interface": data.get("local_interface"),
+            "pipeline_interface": data.get("pipeline_interface"), "mac_mode": "manual", "mac_address": next.get("wan_src_mac")}));
+        // The port of the line changed what it does with checksums, or an
+        // older version set the session up, which always left them open. The
+        // tunnel itself stays as it is, so a failure waits for the next check.
+        let mut resent = false;
+        if !changed && !mode_changed && prepared && !js::is_false(g(&data, "boundary_tx_offload")) != tx_offload {
+            match self.refresh_tunnel_preparation(&mut runtime_profile, &boundary, g(&next, "session_id")) {
+                Ok(_) => resent = true,
+                Err(err) => self.info(&format!("pppoe tunnel interface settings not renewed: {}", error_message(&err))),
+            }
+        }
         if changed || mode_changed {
-            if !truthy(g(&data, "repair_preparation")) || !truthy(g(&data, "profile_key")) {
+            if !prepared {
                 bail!("Legacy PPPoE tunnel endpoints changed; redial is required");
             }
-            let mut runtime_profile = merge(g(&data, "repair_preparation"), &json!({"profile_key": data["profile_key"], "interface": data.get("wan_interface"),
-                "wan_interface": data.get("wan_interface"), "local_interface": data.get("local_interface"), "pipeline_interface": data.get("pipeline_interface"),
-                "mac_mode": "manual", "mac_address": next.get("wan_src_mac")}));
             self.refresh_tunnel_preparation(&mut runtime_profile, &boundary, g(&next, "session_id"))?;
             let identity = self.resolve_l2_identity(&mut runtime_profile)?;
             if lower(g(&identity, "mac_address")) != lower(g(&next, "wan_src_mac")) {
@@ -1380,9 +1602,15 @@ impl<'a> Ctx<'a> {
         if current != js::string(&next["value_hex"]) {
             self.map_put("pppoe_tunnel_config", &u32lehex(0), &js::string(&next["value_hex"]))?;
         }
-        if changed || mode_changed {
+        if changed || mode_changed || resent {
             next["dataplane"] = json!(dataplane);
-            self.res_set_apply(TUNNEL_CONFIG_RESOURCE, TUNNEL_CONFIG_KEY, &next, true, false)?;
+            next["boundary_tx_offload"] = json!(tx_offload);
+            match self.res_set_apply(TUNNEL_CONFIG_RESOURCE, TUNNEL_CONFIG_KEY, &next, true, false) {
+                Err(err) if !changed && !mode_changed => self.info(&format!("pppoe tunnel config record not renewed: {}", error_message(&err))),
+                stored => {
+                    stored?;
+                }
+            }
         }
         Ok(())
     }
@@ -1483,6 +1711,18 @@ impl<'a> Ctx<'a> {
 
     // -------------------------------------------------------- WAN links
 
+    /// Records a session just dialed, and hangs up when that fails: the AC
+    /// would hold one that has no WAN.
+    fn record_dialed_session(&self, profile: &Value, session: Value) -> Result<Value> {
+        self.record_session(profile, session.clone()).map(|(_, session)| session).map_err(|err| {
+            let cleanup = self.cleanup_failed_redial_session(profile, &session);
+            if !cleanup.is_empty() {
+                self.info(&format!("PPPoE dial: {cleanup}"));
+            }
+            err
+        })
+    }
+
     /// Stores the session and publishes its WAN; returns (link, session).
     pub fn record_session(&self, profile: &Value, mut session: Value) -> Result<(Value, Value)> {
         if !session.is_object() {
@@ -1496,6 +1736,8 @@ impl<'a> Ctx<'a> {
             if !established.is_finite() || established <= 0.0 {
                 session["established_at_ms"] = js::num(now());
             }
+        } else {
+            self.take_left_open_along(&mut session)?;
         }
         self.res_set("sessions", "last", &session)?;
         if !truthy(g(&session, "session_id")) {
@@ -1503,7 +1745,7 @@ impl<'a> Ctx<'a> {
             if let Err(err) = self.mark_wan_link_down(profile, &session, &phase) {
                 self.info(&format!("PPPoE failed-session WAN cleanup deferred: {}", error_message(&err)));
             }
-            bail!("{}", lease::redial_session_failure(&session));
+            bail!("{}", lease::session_failure(&session));
         }
         let link = self.publish_wan_link(profile, &session)?;
         if !flag(profile, "wan_core_required") || wan_core_sync_succeeded(g(&link, "wan_core_sync")) {
@@ -1513,7 +1755,7 @@ impl<'a> Ctx<'a> {
         let sync = if truthy(g(&link, "wan_core_sync")) { link["wan_core_sync"].clone() } else { json!({"status": "missing"}) };
         let reason = js::string(js::first(&[g(&sync, "error"), g(&sync, "reason"), g(&sync, "status"), &json!("unknown error")]));
         let message = format!("required WAN core handoff failed: {reason}");
-        let failed = merge(&session, &json!({"phase": "handoff_error", "tunnel_installed": false, "handoff_error": message, "updated_at": iso_now()}));
+        let failed = merge(&session, &json!({"phase": "handoff_error", "lcp_ready": false, "tunnel_installed": false, "handoff_error": message, "updated_at": iso_now()}));
         self.res_set("sessions", "last", &failed)?;
         self.fail_close_wan_core_sync(profile, &link, &message)?;
         bail!("{message}")
@@ -1653,6 +1895,24 @@ impl<'a> Ctx<'a> {
         Ok(provider["service"].clone())
     }
 
+    /// There is one session at a time, and one record of it.
+    fn session_is_of_another_profile(&self, key: &str) -> Result<bool> {
+        let last = self.res_data("sessions", "last")?;
+        Ok(last.is_some_and(|last| token(js::first(&[g(&last, "profile_key"), g(&last, "wan_id"), &json!("default")])) != key))
+    }
+
+    /// A disconnect of a profile that does not have the session: what the
+    /// profile still holds goes, and the session of the other one stays.
+    fn release_profile(&self, profile: &Value) -> Result<()> {
+        let key = s(profile, "profile_key");
+        let tunnel = self.res_data(TUNNEL_CONFIG_RESOURCE, TUNNEL_CONFIG_KEY)?;
+        if tunnel.is_some_and(|tunnel| s(&tunnel, "profile_key") == key) {
+            self.clear_tunnel_config()?;
+        }
+        self.cleanup_l2_identity(&key, false)?;
+        self.mark_wan_link_down(profile, &Value::Null, "disconnected")
+    }
+
     pub fn disconnect_session(&self, profile: &Value, payload: &Value) -> Result<Value> {
         let data = self.res_data("sessions", "last")?.unwrap_or(json!({}));
         let session_id = clamp_int(js::or(g(payload, "session_id"), g(&data, "session_id")), 1.0, 65535.0, 0.0) as u64;
@@ -1662,6 +1922,7 @@ impl<'a> Ctx<'a> {
             for name in ["lcp_echo", "session_control", REDIAL_RETRY_TIMER, DHCPV6_LEASE_TIMER] {
                 self.timer_clear(name)?;
             }
+            self.res_delete("sessions", "keepalive")?;
             self.clear_tunnel_config()?;
             let cleanup = self.cleanup_l2_identity(&key, false)?;
             let done = merge(&data, &json!({"phase": "disconnected", "desired_state": "down", "lcp_ready": false, "padt_sent": false,
@@ -1670,11 +1931,14 @@ impl<'a> Ctx<'a> {
             self.mark_wan_link_down(profile, &done, "disconnected")?;
             return Ok(done);
         }
+        // Given up already, it does not answer: nor may this come to anybody.
+        let unheard = session_left_open(&data).is_some();
         let disconnecting = merge(&data, &json!({"phase": "disconnecting", "desired_state": "down", "lcp_ready": false, "redial_generation": "", "updated_at": iso_now()}));
         self.res_set("sessions", "last", &disconnecting)?;
         for name in ["lcp_echo", "session_control", REDIAL_RETRY_TIMER, DHCPV6_LEASE_TIMER] {
             self.timer_clear(name)?;
         }
+        self.res_delete("sessions", "keepalive")?;
         let started = now();
         let drain = num(profile, "disconnect_drain_ms");
         let mut control = session::new_control_window_result(drain);
@@ -1715,15 +1979,33 @@ impl<'a> Ctx<'a> {
         if !padt_error.is_empty() {
             disconnected["padt_error"] = json!(padt_error);
         }
+        if unheard {
+            disconnected["padt_unheard"] = json!(true);
+        }
         self.res_set("sessions", "last", &disconnected)?;
         self.mark_wan_link_down(profile, &disconnected, "disconnected")?;
         Ok(disconnected)
     }
 }
 
+/// The session that the provider may keep although it is over here, by the
+/// record of the last one: nobody told it, or it was not there to hear it.
+fn session_left_open(last: &Value) -> Option<Value> {
+    // One whose handoff failed was ended there and then.
+    let told = flag(last, "padt_sent") && !flag(last, "padt_unheard") || s(last, "phase") == "handoff_error";
+    if !truthy(g(last, "session_id")) || !truthy(g(last, "ac_mac")) || flag(last, "lcp_ready") || told {
+        return Some(g(last, "left_open").clone()).filter(truthy);
+    }
+    let mut open = json!({"profile_key": token(js::first(&[g(last, "profile_key"), g(last, "wan_id"), &json!("default")]))});
+    for field in ["session_id", "ac_mac", "local_mac", "established_at_ms"] {
+        open[field] = g(last, field).clone();
+    }
+    Some(open)
+}
+
 pub(crate) fn base_result(profile: &Value, phase: &str, extra: Value) -> Value {
     let out = json!({"phase": phase, "profile_key": profile.get("profile_key"), "interface": profile.get("interface"), "mac_mode": profile.get("mac_mode"),
-        "mac_address": js::or(g(profile, "mac_address"), &json!("")), "service": profile.get("service"), "auth": profile.get("auth"), "updated_at": iso_now()});
+        "mac_address": js::or(g(profile, "mac_address"), &json!("")), "username": profile.get("username"), "service": profile.get("service"), "auth": profile.get("auth"), "updated_at": iso_now()});
     merge(&out, &extra)
 }
 

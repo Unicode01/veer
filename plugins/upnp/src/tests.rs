@@ -392,6 +392,137 @@ fn mappings_never_point_at_the_router_itself() {
     TEST_BIND_OVERRIDES.with(|c| *c.borrow_mut() = None);
 }
 
+/// The service on 127.0.0.2, and the address it answers HTTP on.
+fn running(env: &TestEnv, settings: Value) -> (Harness<Upnp>, SocketAddr) {
+    TEST_BIND_OVERRIDES.with(|c| *c.borrow_mut() = Some((Some(0), Some(0))));
+    env.set_wan("default", json!({"usable": true, "local_interface": "veerwan0", "ipv4": "203.0.113.22"}));
+    env.set_link("br-lan", &["127.0.0.2/8"], true);
+    let mut all = json!({"enabled": true, "wan_id": "default", "lan_interfaces": ["br-lan"], "allowed_external_ports": ["1024-65535"]});
+    all.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
+    env.fake.put_record("settings", "default", all, true);
+    let mut h = env.harness();
+    h.reconcile().unwrap();
+    TEST_BIND_OVERRIDES.with(|c| *c.borrow_mut() = None);
+    let addr = env.fake.data("status", "default")["listeners"][0]["address"].as_str().unwrap().parse().unwrap();
+    (h, addr)
+}
+
+/// A connection from an address of the loopback network.
+fn connect_from(source: &str, addr: SocketAddr) -> TcpStream {
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    socket.bind(&SocketAddr::new(source.parse().unwrap(), 0).into()).unwrap();
+    socket.connect(&addr.into()).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    socket.into()
+}
+
+fn add_mapping(addr: SocketAddr, port: u16) -> String {
+    soap_call(
+        addr,
+        "AddPortMapping",
+        &format!("<NewRemoteHost></NewRemoteHost><NewExternalPort>{port}</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>{port}</NewInternalPort><NewInternalClient>127.0.0.1</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>x</NewPortMappingDescription><NewLeaseDuration>120</NewLeaseDuration>"),
+    )
+}
+
+#[test]
+fn web_pages_are_no_devices() {
+    let env = TestEnv::new();
+    let (mut h, addr) = running(&env, json!({}));
+    let ask = |headers: &str| http_exchange(addr, &format!("GET /rootDesc.xml HTTP/1.1\r\n{headers}\r\n"));
+    for headers in ["", "Host:\r\n", "Host: 127.0.0.2\r\n", "Host: 127.0.0.2:5000\r\n"] {
+        assert!(ask(headers).starts_with("HTTP/1.1 200 "), "{headers:?}");
+    }
+    for headers in ["Host: router.example\r\n", "Host: router.example:5000\r\n", "Host: 127.0.0.2\r\nOrigin: http://a.example\r\n", "Host: 127.0.0.2\r\nOrigin: null\r\n"] {
+        assert!(ask(headers).starts_with("HTTP/1.1 403 "), "{headers:?}");
+    }
+    h.deactivate().unwrap();
+}
+
+#[test]
+fn idle_connections_leave_room_for_other_devices() {
+    let env = TestEnv::new();
+    let (mut h, addr) = running(&env, json!({}));
+    let mut idle: Vec<Vec<TcpStream>> = Vec::new();
+    for device in 11..15 {
+        idle.push((0..8).map(|_| connect_from(&format!("127.0.0.{device}"), addr)).collect());
+    }
+    // No more than eight of one device.
+    let mut more = connect_from("127.0.0.11", addr);
+    assert!(!matches!(more.read(&mut [0; 16]), Ok(n) if n > 0));
+    // All places are taken, until one of them ends.
+    let mut waiting = connect_from("127.0.0.20", addr);
+    waiting.write_all(b"GET /rootDesc.xml HTTP/1.1\r\nHost: 127.0.0.2\r\n\r\n").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    drop(idle[0].pop());
+    let mut answer = String::new();
+    waiting.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+    h.deactivate().unwrap();
+}
+
+#[test]
+fn every_search_of_a_burst_is_read() {
+    let env = TestEnv::new();
+    let (mut h, _) = running(&env, json!({}));
+    let ssdp: SocketAddr = env.fake.data("status", "default")["ssdp_address"].as_str().unwrap().parse().unwrap();
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    for _ in 0..200 {
+        udp.send_to(b"M-SEARCH * HTTP/1.1\r\nMAN: \"ssdp:discover\"\r\nST: urn:nobody\r\n\r\n", ssdp).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while h.query("status", json!({}))["stats"]["ssdp_searches"] != 200 {
+        assert!(Instant::now() < deadline, "{}", h.query("status", json!({}))["stats"]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    h.deactivate().unwrap();
+}
+
+#[test]
+fn a_device_that_never_stops_asking_is_one_among_others() {
+    let env = TestEnv::new();
+    let (mut h, addr) = running(&env, json!({"max_mappings": 20}));
+    // Half of the table is the most that one address gets.
+    for port in 15000..15010 {
+        assert!(add_mapping(addr, port).contains("200 OK"), "{port}");
+    }
+    assert!(add_mapping(addr, 15010).contains("<errorCode>501</errorCode>"));
+    // Renewed without end, they wake the plugin a few times and not each time.
+    for _ in 0..5 {
+        for port in 15000..15010 {
+            assert!(add_mapping(addr, port).contains("200 OK"), "{port}");
+        }
+    }
+    let posts = env.fake.posts().len();
+    assert!((10..40).contains(&posts), "{posts} posts");
+    h.deactivate().unwrap();
+}
+
+#[test]
+fn the_last_of_many_changes_is_reported_too() {
+    use crate::server::{Reports, REPORT_BURST, REPORT_EVERY};
+    let start = Instant::now();
+    let mut reports = Reports::new(start);
+    assert!(!reports.take(start) && reports.wait(start).is_none(), "nothing changed");
+    for _ in 0..REPORT_BURST {
+        reports.due = true;
+        assert!(reports.take(start));
+    }
+    reports.due = true;
+    assert!(!reports.take(start));
+    assert_eq!(reports.wait(start), Some(REPORT_EVERY));
+    let later = start + REPORT_EVERY;
+    assert_eq!(reports.wait(later), Some(Duration::ZERO));
+    assert!(reports.take(later));
+    assert!(!reports.take(later) && reports.wait(later).is_none());
+    // A quiet hour gives back the burst, and no more than that.
+    let quiet = start + Duration::from_secs(3600);
+    let reported = (0..100).filter(|_| {
+        reports.due = true;
+        reports.take(quiet)
+    });
+    assert_eq!(reported.count(), REPORT_BURST as usize);
+}
+
 #[test]
 fn ports_the_router_itself_uses_on_the_wan_are_not_mapped() {
     let wan: Ipv4Addr = "203.0.113.20".parse().unwrap();
@@ -687,4 +818,44 @@ fn host_read_only_guards_raced_wake_and_updates_disabled_status() {
 
     h.deactivate().unwrap();
     TEST_BIND_OVERRIDES.with(|c| *c.borrow_mut() = None);
+}
+
+/// A client renews its own mapping every few minutes: that is no reason to
+/// store all the others again.
+#[test]
+fn a_renewal_stores_the_renewed_mapping_only() {
+    TEST_BIND_OVERRIDES.with(|c| *c.borrow_mut() = Some((Some(0), Some(0))));
+    CLOCK_SHIFT_MS.with(|c| c.set(0));
+    let env = TestEnv::new();
+    env.set_wan("default", json!({"usable": true, "local_interface": "veerwan0", "ipv4": "203.0.113.77"}));
+    env.set_link("br-lan", &["127.0.0.2/8"], true);
+    env.fake.put_record("settings", "default", json!({"enabled": true, "wan_id": "default", "lan_interfaces": ["br-lan"]}), true);
+    let mut h = env.harness();
+    h.reconcile().unwrap();
+    let addr: SocketAddr = env.fake.data("status", "default")["listeners"][0]["address"].as_str().unwrap().parse().unwrap();
+    let map = |h: &mut Harness<Upnp>, port: u16| {
+        let posts = env.fake.posts().len();
+        let answer = soap_call(
+            addr,
+            "AddPortMapping",
+            &format!("<NewRemoteHost></NewRemoteHost><NewExternalPort>{port}</NewExternalPort><NewProtocol>TCP</NewProtocol><NewInternalPort>{port}</NewInternalPort><NewInternalClient>127.0.0.1</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>game</NewPortMappingDescription><NewLeaseDuration>600</NewLeaseDuration>"),
+        );
+        assert!(answer.contains("200 OK"), "{answer}");
+        wait_for_post(&env.fake, posts + 1);
+        let post = env.fake.posts().last().unwrap().clone();
+        h.run(MsgKind::Wake, "onWake", json!({"payload": post})).unwrap();
+    };
+    for port in [15000, 15001, 15002] {
+        map(&mut h, port);
+    }
+    std::thread::sleep(Duration::from_millis(1_100));
+    env.fake.clear_calls();
+    map(&mut h, 15001);
+    let stored: Vec<Value> = env.fake.calls_to("resources.set").into_iter().filter(|args| args[0] == "mappings").map(|args| args[1].clone()).collect();
+    assert_eq!(stored, [json!("upnp_tcp_15001")]);
+    // The page still counts down.
+    let shown = h.query("status", json!({}));
+    let left: Vec<u64> = shown["mappings"].as_array().unwrap().iter().map(|mapping| mapping["remaining_seconds"].as_u64().unwrap()).collect();
+    assert_eq!(left.len(), 3);
+    assert!(left.iter().all(|seconds| (590..=600).contains(seconds)) && left.iter().any(|seconds| *seconds < 600), "{left:?}");
 }

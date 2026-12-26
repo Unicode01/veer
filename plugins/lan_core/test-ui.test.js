@@ -102,7 +102,9 @@ test('LAN UI maintains full zh-CN/en-US parity and guards startup, read-only, IC
   // VeerPluginHost null check must precede F.notify dereference.
   assert.ok(source.indexOf('if (!F)') < source.indexOf('const notify = F.notify;'));
   assert.match(source, /protocolICMP\.checked = true;/);
-  assert.match(source, /dhcpv4_cidr: firstV4/);
+  // DHCPv4 follows the addresses in the plugin, unless its network was chosen
+  // apart from them, which the page does not show.
+  assert.doesNotMatch(source, /dhcpv4_cidr:/);
   assert.match(source, /await F\.action\('teardown', \{ key: lanKey, lan_id: lanKey \}\)/);
   assert.doesNotMatch(source, /textNode\('span', \{ className: 'lan-effective-label' \}/);
 });

@@ -1,4 +1,5 @@
-//! `veer kfuncs dkms install|remove` (docs/KERNEL.md "内核升级后自动重编"):
+//! `veer kfuncs dkms install|remove` (docs/KERNEL.md
+//! "Rebuilding automatically after a kernel upgrade"):
 //! registers the module source embedded in this binary with DKMS, so a
 //! kernel install builds the module for the new kernel, and writes
 //! `<install dir>/kernel/dkms.json`, which turns on the daemon's build after

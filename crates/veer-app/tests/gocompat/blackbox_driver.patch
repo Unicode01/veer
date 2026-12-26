@@ -86,6 +86,43 @@
  		if _, err := os.Stat(filepath.Join(pluginDir, name)); err != nil {
  			t.Fatalf("firewall plugin directory %s is incomplete (build firewall.o with scripts/build-plugin-ebpf.sh): %v", pluginDir, err)
  		}
+--- a/internal/app/plugin_firewall_system_linux_test.go
++++ b/internal/app/plugin_firewall_system_linux_test.go
+@@ -1320,7 +1320,12 @@
+ 	if err := os.RemoveAll(filepath.Join(d.pluginsDir, "firewall")); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	d.api("POST", "/api/plugins/reload", nil)
++	// RIIR black-box driver (crates/veer-app/tests/gocompat/blackbox_driver.patch):
++	// plugins are reloaded on the host only (df52748; the API over TCP answers
++	// 403), so the reload goes through the CLI and api.sock next to the config.
++	if out, err := exec.Command(d.binary, "plugin", "reload", "--socket", filepath.Join(d.work, "api.sock")).CombinedOutput(); err != nil {
++		t.Fatalf("veer plugin reload: %v: %s", err, out)
++	}
+ 	d.waitPlugin("firewall", 15*time.Second, "removal", func(_ fwsPluginView, present bool) bool { return !present })
+ 	fwsWaitXDP(t, topo.WAN, false, 15*time.Second)
+ 	fwsExpect(t, topo.ClientNS, "removed", probes, open)
+@@ -1401,7 +1406,19 @@
+ 				d.fwPolicy("svc", []int{port}, fwsAllowed4+"/32")
+ 				code, out := d.fwActionRaw("apply")
+ 				t.Logf("apply with the broken object: HTTP %d: %.400s", code, out)
+-				view = d.waitPlugin("firewall", 30*time.Second, "a reported load failure", failed)
++				// RIIR black-box driver: since firewall 1.2.8 (f27066c) an apply
++				// that fails goes back to the rule set confirmed last, here none.
++				// The action names the load failure; with no interface bound the
++				// plugin has no runtime error after it, and nothing is pending.
++				if code < 400 || !strings.Contains(string(out), "load plugin firewall object") {
++					t.Fatalf("apply with the broken object does not name the load failure: HTTP %d: %s", code, out)
++				}
++				view = d.waitPlugin("firewall", 30*time.Second, "a runtime without the rules that failed", func(p fwsPluginView, present bool) bool {
++					return present && !failed(p, present)
++				})
++				if status := d.fwAction("status"); status["pending"] != nil || status["rollback_reason"] != "interrupted" {
++					t.Fatalf("the failed apply was not taken back: pending=%v rollback_reason=%v", status["pending"], status["rollback_reason"])
++				}
+ 			}
+ 			t.Logf("plugin after binding: %s", view)
+ 			if view.Runtime.Attached || view.Runtime.AttachmentCount != 0 {
 --- a/internal/app/plugin_vpn_linux_test.go
 +++ b/internal/app/plugin_vpn_linux_test.go
 @@ -883,7 +883,47 @@

@@ -20,7 +20,7 @@ fn desired(plugin_id: &str, object_id: &str, bindings: Vec<KernelPluginPacketMet
             packet_metadata: bindings,
             ..Default::default()
         }],
-        warnings: Vec::new(),
+        ..Default::default()
     }
 }
 

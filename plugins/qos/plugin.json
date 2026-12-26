@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "qos",
   "name": "QoS",
-  "version": "0.1.3",
+  "version": "0.2.3",
   "kind": "control",
   "stability": "lab",
   "description": "SQM: a cake shaper on each WAN line's upload and on each LAN bridge's download, so that a full line does not add latency.",
@@ -95,7 +95,8 @@
       "resources": [
         {
           "id": "settings",
-          "description": "Whether shaping is on, each WAN line's upload and download rate and line type, and each LAN's share of the download. One record, key default.",
+          "schema_version": 2,
+          "description": "Whether shaping is on, each WAN line's upload and download rate and line type, each LAN's share of the download, and whether packets over a device's rate limit wait instead of being dropped. One record, key default.",
           "methods": [
             "list",
             "get",
@@ -219,13 +220,16 @@
                   "minimum": 0,
                   "maximum": 100
                 }
+              },
+              "pace_limits": {
+                "type": "boolean"
               }
             }
           }
         },
         {
           "id": "status",
-          "description": "What is shaped: each interface's direction, line or LAN, rate, line type and state, and global warnings. Written by the plugin, key default.",
+          "description": "What is shaped or paced: each interface's direction, line or LAN, rate, line type and state, and global warnings. Written by the plugin, key default.",
           "methods": [
             "list",
             "get"
@@ -268,7 +272,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "b97cdeef66323644084d3e5152d79f4bbf8f0139b36c29ba4a380fb9d87d4b5f",
+        "sha256": "241f0b3f881d47ea8a31934a1844e7638113239d19b4be12b221b23c3f722a7c",
         "page": "qos",
         "page_title": "QoS",
         "resources": [

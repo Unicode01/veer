@@ -23,7 +23,7 @@ use veer_plugin::netconf::{arm_once, events, set_record_if_changed};
 use veer_plugin::{bail, export_plugin, json, Host, Message, Outcome, Plugin, Result, Value};
 
 use config::Settings;
-use plan::{Lan, LineView, Plan};
+use plan::{HostView, Lan, LineView, Plan, Port};
 
 const PLUGIN_ID: &str = "qos";
 const RECORD_KEY: &str = "default";
@@ -33,19 +33,29 @@ const EVENT_DELAY_MS: u64 = 250;
 /// Tries again while a shaper could not be set.
 const RETRY_TIMER: &str = "qos_retry";
 const RETRY_DELAY_MS: u64 = 30_000;
+/// The host's `net.qdisc` has fq.
+const FQ_FEATURE: &str = "control.net_qdisc.fq.v1";
+/// The host has cake's option `veer_nat`.
+const VEER_NAT_FEATURE: &str = "control.net_qdisc.veer_nat.v1";
 /// The most LAN Core status records read.
 const MAX_LANS: u64 = 64;
 
 pub struct Qos {
-    /// The settings in force enable shaping.
+    /// The settings in force enable shaping or pacing.
     active: bool,
     /// The interfaces the plan in force names.
     watched: BTreeSet<String>,
+    /// The LAN bridges (by ifindex) whose every port has fq: a port that
+    /// joins needs it too.
+    paced_bridges: BTreeSet<i64>,
+    /// The kernel did not take `veer_nat` (the host's error); settings
+    /// written again try it again.
+    veer_nat_refused: Option<String>,
 }
 
 impl Plugin for Qos {
     fn create(_host: &Host, _config: &Value) -> Result<Self> {
-        Ok(Qos { active: false, watched: BTreeSet::new() })
+        Ok(Qos { active: false, watched: BTreeSet::new(), paced_bridges: BTreeSet::new(), veer_nat_refused: None })
     }
 
     fn handle(&mut self, host: &Host, msg: &Message) -> Result<Outcome> {
@@ -57,6 +67,7 @@ impl Plugin for Qos {
             }
             "onResourceApply" => {
                 if js::text(g(g(ctx, "resource"), "id")) == "settings" {
+                    self.veer_nat_refused = None;
                     self.reconcile(host)?;
                 }
                 Ok(Outcome::Done)
@@ -93,6 +104,7 @@ impl Plugin for Qos {
                 let _ = host.timer_clear(RETRY_TIMER);
                 self.active = false;
                 self.watched.clear();
+                self.paced_bridges.clear();
                 // The host's lease cleanup removes them too; doing it here
                 // leaves nothing to it on an orderly stop.
                 let warnings = remove_owned(host, &BTreeSet::new());
@@ -222,16 +234,59 @@ fn read_lans(host: &Host) -> Vec<Lan> {
     lans
 }
 
-/// Whether the configured core engine order has the XDP engine.
-fn xdp_engine(host: &Host) -> bool {
-    host.call("plugin.host", json!([]))
-        .map(|info| js::array(g(&info, "kernel_engine_order")).iter().any(|engine| engine.as_str() == Some("xdp")))
-        .unwrap_or(false)
+/// What the plan needs of the host, and whether its `net.qdisc` has fq.
+fn host_view(host: &Host) -> (HostView, bool) {
+    let info = host.call("plugin.host", json!([])).unwrap_or(Value::Null);
+    let has = |list: &str, name: &str| js::array(g(&info, list)).iter().any(|item| item.as_str() == Some(name));
+    let view = HostView { xdp: has("kernel_engine_order", "xdp"), veer_nat: has("available_features", VEER_NAT_FEATURE).then_some(true) };
+    (view, has("available_features", FQ_FEATURE))
+}
+
+/// Every link, for the ports of a bridge and the parent of a VLAN.
+fn read_ports(host: &Host) -> Result<Vec<Port>> {
+    let listed = host.call("net.link.list", json!([]))?;
+    let items = if listed.is_array() { js::array(&listed) } else { js::array(g(&listed, "items")) };
+    Ok(items
+        .iter()
+        .map(|link| Port {
+            name: js::text(g(link, "name")),
+            ifindex: g(link, "ifindex").as_i64().unwrap_or_default(),
+            kind: js::text(g(link, "kind")),
+            parent: js::text(g(link, "parent")),
+            master: js::text(g(link, "master_name")),
+        })
+        .collect())
+}
+
+/// The interfaces uploads leave by: of every usable WAN Core line, and of
+/// the lines the settings give by interface.
+fn upload_interfaces(host: &Host, settings: &Settings) -> Vec<(String, String)> {
+    let records = provider(host, "wan.adapter")
+        .ok()
+        .and_then(|plugin| host.call("plugins.resources.list", json!([plugin, "status", {"limit": MAX_LANS}])).ok())
+        .unwrap_or(Value::Null);
+    let mut out: Vec<(String, String)> = js::array(&records)
+        .iter()
+        .filter(|record| !js::is_false(g(record, "enabled")) && js::is_true(g(g(record, "data"), "usable")))
+        .map(|record| (js::text(g(record, "key")), js::text(g(g(record, "data"), "real_interface"))))
+        .filter(|(_, interface)| !interface.is_empty())
+        .collect();
+    out.sort();
+    out.extend(settings.lines.iter().filter(|line| !line.interface.is_empty()).map(|line| (line.interface.clone(), line.interface.clone())));
+    out
+}
+
+/// Whether the root `item` shows already holds packets for later: an fq, or
+/// an mq with fq on every queue, whoever set it; the plugin's own only with
+/// the options it wants.
+fn paces(item: &Value) -> bool {
+    let kind = js::text(g(item, "kind"));
+    (kind == "fq" || (kind == "mq" && js::text(g(item, "leaf")) == "fq")) && (!js::is_true(g(item, "owned")) || plan::options_match(g(item, "options"), &plan::fq_options()))
 }
 
 /// What a refused replace means for the status.
 fn failure_state(message: &str) -> &'static str {
-    if message.contains("has no cake qdisc") {
+    if message.contains("has no cake qdisc") || message.contains("has no fq qdisc") || message.contains(FQ_FEATURE) {
         "unsupported"
     } else if message.contains("refusing to replace") || message.contains("is owned by plugin") {
         "conflict"
@@ -248,7 +303,7 @@ impl Qos {
             return true;
         }
         let name = js::text(js::or(g(payload, "name"), g(payload, "interface")));
-        self.watched.contains(&name)
+        self.watched.contains(&name) || g(payload, "master_index").as_i64().is_some_and(|master| self.paced_bridges.contains(&master))
     }
 
     /// One reconcile (DESIGN.md 3.3). Settings that cannot be used are an
@@ -261,9 +316,10 @@ impl Qos {
         } else {
             Settings::from_record(record.as_ref().map(|record| g(record, "data")).unwrap_or(&Value::Null))?
         };
-        if !settings.enabled {
+        if !settings.enabled && !settings.pace_limits {
             self.active = false;
             self.watched.clear();
+            self.paced_bridges.clear();
             host.timer_clear(EVENT_TIMER)?;
             let remove_warnings = remove_owned(host, &BTreeSet::new());
             if remove_warnings.is_empty() {
@@ -277,11 +333,20 @@ impl Qos {
         self.active = true;
         let current = list_qdiscs(host, false)?;
         let present: BTreeSet<String> = current.keys().cloned().collect();
+        // Without shaping the lines only say where uploads leave.
+        let pace = settings.pace_limits.then(|| upload_interfaces(host, &settings));
+        let enabled = settings.enabled;
+        let settings = if enabled { settings } else { Settings::default() };
         let views = line_views(host, &settings, &present);
-        let lans = if settings.lines.iter().any(|line| line.download_kbps > 0) { read_lans(host) } else { Vec::new() };
-        let Plan { shapers, mut entries, mut warnings, watched } = plan::build(&settings, &views, &lans, &present, xdp_engine(host));
+        let lans = if pace.is_some() || settings.lines.iter().any(|line| line.download_kbps > 0) { read_lans(host) } else { Vec::new() };
+        let (mut host_view, has_fq) = host_view(host);
+        if self.veer_nat_refused.is_some() {
+            host_view.veer_nat = host_view.veer_nat.map(|_| false);
+        }
+        let Plan { mut shapers, mut entries, mut warnings, mut watched } = plan::build(&settings, &views, &lans, &present, host_view);
         let mut refused = false;
-        for shaper in &shapers {
+        for index in 0..shapers.len() {
+            let shaper = &shapers[index];
             let item = current.get(&shaper.interface);
             let in_force = item.is_some_and(|item| {
                 js::is_true(g(item, "owned")) && js::text(g(item, "kind")) == "cake" && plan::options_match(g(item, "options"), &shaper.options)
@@ -289,16 +354,62 @@ impl Qos {
             if in_force {
                 continue;
             }
-            let request = json!([{"interface": shaper.interface, "kind": "cake", "options": shaper.options}]);
-            if let Err(err) = host.call("net.qdisc.replace", request) {
+            let replace = |shaper: &plan::Shaper| host.call("net.qdisc.replace", json!([{"interface": shaper.interface, "kind": "cake", "options": shaper.options}]));
+            let mut set = replace(shaper);
+            if let Err(err) = &set {
+                // Only the part that tells the devices apart failed: shape
+                // without it, here and on the other lines.
+                if err.to_string().contains("veer_nat") && shaper.options["veer_nat"] == true {
+                    self.veer_nat_refused = Some(err.to_string());
+                    host_view.veer_nat = Some(false);
+                    shapers = plan::build(&settings, &views, &lans, &present, host_view).shapers;
+                    set = replace(&shapers[index]);
+                }
+            }
+            if let Err(err) = set {
                 refused = true;
                 let message = err.to_string();
-                let entry = &mut entries[shaper.entry];
+                let entry = &mut entries[shapers[index].entry];
                 entry.state = failure_state(&message);
                 entry.message = message;
             }
         }
-        let keep: BTreeSet<String> = shapers.iter().map(|shaper| shaper.interface.clone()).collect();
+        if let Some(reason) = self.veer_nat_refused.as_ref().filter(|_| shapers.iter().any(|shaper| entries[shaper.entry].role == "upload")) {
+            warnings.push(plan::Warning { code: "upload_per_flow", message: reason.clone() });
+        }
+        let mut keep: BTreeSet<String> = shapers.iter().map(|shaper| shaper.interface.clone()).collect();
+        self.paced_bridges.clear();
+        let mut pacers = Vec::new();
+        if let Some(lines) = pace {
+            let ports = read_ports(host)?;
+            pacers = plan::pacers(&lines, &lans, &ports, &keep);
+            for row in &mut pacers {
+                watched.insert(row.interface.clone());
+                watched.extend(row.ports.iter().cloned());
+                if !row.lan.is_empty() {
+                    self.paced_bridges.extend(ports.iter().filter(|port| port.name == row.interface).map(|port| port.ifindex));
+                }
+                if row.state != "active" {
+                    continue;
+                }
+                for port in &row.ports {
+                    keep.insert(port.clone());
+                    if current.get(port).is_some_and(paces) {
+                        continue;
+                    }
+                    let set = if has_fq {
+                        host.call("net.qdisc.replace", json!([{"interface": port, "kind": "fq", "options": plan::fq_options()}])).map(|_| ())
+                    } else {
+                        Err(veer_plugin::Error::msg(format!("this Veer version cannot set fq ({FQ_FEATURE})")))
+                    };
+                    if let Err(err) = set {
+                        refused |= has_fq;
+                        row.message = err.to_string();
+                        row.state = failure_state(&row.message);
+                    }
+                }
+            }
+        }
         let removed_warnings = remove_owned_from(host, &current, &keep);
         if !removed_warnings.is_empty() {
             refused = true;
@@ -315,8 +426,8 @@ impl Qos {
             host.timer_clear(RETRY_TIMER)?;
         }
         let status = json!({
-            "enabled": true,
-            "interfaces": entries.iter().map(plan::Entry::to_json).collect::<Vec<_>>(),
+            "enabled": enabled,
+            "interfaces": entries.iter().map(plan::Entry::to_json).chain(pacers.iter().map(plan::Pacer::to_json)).collect::<Vec<_>>(),
             "warnings": warnings.iter().map(plan::Warning::to_json).collect::<Vec<_>>(),
         });
         set_record_if_changed(host, "status", RECORD_KEY, &status, true)
@@ -330,7 +441,7 @@ impl Qos {
 fn stats(host: &Host) -> Result<Value> {
     let items: Vec<Value> = list_qdiscs(host, true)?
         .into_values()
-        .filter(|item| js::is_true(g(item, "owned")))
+        .filter(|item| js::is_true(g(item, "owned")) && js::text(g(item, "kind")) == "cake")
         .map(|item| json!({"interface": item["interface"], "kind": item["kind"], "handle": item["handle"], "options": item["options"], "stats": item["stats"]}))
         .collect();
     Ok(json!({"status": host.resources_data("status", RECORD_KEY)?, "interfaces": items, "sampled_at_ms": js::now_ms()}))

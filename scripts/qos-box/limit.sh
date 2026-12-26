@@ -11,22 +11,28 @@
 #
 # The router is this namespace: a real daemon with "device_table": true and
 # lan_core (bridge and egress NAT, br-lan its parent interface). The WAN is
-# a plain veth, so the device limit is the only bottleneck.
+# a plain veth, so the device limit is the only bottleneck. QOS_WAN=pppoe
+# dials a PPPoE session over it instead (pppoe.sh; also staged: wan_core/
+# and pppoe_client/): with it "pace" checks that a session's uploads wait in
+# the fq of the physical port.
 #
 # usage: limit.sh
 # environment: QOS_VEER (the daemon), QOS_PLUGINS (a directory with
 # lan_core/: plugin.json, ui/ and lib/<triple>/), QOS_OUT (where logs are
-# kept), QOS_PARTS (list counters down up info block delete restart off;
-# default all, about 4 minutes), QOS_LIMIT_SECS (15): how long each limited
-# transfer runs.
+# kept), QOS_PARTS (list counters down up info block drops delete restart
+# pace paceplugin off; default all, about 8 minutes), QOS_LIMIT_SECS (15): how
+# long each limited transfer runs. pace and paceplugin need Linux 5.18 and
+# sch_fq, paceplugin also the qos plugin (qos/) and sch_cake.
 # Every check prints PASS or FAIL, informational lines INFO; the last line
 # is "RESULT pass=N fail=N".
 set -u
 D=$(cd "$(dirname "$0")" && pwd)
+. "$D/pppoe.sh"
+WAN=${QOS_WAN:-ipoe}
 VEER=${QOS_VEER:-$D/veer}
 PLUGINS=${QOS_PLUGINS:-$D/plugins}
 OUT=${QOS_OUT:-$D/out-limit}
-PARTS=${QOS_PARTS:-list counters down up info block delete restart off}
+PARTS=${QOS_PARTS:-list counters down up info block drops delete restart pace paceplugin off}
 SECS=${QOS_LIMIT_SECS:-15}
 W=${TMPDIR:-/dev/shm}/qoslimit
 PORT=18156
@@ -114,6 +120,7 @@ BG_PIDS=
 cleanup() {
 	[ -z "$VEER_PID" ] || { kill "$VEER_PID" 2>/dev/null; wait "$VEER_PID" 2>/dev/null; }
 	for p in $SRV_PIDS $BG_PIDS; do kill "$p" 2>/dev/null; done
+	pppoe_server_stop
 	echo "daemon log: $(wc -l <"$OUT/veer.log" 2>/dev/null) lines, panic lines: $(grep -ci panic "$OUT/veer.log" 2>/dev/null)"
 	grep -i 'panic' "$OUT/veer.log" 2>/dev/null | cut -c1-240 | head -5
 	grep -i 'device table' "$OUT/veer.log" 2>/dev/null | cut -c1-240 | tail -5
@@ -140,8 +147,19 @@ ip netns exec cl2 ip route add default via 192.168.1.1
 ip netns exec srv ip link set eth0 up
 ip netns exec srv ip addr add 203.0.113.1/24 dev eth0
 ip netns exec srv ip addr add 8.8.8.8/32 dev lo
-ip addr add 203.0.113.2/24 dev wan0
-ip route add default via 203.0.113.1
+EGRESS=wan0
+WANREF=
+NEED=lan_core
+if [ "$WAN" = pppoe ]; then
+	pppoe_needs || exit 1
+	EGRESS=veerl0
+	WANREF='"wan_ref": "rb",'
+	NEED="lan_core wan_core pppoe_client"
+	pppoe_server srv eth0 || exit 1
+else
+	ip addr add 203.0.113.2/24 dev wan0
+	ip route add default via 203.0.113.1
+fi
 sysctl -qw net.ipv4.ip_forward=1
 # Per-packet interface counters to compare the device counters with (the
 # counters part also turns segmentation offload off at the senders).
@@ -158,8 +176,10 @@ done
 echo "tools: $(iperf3 --version 2>&1 | head -1); kernel $(uname -r); A $A_MAC, B $B_MAC"
 
 # --- daemon and plugins ------------------------------------------------------
-[ -d "$PLUGINS/lan_core" ] || { echo "$PLUGINS/lan_core is not staged"; exit 1; }
-cp -R "$PLUGINS/lan_core" "$W/veer/plugins/"
+for p in $NEED; do
+	[ -d "$PLUGINS/$p" ] || { echo "$PLUGINS/$p is not staged"; exit 1; }
+	cp -R "$PLUGINS/$p" "$W/veer/plugins/"
+done
 write_config() { # device_table true|false
 	cat >"$W/veer/config.json" <<EOF
 {
@@ -199,7 +219,7 @@ wait_api() {
 lan_apply() { # prints the HTTP status
 	act lan_core apply_network "{
   \"lan_id\": \"q\", \"bridge\": \"br-lan\", \"ports\": [\"lan0\", \"lan1\"], \"addresses\": [\"192.168.1.1/24\"],
-  \"mtu\": 1500, \"wan_egress_interface\": \"wan0\", \"protocol\": \"tcp+udp+icmp\", \"auto_egress_nat\": true,
+  \"mtu\": 1500, $WANREF \"wan_egress_interface\": \"$EGRESS\", \"protocol\": \"tcp+udp+icmp\", \"auto_egress_nat\": true,
   \"dhcpv4_enabled\": false
 }"
 }
@@ -224,6 +244,7 @@ write_config true
 start_daemon
 wait_api
 check "the daemon has its kernel dataplane" "$(grep -c 'kernel dataplane unavailable' "$OUT/veer.log")" 0
+[ "$WAN" = ipoe ] || pppoe_dial
 plugin_state lan_core true
 sleep 1
 check "lan_core apply_network" "$(lan_apply)" 200
@@ -397,6 +418,43 @@ if has block; then
 	between "the block counted drops" "$dropped" 1 1000000000
 fi
 
+if has drops; then
+	echo "--- drops: veer drops says why packets are dropped (docs/KERNEL.md)"
+	watch() { # name command...: the report of 4 s in which the command runs
+		w_name=$1
+		shift
+		"$VEER" drops --socket "$W/veer/api.sock" --seconds 4 --json >"$OUT/drops-$w_name.json" 2>"$OUT/drops-$w_name.err" &
+		w_pid=$!
+		sleep 0.7
+		"$@" >"$OUT/drops-$w_name.txt" 2>&1
+		wait $w_pid || bad "veer drops ($w_name): $(cut -c1-200 "$OUT/drops-$w_name.err")"
+	}
+	lines() { # name condition over e: the packets of the matching lines
+		py "sum(e['packets'] for e in d['entries'] if $2)" <"$OUT/drops-$1.json"
+	}
+	why() { # the reason a kernel that gives reasons would name
+		if [ "$(py "d['has_reasons']" <"$OUT/drops-$1.json")" = True ]; then echo "e['reason'] == '$2'"; else echo True; fi
+	}
+	check "PUT blocked" "$(policy "$A_MAC" '{"blocked":true}')" 200
+	# Without -w: with it ping counts replies, not requests.
+	watch blocked ip netns exec cli ping -c 10 -i 0.1 -W 1 8.8.8.8
+	check "a blocked device's packets, where they came in" "$(lines blocked "$(why blocked TC_INGRESS) and e['interface'] == 'lan0' and e['transport'] == 'ICMP' and e['example']['source'] == '$A_IP' and e['example']['destination'] == '8.8.8.8'")" 10
+	check "PUT upload_kbps 10000" "$(policy "$A_MAC" '{"upload_kbps":10000}')" 200
+	watch limited ip netns exec cli iperf3 -c 8.8.8.8 -p 5201 -t 2 -u -b 40M
+	between "packets over a device's limit" "$(lines limited "$(why limited TC_INGRESS) and e['interface'] == 'lan0' and e['example']['source'] == '$A_IP'")" 200 1000000
+	check "DELETE" "$(unpolicy "$A_MAC")" 200
+	watch closed ip netns exec cli bash -c 'for i in 1 2 3 4 5; do echo x >/dev/udp/192.168.1.1/7009; sleep 0.1; done'
+	check "packets to a closed port" "$(lines closed "$(why closed NO_SOCKET) and e['example']['destination_port'] == 7009")" 5
+	watch download ip netns exec cli iperf3 -c 8.8.8.8 -p 5201 -t 2 -R -J
+	received=$(py "d['end']['sum_received']['bytes'] // 1500" <"$OUT/drops-download.txt")
+	echo "  a download of $received packets of 1500 bytes; report: $(py "{k: d[k] for k in ('packets', 'handed_over', 'other_namespaces', 'not_recorded')}" <"$OUT/drops-download.json")"
+	check "a download is no drop: packets of large lines on the WAN" "$(lines download "e['interface'] in ('wan0', 'veerl0', 'veerp0') and e['bytes'] > 100000")" 0
+	if [ "$WAN" = pppoe ] && [ -d /sys/module/veer_kfuncs ]; then
+		between "the packets the kernel module took over are counted apart" "$(py "d['handed_over']" <"$OUT/drops-download.json")" 100 100000000
+	fi
+	check "no program stays loaded" "$(bpftool prog show 2>/dev/null | grep -c veer_drop_watch)" 0
+fi
+
 if has delete; then
 	echo "--- delete: a limit taken away"
 	check "PUT download_kbps 10000" "$(policy "$A_MAC" '{"download_kbps":10000}')" 200
@@ -445,6 +503,131 @@ if has restart; then
 	between "the limit holds after the restart (kbit/s)" "$g" 8500 10500
 	check "A keeps its index" "$(stored_index "$A_MAC")" "$idx0"
 	check "DELETE after the restart" "$(unpolicy "$A_MAC")" 200
+fi
+
+# Which directions wait: available/upload/download of GET /api/devices.
+pacing() { api GET /api/devices | py "'%s/%s/%s' % (d['pacing']['available'], d['pacing']['upload'], d['pacing']['download'])"; }
+wait_pacing() { # want: waits up to 5 s for GET /api/devices to report it
+	i=0
+	until [ "$(pacing)" = "$1" ] || [ $i -ge 50 ]; do
+		i=$((i + 1))
+		sleep 0.1
+	done
+	pacing
+}
+# A limited run of A (4 flows) next to B's fixed rate, with A pinging the
+# server meanwhile. Sets P_A, P_B (kbit/s), P_RTT (median, tenths of a
+# ms), P_RTT90 (90th percentile), P_RETR (the retransmits of A's
+# senders) and P_DROP (A's dropped packets in that direction).
+pace_run() { # up|down name
+	pr_drop0=$(dev "$A_MAC" "${1}load_dropped")
+	ip netns exec cli ping -i 0.2 -w $((SECS - 2)) 8.8.8.8 >"$OUT/$2.ping.txt" 2>&1 &
+	pr_ping=$!
+	BG_PIDS=$pr_ping
+	limited_pair "$1" "$2"
+	wait $pr_ping
+	BG_PIDS=
+	P_A=$L_A
+	P_B=$L_B
+	pr_rtt=$(python3 - "$OUT/$2.ping.txt" <<'PY'
+import re, sys
+rtt = sorted(float(m.group(1)) for m in re.finditer(r"time=([0-9.]+) ms", open(sys.argv[1]).read()))
+print("%d %d %d" % (round(rtt[len(rtt) // 2] * 10), round(rtt[len(rtt) * 9 // 10] * 10), len(rtt)) if rtt else "x x 0")
+PY
+)
+	P_RTT=${pr_rtt%% *}
+	pr_rest=${pr_rtt#* }
+	P_RTT90=${pr_rest%% *}
+	pr_n=${pr_rest#* }
+	P_RETR=$(py "d['end']['sum_sent'].get('retransmits', 'x')" <"$OUT/$2-a.iperf.json")
+	P_DROP=$(($(dev "$A_MAC" "${1}load_dropped") - pr_drop0))
+	echo "  $2: ping median $P_RTT, p90 $P_RTT90 (tenths of a ms, $pr_n replies); A's senders retransmitted $P_RETR, A dropped $P_DROP"
+}
+
+if has pace; then
+	echo "--- pace: with fq on the interfaces, traffic over a limit waits instead of being dropped (docs/DEVICES.md 3.6)"
+	check "pacing is available (Linux 5.18 and later)" "$(api GET /api/devices | py "d['pacing']['available']")" True
+	check "no fq anywhere: nothing is paced" "$(pacing)" True/False/False
+	check "PUT download_kbps 10000 and upload_kbps 10000" "$(policy "$A_MAC" '{"download_kbps":10000,"upload_kbps":10000}')" 200
+	pace_run down pace-drop-down
+	drop_retr=$P_RETR
+	drop_drop=$P_DROP
+	drop_b=$P_B
+	info "download, dropped over the limit: A $P_A kbit/s, ping median $P_RTT p90 $P_RTT90 (x0.1 ms), retransmits $P_RETR, drops $P_DROP"
+	pace_run up pace-drop-up
+	drop_retr_up=$P_RETR
+	drop_drop_up=$P_DROP
+	drop_b_up=$P_B
+	info "upload, dropped over the limit: A $P_A kbit/s, ping median $P_RTT p90 $P_RTT90 (x0.1 ms), retransmits $P_RETR, drops $P_DROP"
+	for qdev in lan0 lan1 wan0; do tc qdisc replace dev $qdev root fq || bad "tc qdisc replace dev $qdev root fq"; done
+	check "fq on the bridge's ports and on wan0: both directions are paced" "$(wait_pacing True/True/True)" True/True/True
+	check "the daemon logged it" "$(grep -c 'over a rate limit is paced on upload, paced on download' "$OUT/veer.log")" 1
+	pace_run down pace-down
+	between "paced: A downloads at 9.0..10.5 Mbit/s (kbit/s)" "$P_A" 9000 10500
+	between "paced: B is not affected (kbit/s, within 15% of $drop_b)" "$P_B" $((drop_b * 85 / 100)) $((drop_b * 115 / 100))
+	between "paced: the download's senders retransmit at most a fifth as often as when dropped ($drop_retr)" "$P_RETR" 0 $((drop_retr / 5))
+	between "paced: A's pings wait at most the horizon, 50 ms, and a little (median, x0.1 ms)" "$P_RTT" 0 600
+	info "download, paced: A $P_A kbit/s, ping median $P_RTT p90 $P_RTT90 (x0.1 ms), retransmits $P_RETR (dropped: $drop_retr), drops $P_DROP (dropped: $drop_drop)"
+	pace_run up pace-up
+	between "paced: A uploads at 9.0..10.5 Mbit/s (kbit/s)" "$P_A" 9000 10500
+	between "paced: B is not affected (kbit/s, within 15% of $drop_b_up)" "$P_B" $((drop_b_up * 85 / 100)) $((drop_b_up * 115 / 100))
+	between "paced: the upload's senders retransmit at most a fifth as often as when dropped ($drop_retr_up)" "$P_RETR" 0 $((drop_retr_up / 5))
+	info "upload, paced: A $P_A kbit/s, ping median $P_RTT p90 $P_RTT90 (x0.1 ms), retransmits $P_RETR (dropped: $drop_retr_up), drops $P_DROP (dropped: $drop_drop_up)"
+	policy "$A_MAC" '{"download_kbps":1000}' >/dev/null
+	g=$(transfer cli 5201 down "$SECS" "-P 4" pace-1000)
+	info "paced download limit 1000 kbit/s: A got $g kbit/s ($g per mille), retransmits $(py "d['end']['sum_sent'].get('retransmits', 'x')" <"$OUT/pace-1000.iperf.json")"
+	tc qdisc del dev lan0 root
+	check "fq gone from one port of the bridge: downloads are dropped again" "$(wait_pacing True/True/False)" True/True/False
+	policy "$A_MAC" '{"download_kbps":10000}' >/dev/null
+	g=$(transfer cli 5201 down 8 "-P 4" pace-dropped-again)
+	between "dropped again: the limit holds (kbit/s)" "$g" 8500 10800
+	for qdev in lan1 wan0; do tc qdisc del dev $qdev root; done
+	check "fq gone: nothing is paced" "$(wait_pacing True/False/False)" True/False/False
+	check "DELETE" "$(unpolicy "$A_MAC")" 200
+fi
+
+if has paceplugin; then
+	echo "--- paceplugin: the qos plugin sets the queues (its design, section 6)"
+	cp -R "$PLUGINS/qos" "$W/veer/plugins/" || exit 1
+	stop_daemon
+	start_daemon
+	wait_api
+	wait_path
+	plugin_state qos true
+	qos_settings() { # the record's data: prints the HTTP status
+		api PUT /api/plugins/qos/resources/settings/default "{\"data\":$1,\"enabled\":true}" >/dev/null
+		[ "$(cat "$W/code")" = 200 ] || api POST /api/plugins/qos/resources/settings "{\"key\":\"default\",\"data\":$1,\"enabled\":true}" >/dev/null
+		cat "$W/code"
+	}
+	# WAN Core names the PPPoE line's port; without it the settings do.
+	lines='{"interface":"wan0","upload_kbps":0,"download_kbps":0}'
+	[ "$WAN" != pppoe ] || lines=
+	roots() { for q in wan0 lan0 lan1 br-lan; do printf '%s=%s ' $q "$(tc qdisc show dev $q root | awk '{print $2; exit}')"; done; }
+	check "nothing is paced before" "$(wait_pacing True/False/False)" True/False/False
+	check "settings: queue packets over a limit" "$(qos_settings "{\"pace_limits\":true,\"lines\":[$lines]}")" 201
+	check "both directions are paced" "$(wait_pacing True/True/True)" True/True/True
+	check "fq on the ports" "$(roots)" "wan0=fq lan0=fq lan1=fq br-lan=noqueue "
+	check "with room for 50 ms of one connection, and 16 bits to tell forwarded ones apart" "$(tc qdisc show dev wan0 root | grep -c 'flow_limit 1000p.*orphan_mask 65535')" 1
+	check "PUT download_kbps 10000 and upload_kbps 10000" "$(policy "$A_MAC" '{"download_kbps":10000,"upload_kbps":10000}')" 200
+	pace_run down plugin-down
+	between "paced: A downloads at 9.0..10.5 Mbit/s (kbit/s)" "$P_A" 9000 10500
+	between "paced: hardly any retransmits" "$P_RETR" 0 800
+	pace_run up plugin-up
+	between "paced: A uploads at 9.0..10.5 Mbit/s (kbit/s)" "$P_A" 9000 10500
+	between "paced: hardly any retransmits" "$P_RETR" 0 800
+	# With the line shaped too: cake on wan0 drops, the bridge's ports pace.
+	shaped='{"interface":"wan0","upload_kbps":200000,"download_kbps":300000}'
+	[ "$WAN" != pppoe ] || shaped='{"wan":"rb","upload_kbps":200000,"download_kbps":300000}'
+	check "settings: the line is shaped as well" "$(qos_settings "{\"enabled\":true,\"pace_limits\":true,\"lines\":[$shaped]}")" 200
+	check "only downloads are paced" "$(wait_pacing True/False/True)" True/False/True
+	check "cake where the line and the LAN are shaped, fq on the ports" "$(roots)" "wan0=cake lan0=fq lan1=fq br-lan=cake "
+	pace_run down plugin-shaped-down
+	between "paced behind the download shaper: A downloads at 9.0..10.5 Mbit/s (kbit/s)" "$P_A" 9000 10500
+	between "paced behind the download shaper: hardly any retransmits" "$P_RETR" 0 800
+	check "settings off" "$(qos_settings '{}')" 200
+	check "nothing is paced" "$(wait_pacing True/False/False)" True/False/False
+	check "the queues are the kernel's again" "$(roots)" "wan0=noqueue lan0=noqueue lan1=noqueue br-lan=noqueue "
+	check "DELETE" "$(unpolicy "$A_MAC")" 200
 fi
 
 if has off; then

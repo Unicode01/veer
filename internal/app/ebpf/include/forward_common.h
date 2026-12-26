@@ -12,6 +12,39 @@
 #define FORWARD_TCP_CLOSE_UPDATE 1
 #define FORWARD_TCP_CLOSE_DELETE 2
 
+/*
+ * Flow records and NAT reservations that failed because the kernel had no
+ * memory for the element (-ENOMEM) count in diag_v4's map_alloc_fail. Only
+ * maps without preallocated elements (BPF_F_NO_PREALLOC) allocate on an
+ * update, an update of an existing entry included; a full map fails with
+ * -E2BIG instead and is not counted. A NAT reservation counts once, when it
+ * fails as a whole, by the error of the last port it probed: a branch on
+ * every probe would have the verifier walk the code after it once more for
+ * each. The counter lives in diag_v4 because the programs already use that
+ * map: a program may use at most 64 maps, and the largest ones are at 63.
+ * FORWARD_DIAG_V4() is the including file's diag lookup.
+ */
+#define FORWARD_ENOMEM 12
+
+static __always_inline void count_map_alloc_fail(long err)
+{
+	if (err == -FORWARD_ENOMEM) {
+		struct kernel_diag_value_v4 *diag = FORWARD_DIAG_V4();
+
+		if (diag)
+			diag->map_alloc_fail += 1;
+	}
+}
+
+/* Updates a flow record, counting an update without memory. */
+static __always_inline long update_flow_entry(void *map, const void *key, const void *value, __u64 flags)
+{
+	long ret = bpf_map_update_elem(map, key, value, flags);
+
+	count_map_alloc_fail(ret);
+	return ret;
+}
+
 static __always_inline __u64 new_flow_session_id(void)
 {
 	__u64 session_id = ((__u64)bpf_get_prandom_u32() << 32) | (__u64)bpf_get_prandom_u32();
@@ -227,6 +260,24 @@ static __always_inline int tcp_flow_close_complete(__u16 flow_flags, __u8 proto,
 			(FORWARD_FLOW_FLAG_FRONT_CLOSING | FORWARD_FLOW_FLAG_REPLY_CLOSING);
 }
 
+/*
+ * The flags the first packet of a flow's reply direction sets. A SYN-ACK
+ * leaves the flow half-open until the client's next packet: whoever sent
+ * SYNs from addresses that are not its own never sends one, and user space
+ * removes such a flow after a minute instead of keeping it as an established
+ * connection for up to a day.
+ */
+static __always_inline __u16 tcp_reply_seen_flags(__u8 tcp_flags)
+{
+	return FORWARD_FLOW_FLAG_REPLY_SEEN | ((tcp_flags & FORWARD_TCP_FLAG_SYN) != 0 ? FORWARD_FLOW_FLAG_HALF_OPEN : 0);
+}
+
+/* Whether a packet from the client answers the SYN-ACK of a half-open flow. */
+static __always_inline int tcp_flow_answered(__u16 flow_flags, __u8 tcp_flags)
+{
+	return (flow_flags & FORWARD_FLOW_FLAG_HALF_OPEN) != 0 && (tcp_flags & FORWARD_TCP_FLAG_ACK) != 0;
+}
+
 static __always_inline void mark_tcp_flow_closing_v4(struct flow_value_v4 *flow, __u16 direction, __u64 now)
 {
 	__u16 old_flags;
@@ -235,6 +286,9 @@ static __always_inline void mark_tcp_flow_closing_v4(struct flow_value_v4 *flow,
 		return;
 	old_flags = flow->flags;
 	flow->flags |= direction;
+	/* The client's FIN answers the SYN-ACK. */
+	if (direction == FORWARD_FLOW_FLAG_FRONT_CLOSING)
+		flow->flags &= ~FORWARD_FLOW_FLAG_HALF_OPEN;
 	if ((old_flags & direction) == 0 &&
 		(flow->front_close_seen_ns == 0 ||
 		 (flow->flags & (FORWARD_FLOW_FLAG_FRONT_CLOSING | FORWARD_FLOW_FLAG_REPLY_CLOSING)) ==
@@ -251,6 +305,9 @@ static __always_inline void mark_tcp_flow_closing_v6(struct flow_value_v6 *flow,
 		return;
 	old_flags = flow->flags;
 	flow->flags |= direction;
+	/* The client's FIN answers the SYN-ACK. */
+	if (direction == FORWARD_FLOW_FLAG_FRONT_CLOSING)
+		flow->flags &= ~FORWARD_FLOW_FLAG_HALF_OPEN;
 	if ((old_flags & direction) == 0 &&
 		(flow->front_close_seen_ns == 0 ||
 		 (flow->flags & (FORWARD_FLOW_FLAG_FRONT_CLOSING | FORWARD_FLOW_FLAG_REPLY_CLOSING)) ==
@@ -268,8 +325,69 @@ static __always_inline int update_tcp_flow_pair_close_v4(struct flow_value_v4 *f
 		mark_tcp_flow_closing_v4(reply, direction, now);
 		return FORWARD_TCP_CLOSE_UPDATE;
 	}
+	if (direction == FORWARD_FLOW_FLAG_FRONT_CLOSING && tcp_flow_answered(front->flags | reply->flags, tcp_flags)) {
+		front->flags &= ~FORWARD_FLOW_FLAG_HALF_OPEN;
+		reply->flags &= ~FORWARD_FLOW_FLAG_HALF_OPEN;
+		front->last_seen_ns = now;
+		reply->last_seen_ns = now;
+		return FORWARD_TCP_CLOSE_UPDATE;
+	}
 	if (reply && tcp_flow_close_complete(reply->flags, proto, tcp_flags))
 		return FORWARD_TCP_CLOSE_DELETE;
+	return FORWARD_TCP_CLOSE_NONE;
+}
+
+/*
+ * A reset ends nothing by itself where its sender is not known to be the peer:
+ * nobody here checks sequence numbers, the end hosts do, and go on after a
+ * forged one. The pair is half-open again: the client's next packet makes it
+ * whole, and without one user space removes it after a minute. A second reset
+ * does not start that minute over. Returns whether the pair changed.
+ */
+static __always_inline int mark_tcp_flow_reset_v4(struct flow_value_v4 *front, struct flow_value_v4 *reply, __u64 now)
+{
+	if ((reply->flags & FORWARD_FLOW_FLAG_HALF_OPEN) != 0)
+		return 0;
+	front->flags |= FORWARD_FLOW_FLAG_HALF_OPEN;
+	reply->flags |= FORWARD_FLOW_FLAG_HALF_OPEN;
+	front->last_seen_ns = now;
+	reply->last_seen_ns = now;
+	return 1;
+}
+
+/*
+ * update_tcp_flow_pair_close_v4 for a client's packet of a full-cone mapping,
+ * which all connections of the client's port share, to whatever server. The
+ * end of one of them must not take it from the others, so no packet deletes
+ * it: user space does, a minute after the last one. A new connection, or data
+ * in one, shows that the mapping is in use again and clears the closing marks.
+ */
+static __always_inline int update_full_cone_close_v4(struct flow_value_v4 *front, struct flow_value_v4 *reply, const struct packet_ctx *ctx, __u64 now)
+{
+	const __u16 closing = FORWARD_FLOW_FLAG_FRONT_CLOSING | FORWARD_FLOW_FLAG_REPLY_CLOSING;
+
+	if (tcp_packet_is_rst(ctx->proto, ctx->tcp_flags)) {
+		if ((reply->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0)
+			return FORWARD_TCP_CLOSE_DELETE;
+		return mark_tcp_flow_reset_v4(front, reply, now) ? FORWARD_TCP_CLOSE_UPDATE : FORWARD_TCP_CLOSE_NONE;
+	}
+	if (((front->flags | reply->flags) & closing) != 0 && (ctx->tcp_flags & FORWARD_TCP_FLAG_FIN) == 0 &&
+		((ctx->tcp_flags & FORWARD_TCP_FLAG_SYN) != 0 || ctx->tot_len > sizeof(struct iphdr) + ctx->l4_hdr_len)) {
+		front->flags &= ~closing;
+		reply->flags &= ~closing;
+		front->front_close_seen_ns = 0;
+		reply->front_close_seen_ns = 0;
+		/* The server has to answer a SYN before the mapping counts as open. */
+		if ((ctx->tcp_flags & FORWARD_TCP_FLAG_SYN) != 0) {
+			front->flags |= FORWARD_FLOW_FLAG_HALF_OPEN;
+			reply->flags |= FORWARD_FLOW_FLAG_HALF_OPEN;
+		}
+		front->last_seen_ns = now;
+		reply->last_seen_ns = now;
+		return FORWARD_TCP_CLOSE_UPDATE;
+	}
+	if (update_tcp_flow_pair_close_v4(front, reply, ctx->proto, ctx->tcp_flags, FORWARD_FLOW_FLAG_FRONT_CLOSING, now) == FORWARD_TCP_CLOSE_UPDATE)
+		return FORWARD_TCP_CLOSE_UPDATE;
 	return FORWARD_TCP_CLOSE_NONE;
 }
 
@@ -280,6 +398,13 @@ static __always_inline int update_tcp_flow_pair_close_v6(struct flow_value_v6 *f
 	if (tcp_packet_has_fin(proto, tcp_flags)) {
 		mark_tcp_flow_closing_v6(front, direction, now);
 		mark_tcp_flow_closing_v6(reply, direction, now);
+		return FORWARD_TCP_CLOSE_UPDATE;
+	}
+	if (direction == FORWARD_FLOW_FLAG_FRONT_CLOSING && tcp_flow_answered(front->flags | reply->flags, tcp_flags)) {
+		front->flags &= ~FORWARD_FLOW_FLAG_HALF_OPEN;
+		reply->flags &= ~FORWARD_FLOW_FLAG_HALF_OPEN;
+		front->last_seen_ns = now;
+		reply->last_seen_ns = now;
 		return FORWARD_TCP_CLOSE_UPDATE;
 	}
 	if (reply && tcp_flow_close_complete(reply->flags, proto, tcp_flags))
@@ -672,10 +797,14 @@ static __always_inline void build_nat_peer_key_from_reply_v6(const struct flow_k
  * unless the port is still shared. Only these BPF_NOEXIST inserts order
  * mappings against each other: the objects are built for BPF v1, which 5.10
  * requires, and has no compare-and-swap.
+ *
+ * Returns 0, or the error of the insert that failed (-1 when the port is
+ * not to be shared).
  */
 static __always_inline int try_reserve_nat_peer(__u32 candidate, struct nat_peer_key_v4 *peer_key, const struct nat_peer_value *peer_value, const struct nat_port_value_v4 *shared, int old_bank)
 {
 	struct nat_port_value_v4 *port_class;
+	int err;
 
 	peer_key->port.nat_port = (__u16)candidate;
 	port_class = lookup_nat_port_v4_in_bank(FORWARD_NAT_BANK_ACTIVE, &peer_key->port);
@@ -685,19 +814,21 @@ static __always_inline int try_reserve_nat_peer(__u32 candidate, struct nat_peer
 			if (port_class && port_class->mode != FORWARD_NAT_PORT_SHARED)
 				return -1;
 		}
-		if (bpf_map_update_elem(&nat_ports_v4, &peer_key->port, shared, BPF_NOEXIST) < 0) {
+		err = bpf_map_update_elem(&nat_ports_v4, &peer_key->port, shared, BPF_NOEXIST);
+		if (err < 0) {
 			/* Another mapping inserted the class first; it may be shared. */
 			port_class = lookup_nat_port_v4_in_bank(FORWARD_NAT_BANK_ACTIVE, &peer_key->port);
 			if (!port_class || port_class->mode != FORWARD_NAT_PORT_SHARED)
-				return -1;
+				return err;
 		}
 	} else if (port_class->mode != FORWARD_NAT_PORT_SHARED) {
 		return -1;
 	}
 	if (old_bank && lookup_nat_peer_v4_in_bank(FORWARD_NAT_BANK_OLD, peer_key))
 		return -1;
-	if (bpf_map_update_elem(&nat_peers_v4, peer_key, peer_value, BPF_NOEXIST) < 0)
-		return -1;
+	err = bpf_map_update_elem(&nat_peers_v4, peer_key, peer_value, BPF_NOEXIST);
+	if (err < 0)
+		return err;
 	port_class = lookup_nat_port_v4_in_bank(FORWARD_NAT_BANK_ACTIVE, &peer_key->port);
 	if (!port_class || port_class->mode != FORWARD_NAT_PORT_SHARED) {
 		/* The entry is this flow's: no other mapping could insert the same key. */
@@ -829,6 +960,7 @@ check:
 static __always_inline int try_reserve_nat_peer_v6(__u32 candidate, struct nat_peer_key_v6 *peer_key, const struct nat_peer_value *peer_value, const struct nat_port_value_v6 *shared, int old_bank)
 {
 	struct nat_port_value_v6 *port_class;
+	int err;
 
 	peer_key->port.nat_port = (__u16)candidate;
 	port_class = lookup_nat_port_v6_in_bank(FORWARD_NAT_BANK_ACTIVE, &peer_key->port);
@@ -838,18 +970,20 @@ static __always_inline int try_reserve_nat_peer_v6(__u32 candidate, struct nat_p
 			if (port_class && port_class->mode != FORWARD_NAT_PORT_SHARED)
 				return -1;
 		}
-		if (bpf_map_update_elem(&nat_ports_v6, &peer_key->port, shared, BPF_NOEXIST) < 0) {
+		err = bpf_map_update_elem(&nat_ports_v6, &peer_key->port, shared, BPF_NOEXIST);
+		if (err < 0) {
 			port_class = lookup_nat_port_v6_in_bank(FORWARD_NAT_BANK_ACTIVE, &peer_key->port);
 			if (!port_class || port_class->mode != FORWARD_NAT_PORT_SHARED)
-				return -1;
+				return err;
 		}
 	} else if (port_class->mode != FORWARD_NAT_PORT_SHARED) {
 		return -1;
 	}
 	if (old_bank && lookup_nat_peer_v6_in_bank(FORWARD_NAT_BANK_OLD, peer_key))
 		return -1;
-	if (bpf_map_update_elem(&nat_peers_v6, peer_key, peer_value, BPF_NOEXIST) < 0)
-		return -1;
+	err = bpf_map_update_elem(&nat_peers_v6, peer_key, peer_value, BPF_NOEXIST);
+	if (err < 0)
+		return err;
 	port_class = lookup_nat_port_v6_in_bank(FORWARD_NAT_BANK_ACTIVE, &peer_key->port);
 	if (!port_class || port_class->mode != FORWARD_NAT_PORT_SHARED) {
 		bpf_map_delete_elem(&nat_peers_v6, peer_key);

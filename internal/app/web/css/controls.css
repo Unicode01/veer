@@ -116,14 +116,6 @@
 }
 
 /* Action buttons */
-.btn-delete,
-.btn-delete-egress-nat,
-.btn-delete-ipv6-assignment,
-.btn-delete-managed-network,
-.btn-delete-managed-network-reservation {
-    color: var(--danger-text);
-}
-
 .btn-edit,
 .btn-edit-range,
 .btn-edit-site,
@@ -364,18 +356,6 @@ th.sortable.tag-filtered {
     animation: spin 0.7s linear infinite;
 }
 
-.plugin-update-btn {
-    border-color: var(--primary);
-    background: var(--primary-soft);
-    color: var(--primary);
-}
-
-.plugin-update-btn:hover,
-.plugin-update-btn:focus {
-    background: var(--primary);
-    color: var(--on-accent);
-}
-
 .mini-btn-danger {
     border-color: var(--danger-border);
     background: var(--danger-bg);
@@ -412,11 +392,15 @@ button:disabled { opacity: .45; }
 kbd { font-size: var(--fs-xs); font-weight: 400; }
 .patchbay .mini-btn, .drawer-cancel, .patchbay .ghost-btn { min-height: 28px; padding: 4px 8px; border: 1px solid var(--line-strong); background: var(--surface); color: var(--ink-2); border-radius: var(--r-md); box-shadow: none; }
 .patchbay .mini-btn:hover, .drawer-cancel:hover, .patchbay .ghost-btn:hover { color: var(--ink); background: var(--surface-2); border-color: var(--line-strong); box-shadow: none; transform: none; }
-.patchbay .mini-btn-danger, .patchbay .btn-delete, .patchbay .btn-delete-egress-nat, .patchbay .btn-delete-ipv6-assignment { color: var(--danger); }
+.patchbay .mini-btn-danger { color: var(--danger); }
 .patchbay .resource-actions .quick-edit { border-color: transparent; background: transparent; }
 .modal-content { border-radius: var(--r-lg); box-shadow: var(--shadow-pop); }
 .confirm-dialog h2 { font-size: var(--fs-xl); font-weight: 500; }
 .confirm-dialog button { border-radius: var(--r-md); }
+/* The "?" of the plugin pages (F.tip): a ring drawn in the middle of a 24px target. */
+.veer-tip { --tip-ring: var(--line-strong); display: inline-flex; flex: none; align-items: center; justify-content: center; width: 24px; height: 24px; min-height: 24px; margin: -4px -2px; padding: 0; border: 0; border-radius: var(--r-pill); background: radial-gradient(circle closest-side, transparent 6px, var(--tip-ring) 6.5px, var(--tip-ring) 7.5px, transparent 8px); color: var(--ink-2); font: 500 11px/1 var(--font-ui); cursor: help; }
+.veer-tip:is(:hover, [aria-expanded='true']) { --tip-ring: var(--ink); color: var(--ink); }
+.veer-tip:focus-visible { outline-offset: -2px; }
 .command-overlay { position: fixed; inset: 0; z-index: var(--z-command); display: flex; align-items: flex-start; justify-content: center; padding: min(14vh, 100px) 16px 24px; background: var(--overlay); }
 .command-panel { width: min(560px, 100%); border: 1px solid var(--line-strong); border-radius: var(--r-lg); background: var(--surface); box-shadow: var(--shadow-pop); overflow: hidden; }
 #commandSearch { display: block; width: 100%; height: 56px; padding: 16px; color: var(--ink); background: transparent; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; font: 400 var(--fs-base) var(--font-ui); outline-offset: -3px; }

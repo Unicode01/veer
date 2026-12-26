@@ -1,0 +1,315 @@
+/* Settings: sub-tabs under the page header, one subject at a time. Each group is a card with its
+   name and what it is about in one line on top; hairlines part one setting from the next, and the
+   rarely touched ones wait folded below. On a desktop short cards sit two to a row and a card alone
+   pairs its rows, so no control is a screen away from its name. Nothing is a card within a card. */
+.settings-banner { display: flex; align-items: center; gap: 10px; margin: 0 0 16px; padding: 8px 14px; border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--surface-2); color: var(--ink-2); font-size: var(--fs-md); line-height: 1.5; }
+.settings-banner[hidden] { display: none; }
+.settings-banner svg { flex: none; }
+
+.patchbay .settings-card { min-width: 0; margin: 0; padding: 0; }
+.settings-card-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; padding: 11px 20px 10px; border-bottom: 1px solid var(--line); }
+.patchbay .settings-card-head h2 { margin: 0; padding: 0; border: 0; color: var(--ink); font-size: var(--fs-base); font-weight: 600; line-height: 1.5; }
+.settings-card-head .section-desc { max-width: none; margin: 0; color: var(--ink-2); font-size: var(--fs-sm); line-height: 1.6; }
+.settings-card-body { min-width: 0; padding: 14px 20px 16px; }
+.settings-card-body.is-rows { padding: 2px 20px 4px; }
+
+.settings-block { display: grid; align-content: start; gap: 12px; min-width: 0; }
+.settings-block + .settings-block, .settings-columns + .settings-block { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+.settings-subhead { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; min-width: 0; }
+.settings-subhead h3 { margin: 0; color: var(--ink); font-size: var(--fs-md); font-weight: 600; line-height: 1.5; }
+.settings-subhead p { min-width: 0; margin: 0; color: var(--ink-2); font-size: var(--fs-sm); line-height: 1.6; overflow-wrap: anywhere; }
+.settings-line { display: flex; align-items: center; justify-content: space-between; gap: 10px 24px; min-width: 0; }
+.settings-line-action { flex: none; max-width: 100%; }
+.settings-actions { display: grid; gap: 12px; }
+.settings-text { display: grid; gap: 1px; min-width: 0; }
+.settings-text :is(h3, h4, strong, label) { margin: 0; color: var(--ink); font-size: var(--fs-md); font-weight: 500; line-height: 1.5; }
+.settings-text p, .settings-hint { max-width: 84ch; margin: 0; color: var(--ink-2); font-size: var(--fs-sm); line-height: 1.6; overflow-wrap: anywhere; text-wrap: pretty; }
+.settings-aside { color: var(--ink-2); font-size: var(--fs-sm); }
+.patchbay .settings-card :is(.mini-btn, .primary-button) { min-height: var(--h-ctl); padding: 5px 12px; font-size: var(--fs-md); white-space: nowrap; }
+.patchbay .settings-card .mini-btn { color: var(--ink); }
+.patchbay .settings-card .mini-btn-danger { color: var(--danger); }
+.settings-select { width: 220px; max-width: 100%; min-height: var(--h-ctl); padding: 5px 8px; border: 1px solid var(--line-strong); border-radius: var(--r-md); background: var(--surface); color: var(--ink); font-size: var(--fs-md); }
+
+.settings-check { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 10px; }
+.settings-check input { width: 16px; height: 16px; margin: 2px 0 0; accent-color: var(--accent); cursor: pointer; }
+.settings-check label { cursor: pointer; }
+.settings-check input:disabled, .settings-check input:disabled + .settings-text label { cursor: not-allowed; opacity: .55; }
+
+/* A note that stays while it holds: a tone mark, the text, and at most one action. */
+.settings-note { display: flex; align-items: center; gap: 12px; min-width: 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface-2); color: var(--ink); font-size: var(--fs-md); line-height: 1.6; }
+.settings-note-text { position: relative; flex: 1; min-width: 0; padding-left: 18px; overflow-wrap: anywhere; }
+.settings-note-text::before { content: ''; position: absolute; top: calc(.8em - 3px); left: 0; width: 6px; height: 6px; border-radius: var(--r-pill); background: var(--off); }
+.settings-note.is-warn > .settings-note-text::before { background: var(--warn); }
+.settings-note.is-bad > .settings-note-text::before { background: var(--danger); }
+.settings-note > button { flex: none; }
+.settings-notes { display: grid; gap: 8px; }
+
+/* Label and value rows. */
+.settings-facts { display: grid; margin: 0; }
+.settings-fact { display: grid; grid-template-columns: minmax(0, 128px) minmax(0, 1fr); align-items: center; gap: 4px 16px; min-height: 36px; padding: 5px 0; border-top: 1px solid var(--line); font-size: var(--fs-md); line-height: 1.55; }
+.settings-fact:first-child { border-top: 0; }
+.settings-fact dt { color: var(--ink-2); }
+.settings-fact dd { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-width: 0; margin: 0; color: var(--ink); overflow-wrap: anywhere; }
+.settings-fact dd .mono { font-size: var(--fs-sm); }
+.settings-block > .settings-facts { margin-bottom: -6px; }
+.settings-block > .settings-facts:first-child { margin-top: -8px; }
+.settings-restart { display: inline-flex; align-items: center; gap: 8px; }
+.settings-range { display: flex; flex-wrap: wrap; gap: 0 4px; }
+.settings-range > span { white-space: nowrap; }
+.settings-fingerprint { display: grid; max-width: calc(100% - 40px); }
+.settings-fingerprint > span { display: flex; flex-wrap: wrap; min-width: 0; }
+.settings-fingerprint > span > span { white-space: nowrap; }
+.patchbay .settings-copy, .settings-modal .settings-copy { width: 28px; height: 28px; min-height: 28px; flex: 0 0 28px; border-radius: var(--r-md); }
+.settings-copy.is-done, .settings-copy.is-done:hover { color: var(--live); }
+.settings-copy-source { position: fixed; top: 0; left: -200vw; opacity: 0; }
+
+.settings-code { display: flex; align-items: flex-start; gap: 8px; min-width: 0; padding: 3px 4px 3px 12px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface-2); }
+.settings-code code { flex: 1; min-width: 0; padding: 4px 0; color: var(--ink); font: 400 var(--fs-sm)/1.65 var(--font-mono); overflow-wrap: anywhere; }
+.settings-commands { display: grid; gap: 12px; }
+.settings-command { display: grid; justify-items: start; gap: 6px 24px; min-width: 0; }
+.settings-command > .settings-code { justify-self: stretch; }
+
+/* What a chosen backup would change, before anything does. */
+.settings-candidate { display: grid; gap: 14px; min-width: 0; padding: 14px 16px; border: 1px solid var(--line-strong); border-radius: var(--r-lg); background: var(--surface); outline-offset: 2px; }
+.settings-candidate:focus:not(:focus-visible) { outline: none; }
+.settings-candidate-head { display: grid; gap: 4px; min-width: 0; }
+.settings-candidate-head strong { color: var(--ink); font-size: var(--fs-md); font-weight: 500; overflow-wrap: anywhere; }
+.settings-candidate-head p { margin: 0; color: var(--ink-2); font-size: var(--fs-sm); line-height: 1.6; overflow-wrap: anywhere; }
+.settings-candidate-parts { display: grid; align-items: start; gap: 16px 40px; min-width: 0; }
+.patchbay .settings-compare { width: 100%; min-width: 0; border-collapse: collapse; background: transparent; font-size: var(--fs-md); table-layout: fixed; }
+.patchbay .settings-compare :is(th, td) { height: auto; padding: 5px 0; border: 0; border-top: 1px solid var(--line); background: transparent; color: var(--ink); font-size: var(--fs-md); font-weight: 400; letter-spacing: 0; text-align: left; text-transform: none; }
+.patchbay .settings-compare thead th { position: static; padding-top: 0; border-top: 0; color: var(--ink-2); font-size: var(--fs-sm); }
+.patchbay .settings-compare :is(td, thead th:not(:first-child)) { width: 96px; text-align: right; }
+.patchbay .settings-compare td { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.patchbay .settings-compare td:last-child { font-weight: 600; }
+.patchbay .settings-compare .is-same td { color: var(--ink-2); font-weight: 400; }
+.patchbay .settings-compare td[colspan] { width: auto; color: var(--ink-2); font-family: inherit; font-weight: 400; text-align: left; }
+.settings-plugins { display: grid; gap: 6px; }
+.settings-plugins h4 { margin: 0; color: var(--ink); font-size: var(--fs-md); font-weight: 500; }
+.settings-plugins > p { margin: 0; color: var(--ink-2); font-size: var(--fs-md); }
+.settings-plugins ul, .settings-list { display: grid; margin: 0; padding: 0; list-style: none; }
+.settings-plugins li, .settings-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px 24px; min-width: 0; padding: 8px 0; border-top: 1px solid var(--line); }
+.settings-plugins li:last-child { padding-bottom: 0; }
+.settings-list { margin-bottom: -8px; }
+.settings-list li:first-child { border-top: 0; }
+.settings-keys { margin-top: -8px; }
+.settings-keys .settings-text strong { overflow-wrap: anywhere; }
+.settings-plugins li > .mono { flex: none; color: var(--ink-2); font-size: var(--fs-sm); }
+.settings-candidate-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding-top: 12px; border-top: 1px solid var(--line); }
+.settings-row-actions { display: flex; flex: none; flex-wrap: wrap; gap: 8px; }
+
+/* Dialogs of this page: the confirm dialog with fields, facts or a wait in it. */
+#confirmMessage { white-space: pre-line; }
+.settings-dialog { max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); overflow-y: auto; overscroll-behavior: contain; }
+.settings-dialog:focus { outline: none; }
+.settings-dialog.is-wide { width: min(100%, 640px); }
+.settings-dialog-body { display: grid; gap: 16px; min-width: 0; }
+.settings-dialog h2 + .settings-dialog-body { margin-top: 12px; }
+.settings-fields { display: grid; gap: 20px; }
+.settings-field { display: grid; gap: 6px; min-width: 0; }
+.settings-field > span, .settings-field-head label { color: var(--ink); font-size: var(--fs-md); font-weight: 500; }
+.settings-field-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.settings-dialog .settings-field-head .mini-btn { width: auto; min-height: 28px; padding: 3px 10px; border: 1px solid var(--line-strong); border-radius: var(--r-md); background: var(--surface); color: var(--ink); font-size: var(--fs-sm); font-weight: 500; }
+.settings-dialog .settings-field-head .mini-btn:hover { background: var(--surface-2); }
+.settings-dialog .settings-field p { font-size: var(--fs-sm); }
+.settings-dialog .settings-field input { margin: 0; }
+.settings-dialog textarea { width: 100%; min-height: 104px; padding: 8px 10px; border: 1px solid var(--line-strong); border-radius: var(--r-md); background: var(--surface); color: var(--ink); font: 400 var(--fs-sm)/1.5 var(--font-mono); resize: vertical; }
+.settings-dialog :is(textarea, .settings-field input):focus { border-color: var(--ink-2); outline: none; box-shadow: 0 0 0 3px var(--focus); }
+.settings-dialog .settings-dialog-error { color: var(--danger); font-size: var(--fs-md); }
+.settings-dialog .confirm-actions[hidden] { display: none; }
+.settings-progress { position: relative; height: 3px; overflow: hidden; border-radius: var(--r-pill); background: var(--accent-soft); }
+.settings-progress::after { content: ''; position: absolute; inset: 0 auto 0 0; width: 36%; border-radius: inherit; background: var(--accent); animation: settings-progress 1.6s var(--ease) infinite; }
+@keyframes settings-progress { from { transform: translateX(-100%); } to { transform: translateX(280%); } }
+@media (prefers-reduced-motion: reduce) { .settings-progress::after { width: 100%; opacity: .5; } }
+
+/* The sub-tabs: one line that scrolls sideways on a phone rather than wrapping. */
+.settings-subtabs { overflow-x: auto; scrollbar-width: none; }
+.settings-subtabs::-webkit-scrollbar { display: none; }
+.settings-subtabs button { flex: none; white-space: nowrap; }
+.settings-panel { min-width: 0; }
+.settings-panel:focus { outline: none; }
+.settings-panel:focus-visible { outline: 2px solid var(--focus); outline-offset: 4px; }
+.settings-config { display: grid; gap: 12px; min-width: 0; }
+.settings-notice { margin: 0 0 12px; }
+.settings-notice[hidden] { display: none; }
+
+/* One setting: its name, marks and hint on the left, the control on the right. */
+.settings-options { display: grid; min-width: 0; }
+.settings-option { display: flex; align-items: center; justify-content: space-between; gap: 8px 24px; min-width: 0; padding: 9px 0; border-top: 1px solid var(--line); }
+.settings-options > .settings-option:first-child { border-top: 0; }
+.settings-option > .settings-text { flex: 1 1 auto; }
+.settings-label { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.settings-label :is(label, .settings-label-text) { color: var(--ink); font-size: var(--fs-md); font-weight: 500; line-height: 1.5; }
+/* A name and its "?" stay in one line, whatever wraps. The padding is what the button reaches past its own box. */
+.settings-name { display: inline-flex; align-items: center; gap: 6px; min-width: 0; padding-right: 2px; }
+.settings-control { display: flex; flex: none; align-items: center; justify-content: flex-end; gap: 8px; max-width: 100%; min-width: 0; }
+.settings-mark { padding: 0 7px; border: 1px solid var(--line); border-radius: var(--r-pill); background: var(--surface-2); color: var(--ink-2); font-size: var(--fs-xs); font-weight: 500; line-height: 16px; white-space: nowrap; }
+.settings-mark.is-live { color: var(--live); }
+.settings-mark.is-pending { color: var(--warn); }
+.settings-mark.is-changed { border-color: var(--line-strong); color: var(--ink); }
+.settings-text .settings-option-error { color: var(--danger); font-size: var(--fs-sm); }
+
+/* Controls: one height, one border, aligned to the right edge. */
+.settings-input { width: 220px; max-width: 100%; min-height: var(--h-ctl); padding: 5px 9px; border: 1px solid var(--line-strong); border-radius: var(--r-md); background: var(--surface); color: var(--ink); font-size: var(--fs-md); }
+.settings-input::placeholder { color: var(--ink-2); opacity: .7; }
+:is(.settings-input, .settings-select):focus { border-color: var(--ink-2); outline: none; box-shadow: 0 0 0 3px var(--focus); }
+:is(.settings-input, .settings-select):disabled { cursor: not-allowed; opacity: .55; }
+.settings-option.has-error :is(.settings-input, .settings-select) { border-color: var(--danger); }
+/* A number and its unit in one box, so that boxes line up whatever the unit. */
+.settings-number { display: inline-flex; align-items: center; width: 128px; min-height: var(--h-ctl); padding-right: 9px; border: 1px solid var(--line-strong); border-radius: var(--r-md); background: var(--surface); }
+.settings-number .settings-input { flex: 1; width: 0; min-width: 0; min-height: 30px; padding-right: 0; border: 0; background: transparent; box-shadow: none; font-variant-numeric: tabular-nums; text-align: right; appearance: textfield; -moz-appearance: textfield; }
+.settings-number .settings-input::-webkit-inner-spin-button { margin: 0; appearance: none; -webkit-appearance: none; }
+.settings-number .settings-input::-webkit-outer-spin-button { margin: 0; appearance: none; -webkit-appearance: none; }
+/* What "Auto" comes to is there to be read. */
+.settings-number .settings-input::placeholder { opacity: 1; }
+.settings-number:focus-within { border-color: var(--ink-2); box-shadow: 0 0 0 3px var(--focus); }
+.settings-number:has(:disabled) { opacity: .55; }
+.settings-number .settings-input:disabled { opacity: 1; }
+.settings-option.has-error .settings-number { border-color: var(--danger); }
+.settings-unit { flex: none; margin-left: 6px; color: var(--ink-2); font-size: var(--fs-sm); cursor: text; }
+.settings-address { display: grid; gap: 8px; justify-items: end; }
+.settings-choices { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px 18px; }
+.settings-choice { display: inline-flex; align-items: center; gap: 8px; color: var(--ink); font-size: var(--fs-md); cursor: pointer; }
+.settings-choice input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.settings-switch { position: relative; flex: none; width: 34px; height: 20px; margin: 0; border: 1px solid var(--line-strong); border-radius: var(--r-pill); background: var(--surface-2); cursor: pointer; appearance: none; -webkit-appearance: none; transition: background-color .15s var(--ease), border-color .15s var(--ease); }
+.settings-switch::after { content: ''; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--ink-2); transition: transform .15s var(--ease), background-color .15s var(--ease); }
+.settings-switch:checked { border-color: var(--accent); background: var(--accent); }
+.settings-switch:checked::after { background: var(--on-accent); transform: translateX(14px); }
+.settings-switch:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--focus); }
+.settings-switch:disabled { cursor: not-allowed; opacity: .5; }
+@media (prefers-reduced-motion: reduce) { .settings-switch, .settings-switch::after { transition: none; } }
+
+/* Folded settings: closed by default, a count when something is not at its default. */
+.settings-folds { display: grid; gap: 12px; min-width: 0; }
+.settings-more { min-width: 0; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface-solid); }
+.settings-more > summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; padding: 11px 20px 10px; color: var(--ink); line-height: 1.5; cursor: pointer; list-style: none; }
+.settings-more > summary::-webkit-details-marker { display: none; }
+.settings-more > summary::before { content: ''; flex: none; align-self: center; width: 6px; height: 6px; margin-right: 2px; border-right: 1.5px solid var(--ink-2); border-bottom: 1.5px solid var(--ink-2); transform: rotate(-45deg); transition: transform .15s var(--ease); }
+.settings-more[open] > summary::before { transform: rotate(45deg); }
+.settings-more > summary:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--focus); border-radius: var(--r-lg); }
+.settings-more-title { font-size: var(--fs-base); font-weight: 600; }
+.settings-more-hint { flex: 1 1 16em; min-width: 0; color: var(--ink-2); font-size: var(--fs-sm); }
+.settings-count { padding: 0 8px; border: 1px solid var(--line-strong); border-radius: var(--r-pill); color: var(--ink); font-size: var(--fs-xs); line-height: 18px; white-space: nowrap; }
+.settings-more-body { display: grid; container-type: inline-size; padding: 4px 20px 6px; border-top: 1px solid var(--line); }
+.settings-more-actions { display: flex; justify-content: flex-end; padding: 8px 0 4px; border-top: 1px solid var(--line); }
+@media (prefers-reduced-motion: reduce) { .settings-more > summary::before { transition: none; } }
+
+/* Folded settings sit three to a row: the name and a short control in one line, the hint below. */
+.settings-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 0 32px; min-width: 0; }
+.settings-option.is-compact { display: grid; grid-column: span 2; grid-template-columns: minmax(0, 1fr) auto; align-content: start; gap: 2px 16px; padding: 7px 0; }
+.settings-option.is-compact > .settings-text { display: contents; }
+.settings-option.is-compact .settings-label { grid-area: 1 / 1; min-height: var(--h-ctl); }
+.settings-option.is-compact .settings-control { grid-area: 1 / 2; }
+.settings-option.is-compact p { grid-column: 1 / -1; margin-top: -2px; }
+.settings-option.is-compact :is(.settings-select, .settings-control > .settings-input) { width: 180px; }
+.settings-grid > .settings-option:first-child { border-top: 0; }
+.settings-parts { display: grid; }
+.settings-part { padding: 8px 0 2px; }
+.settings-part + .settings-part { border-top: 1px solid var(--line); }
+.settings-part h4 { margin: 0; color: var(--ink-2); font-size: var(--fs-sm); font-weight: 600; line-height: 1.6; }
+
+/* The bar that holds unsaved changes, at the bottom of the screen while there are some. */
+.settings-savebar { position: sticky; bottom: 16px; z-index: 5; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 24px; margin-top: 12px; padding: 10px 12px 10px 20px; border: 1px solid var(--line-strong); border-radius: var(--r-lg); background: var(--surface-solid); box-shadow: 0 8px 24px rgba(0, 0, 0, .12); }
+.settings-savebar[hidden] { display: none; }
+.settings-savebar-text { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; min-width: 0; font-size: var(--fs-md); }
+.settings-savebar-text strong { color: var(--ink); font-weight: 500; }
+.settings-savebar-text span { color: var(--ink-2); }
+.settings-savebar-text .settings-savebar-bad { color: var(--danger); }
+.settings-savebar-actions { display: flex; gap: 8px; }
+.patchbay .settings-savebar :is(.mini-btn, .primary-button) { min-height: var(--h-ctl); padding: 5px 14px; font-size: var(--fs-md); }
+.patchbay .settings-savebar .mini-btn { color: var(--ink); }
+
+/* Two columns: short cards beside each other, a lone card's rows in pairs. */
+@media (min-width: 1100px) {
+    .settings-config { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .settings-config > :is(.settings-folds, .settings-card.is-wide) { grid-column: 1 / -1; }
+    .settings-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .settings-columns > .settings-block:first-child { padding-right: 24px; }
+    .settings-columns > .settings-block + .settings-block { margin-top: 0; padding: 0 0 0 24px; border-top: 0; border-left: 1px solid var(--line); }
+    .settings-options.is-paired, .settings-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 48px; }
+    .settings-options.is-paired > :nth-child(2), .settings-list li:nth-child(2) { border-top: 0; }
+    .settings-command { grid-template-columns: minmax(0, 300px) minmax(0, 1fr); align-items: center; }
+    /* What can be done, side by side: the text, the button under it. */
+    .settings-actions { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 40px; }
+    .settings-actions > .settings-line { flex-direction: column; align-items: flex-start; }
+    .settings-candidate-parts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+/* Facts in pairs once each fits its line, a long one across both; beside a button every row is as tall as it. */
+@media (min-width: 680px) {
+    .settings-facts:has(.settings-restart) > .settings-fact { min-height: 44px; }
+    .settings-fact dd:has(> .is-line) { flex-wrap: nowrap; }
+    .settings-fact dd:has(> .is-line) > .mono { flex: none; }
+    .settings-aside.is-line { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
+@media (min-width: 1280px) {
+    .settings-facts.is-paired { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 40px; }
+    .settings-facts.is-paired > .settings-fact { grid-template-columns: minmax(0, 136px) minmax(0, 1fr); }
+    .settings-facts.is-paired:has(.settings-restart) > .settings-fact { grid-template-columns: minmax(0, 120px) minmax(0, 1fr); }
+    .settings-facts.is-paired > .settings-fact dd { column-gap: 8px; }
+    .settings-facts.is-paired > :nth-child(2) { border-top: 0; }
+    .settings-facts.is-paired > .is-long { grid-column: 1 / -1; }
+    .settings-facts.is-paired .settings-fingerprint { display: flex; }
+}
+/* Two narrow columns: hints get the whole width, below the name and the control. */
+@media (min-width: 1100px) and (max-width: 1279px) {
+    .settings-card:not(.is-wide) .settings-option { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 16px; padding: 7px 0; }
+    .settings-card:not(.is-wide) .settings-option > .settings-text { display: contents; }
+    .settings-card:not(.is-wide) .settings-label { grid-area: 1 / 1; min-height: var(--h-ctl); }
+    .settings-card:not(.is-wide) .settings-control { grid-area: 1 / 2; }
+    .settings-card:not(.is-wide) .settings-option p { grid-column: 1 / -1; margin-top: -2px; }
+}
+/* Folded settings: two to a row where three are too narrow, one on a phone. */
+@media (min-width: 680px) {
+    .settings-grid > .settings-option:nth-child(2) { border-top: 0; }
+}
+@media (min-width: 1200px) {
+    .settings-grid > .settings-option:nth-child(3) { border-top: 0; }
+}
+@media (max-width: 1199px) {
+    .settings-option.is-compact { grid-column: span 3; }
+}
+/* Settings left to Veer: room for "Auto (1048576)" and its unit, as wide as the selects, and fewer
+   to a row where their names would not fit beside them (on the smallest phones, above them). */
+.settings-grid.has-auto .settings-number { width: 180px; }
+@container (max-width: 999px) {
+    .settings-grid.has-auto .settings-option.is-compact { grid-column: span 3; }
+    .settings-grid.has-auto > .settings-option:nth-child(3) { border-top: 1px solid var(--line); }
+}
+@container (max-width: 599px) {
+    .settings-grid.has-auto .settings-option.is-compact { grid-column: 1 / -1; }
+    .settings-grid.has-auto > .settings-option:nth-child(2) { border-top: 1px solid var(--line); }
+}
+@container (max-width: 289px) {
+    .settings-grid.has-auto .settings-option.is-compact:not(:has(.settings-switch)) { grid-template-columns: minmax(0, 1fr); }
+    .settings-grid.has-auto .settings-option.is-compact:not(:has(.settings-switch)) .settings-control { grid-area: 2 / 1; justify-content: flex-start; }
+}
+@media (max-width: 679px) {
+    .settings-card-head { padding: 10px 16px; }
+    .settings-card-body { padding: 12px 16px 14px; }
+    .settings-card-body.is-rows { padding: 2px 16px 4px; }
+    .settings-more > summary { padding: 10px 16px; }
+    .settings-more-body { padding: 2px 16px 4px; }
+    .settings-option:not(.is-compact) { gap: 8px 16px; }
+    .settings-option:not(.is-compact, .is-inline) { flex-direction: column; align-items: stretch; }
+    .settings-option.is-compact { grid-column: 1 / -1; }
+    .settings-option:not(.is-inline) .settings-control { justify-content: flex-start; }
+    .settings-option:not(.is-inline, .is-compact) :is(.settings-select, .settings-control > .settings-input, .settings-address, .settings-address .settings-input) { width: 100%; }
+    .settings-address { justify-items: stretch; }
+    .settings-choices { justify-content: flex-start; }
+    .settings-savebar { bottom: 8px; padding: 10px 12px; }
+    .settings-savebar-actions { width: 100%; }
+    .settings-savebar-actions > button { flex: 1; }
+    .settings-line { flex-direction: column; align-items: stretch; }
+    .settings-line-action :is(.mini-btn, .primary-button) { width: 100%; }
+    .settings-command { justify-items: stretch; }
+    .settings-fact { grid-template-columns: minmax(0, 104px) minmax(0, 1fr); }
+    .settings-fact.is-long { grid-template-columns: minmax(0, 1fr); padding: 7px 0; }
+    .settings-note { flex-wrap: wrap; }
+    .settings-note > button { width: 100%; }
+    .settings-candidate { padding: 12px; }
+    .settings-plugins li, .settings-list li { flex-direction: column; align-items: stretch; }
+    .settings-candidate-actions { flex-direction: column-reverse; }
+    .settings-candidate-actions > button { width: 100%; }
+    .settings-row-actions > button { flex: 1 1 auto; }
+    .patchbay .settings-compare :is(td, thead th:not(:first-child)) { width: 64px; }
+}

@@ -19,7 +19,10 @@ pub use crate::plugin_dataplane_linux::{
 
 // ======== plugin_map_handoff_linux.go ========
 
-pub use crate::plugin_map_handoff_linux::{load_plugin_object_with_handoff, plugin_map_handoff_mark_adopted, plugin_map_handoff_previous};
+pub use crate::plugin_map_handoff_linux::{
+    load_plugin_object_with_handoff, plugin_map_handoff_previous, plugin_object_stepped_back_from, plugin_versions, refresh_plugin_object_versions,
+    PluginObjectCandidate,
+};
 
 // ======== plugin_packet_metadata_linux.go ========
 

@@ -28,6 +28,9 @@ use veer_gocompat::log;
 use veer_gocompat::time::GoTime;
 
 use crate::cli_main::{exit_on_veer_cli_error, run_veer_info_cli, write_veer_usage, BuildStamp, VEER_CLI_DATABASE_FILE};
+use crate::dataplane::{RULE_ENGINE_AUTO, RULE_ENGINE_USERSPACE};
+use crate::edition;
+use crate::model::Config;
 use crate::procmgr_shutdown::elapsed_ms;
 
 /// Go `apiServerShutdownTimeout`.
@@ -264,17 +267,30 @@ pub fn veer_main(args: Vec<String>, stamp: &BuildStamp) {
         exit_on_veer_cli_error(&rest[0], result);
         return;
     }
+    let (handled, result) = crate::backup_cli::run_backup_cli(rest, stamp, &mut stdout, &mut stderr);
+    if handled {
+        exit_on_veer_cli_error(&rest[0], result);
+        return;
+    }
     let (handled, result) = crate::api_cli::run_api_cli(rest, &mut stdout, &mut stderr);
     if handled {
         exit_on_veer_cli_error(&rest[0], result);
         return;
     }
-    let clis: [(&str, Cli); 5] = [
-        ("plugin", crate::plugin_package_cli::run_plugin_package_cli),
+    let clis: [(&str, Cli); 6] = [
+        (
+            "plugin",
+            if edition::PLUGIN_HOST {
+                crate::plugin_package_cli::run_plugin_package_cli
+            } else {
+                crate::plugin_package_cli::run_linked_plugin_cli
+            },
+        ),
         ("kfuncs", crate::kernel_module_cli::run_kernel_helper_cli),
         ("hot-restart", crate::hot_restart_cli::run_hot_restart_cli),
         ("tls", crate::tls_cli::run_tls_cli),
         ("token", crate::token_cli::run_token_cli),
+        ("config", crate::config_check::run_config_cli),
     ];
     for (command, cli) in clis {
         let (handled, result) = cli(rest, &mut stdout, &mut stderr);
@@ -307,35 +323,72 @@ pub fn veer_main(args: Vec<String>, stamp: &BuildStamp) {
         }
         return;
     }
-    if flags.get_bool("worker") {
-        if sock_path.is_empty() {
-            log::fatal!("worker mode requires --sock");
+    for (mode, program) in worker_modes() {
+        if !flags.get_bool(mode) {
+            continue;
         }
-        crate::worker::run_worker(worker_index, &sock_path);
+        let run = match program {
+            Ok(run) => run,
+            Err(missing) => log::fatalf!("--{mode} is not supported: {missing}"),
+        };
+        if sock_path.is_empty() {
+            log::fatalf!("{mode} mode requires --sock");
+        }
+        run(worker_index, &sock_path);
         return;
     }
-    if flags.get_bool("range-worker") {
-        if sock_path.is_empty() {
-            log::fatal!("range-worker mode requires --sock");
-        }
-        crate::range_worker::run_range_worker(worker_index, &sock_path);
-        return;
+    run_daemon(&flags.get_string("config"), stamp);
+}
+
+/// The program of a user-space process (its index and the control socket), or
+/// why this build does not have it.
+type WorkerProgram = Result<fn(i64, &str), &'static str>;
+
+/// The processes the daemon starts for what the kernel does not do, by their
+/// flag.
+fn worker_modes() -> [(&'static str, WorkerProgram); 3] {
+    #[cfg(feature = "userspace-forward")]
+    let (rules, ranges): (WorkerProgram, WorkerProgram) = (Ok(crate::worker::run_worker), Ok(crate::range_worker::run_range_worker));
+    #[cfg(not(feature = "userspace-forward"))]
+    let (rules, ranges): (WorkerProgram, WorkerProgram) = (Err(edition::NO_USERSPACE_FORWARD), Err(edition::NO_USERSPACE_FORWARD));
+    #[cfg(feature = "sites")]
+    let proxy: WorkerProgram = Ok(|_, sock_path| crate::shared_proxy::run_shared_proxy(sock_path));
+    #[cfg(not(feature = "sites"))]
+    let proxy: WorkerProgram = Err(edition::NO_SITES);
+    [("worker", rules), ("range-worker", ranges), ("shared-proxy", proxy)]
+}
+
+/// Settings and data of a full build this one cannot follow: says so once at
+/// startup. A default engine of userspace would leave every rule without a
+/// dataplane; they use the kernel.
+pub(crate) fn adapt_to_edition(cfg: &mut Config, db: &veer_store::Db) {
+    if !edition::USERSPACE_FORWARD && cfg.default_engine == RULE_ENGINE_USERSPACE {
+        log::printf!("default_engine userspace is ignored: {}", edition::NO_USERSPACE_FORWARD);
+        cfg.default_engine = RULE_ENGINE_AUTO.to_string();
     }
-    if flags.get_bool("shared-proxy") {
-        if sock_path.is_empty() {
-            log::fatal!("shared-proxy mode requires --sock");
+    if !edition::SITES {
+        match crate::db::db_count_stored_enabled_sites(db) {
+            Ok(0) => {}
+            Ok(count) => log::printf!("the {count} enabled sites in the database are not served: {}", edition::NO_SITES),
+            Err(err) => log::printf!("count the stored sites: {err:#}"),
         }
-        crate::shared_proxy::run_shared_proxy(&sock_path);
-        return;
     }
-    run_daemon(&flags.get_string("config"));
+}
+
+/// Ends a start that failed at `step`. With a restored state the reason is
+/// kept for the record of its undoing.
+fn start_failed(restored: &mut Option<crate::host_restore::HostRestoreSession>, step: &str, err: &anyhow::Error) -> ! {
+    if let Some(session) = restored {
+        session.note_failure(&format!("{step}: {err:#}"));
+    }
+    log::fatalf!("{step}: {err:#}")
 }
 
 /// The daemon half of Go `Main`: startup in Go's order, serve until
 /// SIGINT/SIGTERM, then Go's shutdown order (readiness off, the API with
 /// its 15 s timeout, `stopAll`, the deferred kernel module release and
 /// database close).
-pub fn run_daemon(config_path: &str) {
+pub fn run_daemon(config_path: &str, stamp: &BuildStamp) {
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(runtime) => runtime,
         Err(err) => log::fatalf!("start runtime: {}", veer_gocompat::os::io_text(&err)),
@@ -345,12 +398,26 @@ pub fn run_daemon(config_path: &str) {
     let startup_started_at = GoTime::now();
     let mut phase_started_at = startup_started_at.clone();
 
-    let cfg = match crate::config::load_config(config_path) {
+    // Before anything it may replace is read.
+    let mut restored = match crate::host_restore::recover_pending_host_restore(VEER_CLI_DATABASE_FILE, config_path) {
+        Ok(session) => session,
+        Err(err) => log::fatalf!("recover restore: {err:#}"),
+    };
+    if let Some(session) = &restored {
+        log::printf!("restore {}: starting with the restored state", session.id());
+    }
+
+    let mut cfg = match crate::config::load_config(config_path) {
         Ok(cfg) => cfg,
-        Err(err) => log::fatalf!("load config: {err:#}"),
+        Err(err) => start_failed(&mut restored, "load config", &err),
     };
     for warning in crate::config::remote_management_token_warnings(Some(&cfg)).iter() {
         log::printf!("security warning: {warning}");
+    }
+    if let Ok(data) = std::fs::read(config_path) {
+        for warning in crate::config_check::check_config(&data, &cfg).warnings {
+            log::printf!("config: {warning}");
+        }
     }
     log_startup_phase("load config", &phase_started_at, &startup_started_at);
     let features = cfg.enabled_experimental_features();
@@ -359,23 +426,29 @@ pub fn run_daemon(config_path: &str) {
     }
 
     phase_started_at = GoTime::now();
-    let restore = match crate::plugin_state_restore::recover_pending_plugin_state_restore(VEER_CLI_DATABASE_FILE, &cfg.plugins_dir) {
-        Ok(result) => result,
-        Err(err) => log::fatalf!("recover plugin state restore: {err:#}"),
-    };
-    if restore.applied {
-        log::printf!("plugin state restore {} applied", restore.id);
-    } else if restore.failed {
-        log::printf!("plugin state restore {} was rolled back: {}", restore.id, restore.error);
+    if edition::PLUGIN_HOST {
+        let restore = match crate::plugin_state_restore::recover_pending_plugin_state_restore(VEER_CLI_DATABASE_FILE, &cfg.plugins_dir) {
+            Ok(result) => result,
+            Err(err) => start_failed(&mut restored, "recover plugin state restore", &err),
+        };
+        if restore.applied {
+            log::printf!("plugin state restore {} applied", restore.id);
+        } else if restore.failed {
+            log::printf!("plugin state restore {} was rolled back: {}", restore.id, restore.error);
+        }
+        log_startup_phase("plugin state restore recovery", &phase_started_at, &startup_started_at);
     }
-    log_startup_phase("plugin state restore recovery", &phase_started_at, &startup_started_at);
 
     phase_started_at = GoTime::now();
     let db = match crate::db::init_db(VEER_CLI_DATABASE_FILE) {
         Ok(db) => db,
-        Err(err) => log::fatalf!("init db: {err:#}"),
+        Err(err) => start_failed(&mut restored, "init db", &err),
     };
+    if let Some(Err(err)) = restored.as_mut().map(|session| session.carry_host_tables(&db)) {
+        start_failed(&mut restored, "keep what describes this host", &err);
+    }
     log_startup_phase("init db", &phase_started_at, &startup_started_at);
+    adapt_to_edition(&mut cfg, &db);
 
     let (close_kernel_module, module_result) = crate::kernel_module_status::start_optional_kernel_module();
     if let Err(err) = &module_result {
@@ -392,7 +465,7 @@ pub fn run_daemon(config_path: &str) {
     let cfg = Arc::new(cfg);
     let pm = match crate::procmgr::new_process_manager(db.clone(), Arc::clone(&cfg), &bin_hash) {
         Ok(pm) => pm,
-        Err(err) => log::fatalf!("init process manager: {err:#}"),
+        Err(err) => start_failed(&mut restored, "init process manager", &err),
     };
     log_startup_phase("init process manager", &phase_started_at, &startup_started_at);
     // Before plugins start: they read it in plugin.host() (the API, which
@@ -413,12 +486,17 @@ pub fn run_daemon(config_path: &str) {
     pm.start_accepting();
 
     phase_started_at = GoTime::now();
-    let api_server = match crate::api::start_api(Arc::clone(&cfg), Some(db.clone()), Some(Arc::clone(&pm))) {
+    let host = crate::host_settings::ApiHost { base_dir: ".".into(), config_path: config_path.into(), stamp: stamp.clone() };
+    let api_server = match crate::api::start_api(Arc::clone(&cfg), Some(db.clone()), Some(Arc::clone(&pm)), host) {
         Ok(server) => server,
-        Err(err) => log::fatalf!("start api: {err:#}"),
+        Err(err) => start_failed(&mut restored, "start api", &err),
     };
     log_startup_phase("start api", &phase_started_at, &startup_started_at);
     pm.set_ready(true);
+    if let Some(session) = restored.take() {
+        session.confirm();
+    }
+    crate::daemon_restart::finish_settings_restart();
     // After a kernel upgrade: build the optional module in the background
     // and hot-restart to load it (docs/KERNEL.md).
     crate::kernel_module_autobuild::start_after_ready();
@@ -443,6 +521,12 @@ pub fn run_daemon(config_path: &str) {
     if crate::kernel_module_autobuild::restart_requested() {
         let code = crate::kernel_module_autobuild::AUTO_BUILD_RESTART_EXIT_CODE;
         log::printf!("exiting with status {code}: the service manager starts Veer again, which loads the module");
+        std::process::exit(code);
+    }
+    if crate::daemon_restart::restart_requested() {
+        let code = crate::kernel_module_autobuild::AUTO_BUILD_RESTART_EXIT_CODE;
+        let why = if crate::daemon_restart::hot_restart_requested() { "takes over the dataplane and reads config.json again" } else { "applies a staged restore and reads config.json again" };
+        log::printf!("exiting with status {code}: the service manager starts Veer again, which {why}");
         std::process::exit(code);
     }
 }
@@ -478,7 +562,7 @@ async fn wait_for_shutdown_signal() {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod cli_corpus_tests;

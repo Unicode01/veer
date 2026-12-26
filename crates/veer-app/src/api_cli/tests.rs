@@ -45,12 +45,12 @@ struct Fixture {
 
 fn fixture() -> Fixture {
     let dir = TempDir::new();
-    let cfg = Arc::new(Config { web_bind: "127.0.0.1".into(), web_port: 8080, web_token: "cli-test-token".into(), ..Default::default() });
+    let cfg = Arc::new(Config { web_bind: "127.0.0.1".into(), web_port: 8080, api_key: "cli-test-token".into(), ..Default::default() });
     let db = open_test_db();
     let pm = Arc::new(ProcessManager::bare());
     let auth = Arc::new(new_web_auth(Arc::clone(&cfg), Some(db.db.clone()), None, WebAuthOptions::default()));
     let mode = ReadOnlyMode::in_dir(&dir.0.to_string_lossy());
-    let handlers = build_api_handlers(cfg, Some(db.db.clone()), Some(pm), auth, Some(mode));
+    let handlers = build_api_handlers(cfg, Some(db.db.clone()), Some(pm), auth, Some(mode), None);
     Fixture { _dir: dir, transport: InProcess { handler: handlers.local }, _db: db }
 }
 
@@ -59,16 +59,27 @@ fn strings(words: &[&str]) -> Vec<String> {
 }
 
 fn run_on(transport: &dyn ApiTransport, words: &[&str]) -> Result<String> {
-    let args = CliArgs::parse(&strings(&words[1..]))?;
     let mut out = Vec::new();
+    run_into(transport, words, &mut out)?;
+    Ok(String::from_utf8(out).unwrap())
+}
+
+fn run_into(transport: &dyn ApiTransport, words: &[&str], out: &mut Vec<u8>) -> Result<()> {
+    let args = CliArgs::parse(&strings(&words[1..]))?;
     if words[0] == "plugin" {
         let sub = args.positional.first().cloned().unwrap_or_default();
         let rest = CliArgs::parse(&strings(&words[2..]))?;
-        run_plugin_api_command_with(&sub, &rest, transport, &mut std::io::empty(), &mut out)?;
+        run_plugin_api_command_with(&sub, &rest, transport, &mut std::io::empty(), out)
     } else {
-        run_api_command_with(words[0], &args, transport, &mut std::io::empty(), &mut out)?;
+        run_api_command_with(words[0], &args, transport, &mut std::io::empty(), out)
     }
-    Ok(String::from_utf8(out).unwrap())
+}
+
+/// What a command that fails has printed before, and its error.
+fn printed_and_failed(transport: &dyn ApiTransport, words: &[&str]) -> (Value, String) {
+    let mut out = Vec::new();
+    let failed = run_into(transport, words, &mut out).expect_err("an error");
+    (serde_json::from_slice(&out).unwrap(), format!("{failed:#}"))
 }
 
 fn run(f: &Fixture, words: &[&str]) -> Result<String> {
@@ -93,6 +104,7 @@ fn flags_go_anywhere() {
     assert_eq!(CliArgs::parse(&strings(&["-"])).unwrap().positional, vec!["-"]);
 }
 
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
 #[test]
 fn a_rule_goes_through_its_whole_life() {
     let f = fixture();
@@ -130,10 +142,15 @@ fn a_rule_goes_through_its_whole_life() {
 
     let validated = run(&f, &["rule", "validate", "--set", "in_ip=0.0.0.0", "--set", "in_port=9090", "--set", "out_ip=192.0.2.12", "--set", "out_port=90"]).unwrap();
     assert!(validated.contains("\"valid\": true"), "{validated}");
+    // One that conflicts is told as the API does, and by the exit code.
+    let (answer, failed) = printed_and_failed(&f.transport, &["rule", "validate", "--set", "in_ip=0.0.0.0", "--set", "in_port=8080", "--set", "out_ip=192.0.2.12", "--set", "out_port=90"]);
+    assert_eq!(answer["valid"], false);
+    assert!(failed.starts_with("not valid: create[1] in_port: listener conflicts with rule #1"), "{failed}");
     assert_eq!(run(&f, &["rule", "delete", "1"]).unwrap(), "deleted rule 1\n");
     assert_eq!(run(&f, &["rule", "list"]).unwrap().lines().count(), 1);
 }
 
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
 #[test]
 fn a_range_without_an_enabled_route_is_switched_by_toggle_only_when_needed() {
     let f = fixture();
@@ -154,6 +171,190 @@ fn a_range_without_an_enabled_route_is_switched_by_toggle_only_when_needed() {
     assert!(list.contains("0.0.0.0:10000-10010") && list.contains("192.0.2.20:20000"), "{list}");
 }
 
+/// `enabled` of the only object of a kind.
+fn enabled(f: &Fixture, noun: &str) -> bool {
+    serde_json::from_str::<Value>(&run(f, &[noun, "show", "1"]).unwrap()).unwrap()["enabled"].as_bool().unwrap()
+}
+
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
+#[test]
+fn enabled_among_the_fields_is_never_ignored() {
+    for (noun, add, other, port) in [
+        ("rule", r#"{"in_ip":"0.0.0.0","in_port":8080,"out_ip":"192.0.2.10","out_port":80}"#, r#"{"in_ip":"0.0.0.0","in_port":9090,"out_ip":"192.0.2.10","out_port":80}"#, "in_port"),
+        (
+            "range",
+            r#"{"in_ip":"0.0.0.0","start_port":10000,"end_port":10010,"out_ip":"192.0.2.20"}"#,
+            r#"{"in_ip":"0.0.0.0","start_port":20000,"end_port":20010,"out_ip":"192.0.2.20"}"#,
+            "start_port",
+        ),
+        ("site", r#"{"domain":"a.example","backend_ip":"192.0.2.10","backend_http_port":80}"#, r#"{"domain":"b.example","backend_ip":"192.0.2.10","backend_http_port":80}"#, ""),
+    ] {
+        if noun == "site" && !crate::edition::SITES {
+            continue;
+        }
+        let f = fixture();
+        // Added switched off would open the port until it is disabled.
+        let refused = err(run(&f, &[noun, "add", "--data", add, "--set", "enabled=false"]));
+        assert_eq!(refused, format!("a {noun} is always added enabled: leave \"enabled\" out, then run veer {noun} disable ID"));
+        assert_eq!(err(run(&f, &[noun, "add", "--data", add, "--set", "enabled=1"])), "enabled is true or false");
+        assert_eq!(run(&f, &[noun, "list"]).unwrap().lines().count(), 1, "{noun}");
+        run(&f, &[noun, "add", "--data", add, "--set", "enabled=true"]).unwrap();
+        run(&f, &[noun, "add", "--data", other]).unwrap();
+
+        assert_eq!(run(&f, &[noun, "update", "1", "--set", "enabled=false"]).unwrap(), format!("updated {noun} 1\n"));
+        assert!(!enabled(&f, noun), "{noun}");
+        // Other fields leave the state alone, also with the state it has.
+        run(&f, &[noun, "update", "1", "--set", "tag=x", "--set", "enabled=false"]).unwrap();
+        run(&f, &[noun, "update", "1", "--set", "tag=y"]).unwrap();
+        assert!(!enabled(&f, noun), "{noun}");
+        let shown: Value = serde_json::from_str(&run(&f, &[noun, "update", "1", "--data", r#"{"id":7,"enabled":true,"tag":"z"}"#, "--json"]).unwrap()).unwrap();
+        assert_eq!((shown["id"].as_i64(), shown["enabled"].as_bool(), shown["tag"].as_str()), (Some(1), Some(true), Some("z")), "{noun}");
+        assert!(enabled(&f, noun), "{noun}");
+        assert_eq!(err(run(&f, &[noun, "update", "1", "--data", r#"{"id":7}"#])), "nothing to change: give --set field=value or --file");
+
+        // Half an update is told apart from a refused one.
+        if !port.is_empty() {
+            let taken = format!("{port}={}", if noun == "rule" { "9090" } else { "20000" });
+            let end = if noun == "rule" { "tag=z" } else { "end_port=20010" };
+            let half = err(run(&f, &[noun, "update", "1", "--set", "protocol=icmp", "--set", "enabled=false"]));
+            assert!(half.starts_with(&format!("{noun} 1 is disabled now, but its other fields did not change: PUT ")), "{half}");
+            assert!(!enabled(&f, noun), "{noun}");
+            // Off, it may take the port of another one; it cannot be turned on there.
+            let half = err(run(&f, &[noun, "update", "1", "--set", &taken, "--set", end, "--set", "enabled=true"]));
+            assert!(half.starts_with(&format!("{noun} 1 is updated, but still disabled: POST ")), "{half}");
+            assert!(!enabled(&f, noun), "{noun}");
+        }
+    }
+    // The API takes the names in any case.
+    let f = fixture();
+    let add = r#"{"In_IP":"0.0.0.0","in_port":8080,"out_ip":"192.0.2.10","out_port":80,"Enabled":false}"#;
+    assert!(err(run(&f, &["rule", "add", "--data", add])).starts_with("a rule is always added enabled"));
+    assert_eq!(err(run(&f, &["rule", "add", "--data", r#"{"enabled":true,"ENABLED":false}"#])), "\"enabled\" is there twice");
+    run(&f, &["rule", "add", "--data", add, "--set", "enabled=true"]).unwrap();
+    run(&f, &["rule", "update", "1", "--data", r#"{"Enabled":false}"#]).unwrap();
+    assert!(!enabled(&f, "rule"));
+}
+
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
+#[test]
+fn a_rule_batch_does_what_enabled_says() {
+    let f = fixture();
+    let batch = |command: &str, body: &str| run(&f, &["rule", command, "--data", body]);
+    let rule = r#"{"in_ip":"0.0.0.0","in_port":8080,"out_ip":"192.0.2.10","out_port":80"#;
+    for command in ["batch", "validate"] {
+        let refused = err(batch(command, &format!(r#"{{"create":[{rule},"enabled":false}}]}}"#)));
+        assert!(refused.starts_with("a rule is always added enabled"), "{refused}");
+    }
+    assert!(err(batch("validate", &format!(r#"{rule},"enabled":false}}"#))).starts_with("a rule is always added enabled"));
+    batch("batch", &format!(r#"{{"Create":[{rule},"enabled":true}}]}}"#)).unwrap();
+    assert!(enabled(&f, "rule"));
+
+    let update = |more: &str| format!(r#"{{"update":[{{"id":1,"in_ip":"0.0.0.0","in_port":8080,"out_ip":"192.0.2.11","out_port":80{more}}}]"#);
+    batch("validate", &format!("{}}}", update(r#","enabled":false"#))).unwrap();
+    assert!(enabled(&f, "rule"));
+    batch("batch", &format!("{}}}", update(r#","Enabled":false"#))).unwrap();
+    assert!(!enabled(&f, "rule"));
+    let shown: Value = serde_json::from_str(&run(&f, &["rule", "show", "1"]).unwrap()).unwrap();
+    assert_eq!(shown["out_ip"], "192.0.2.11");
+    // Without it the state stays; with the same in both places it is one switch.
+    batch("batch", &format!("{}}}", update(""))).unwrap();
+    assert!(!enabled(&f, "rule"));
+    batch("batch", &format!(r#"{},"set_enabled":[{{"id":1,"enabled":true}}]}}"#, update(r#","enabled":true"#))).unwrap();
+    assert!(enabled(&f, "rule"));
+
+    let refused = err(batch("batch", &format!(r#"{},"set_enabled":[{{"id":1,"enabled":true}}]}}"#, update(r#","enabled":false"#))));
+    assert_eq!(refused, "\"update\" and \"set_enabled\" disagree about rule 1");
+    assert_eq!(err(batch("batch", &format!("{}}}", update(r#","enabled":1"#)))), "enabled is true or false");
+    assert!(enabled(&f, "rule"));
+}
+
+#[test]
+fn a_switch_that_would_do_nothing_is_refused() {
+    let t = scripted(&[]);
+    for words in [["rule", "add", "--disabled"], ["ipv6", "add", "--disabled"], ["rule", "list", "--disabled"]] {
+        assert_eq!(err(run_on(&t, &words)), "flag --disabled does not apply here", "{words:?}");
+    }
+    let t = scripted(&[(200, "{}")]);
+    run_on(&t, &["plugin", "record-set", "ddns", "profiles", "home", "--data", "{}", "--disabled"]).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&t.calls.lock().unwrap()[0].2).unwrap(), json!({"data": {}, "enabled": false}));
+}
+
+#[test]
+fn an_ipv6_assignment_is_added_enabled_unless_told_otherwise() {
+    for (extra, want) in [(None, true), (Some("enabled=true"), true), (Some("enabled=false"), false)] {
+        let t = scripted(&[(200, r#"{"id":1}"#)]);
+        let mut words = vec!["ipv6", "add", "--set", "parent_interface=eth0"];
+        words.extend(extra.iter().flat_map(|set| ["--set", *set]));
+        assert_eq!(run_on(&t, &words).unwrap(), "added ipv6 1\n");
+        let body: Value = serde_json::from_str(&t.calls.lock().unwrap()[0].2).unwrap();
+        assert_eq!(body, json!({"parent_interface": "eth0", "enabled": want}));
+    }
+    // Its update takes the state with the other fields.
+    let t = scripted(&[(200, r#"[{"id":1,"parent_interface":"eth0","enabled":true}]"#), (200, r#"{"id":1}"#)]);
+    run_on(&t, &["ipv6", "update", "1", "--set", "enabled=false"]).unwrap();
+    let calls = t.calls.lock().unwrap().clone();
+    assert_eq!((calls.len(), calls[1].0.as_str()), (2, "PUT"));
+    assert_eq!(serde_json::from_str::<Value>(&calls[1].2).unwrap(), json!({"id": 1, "parent_interface": "eth0", "enabled": false}));
+}
+
+#[test]
+fn help_never_runs_a_command() {
+    // Without a daemon: a command that ran would fail to connect.
+    let cli = |words: &[&str]| -> String {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let words = strings(words);
+        if words[0] == "plugin" {
+            let mut rest = words[2..].to_vec();
+            rest.extend(strings(&["--socket", "/nowhere/api.sock"]));
+            run_plugin_api_cli(&words[1], &rest, &mut out).unwrap();
+        } else {
+            let (handled, result) = run_api_cli(&words, &mut out, &mut err);
+            assert!(handled);
+            result.unwrap();
+        }
+        String::from_utf8(out).unwrap()
+    };
+    for sub in PLUGIN_API_COMMANDS.iter().chain(PLUGIN_INSTALL_COMMANDS) {
+        for words in [vec!["plugin", *sub, "--help"], vec!["plugin", *sub, "upnp", "-h"], vec!["plugin", *sub, "help"]] {
+            let text = cli(&words);
+            assert!(text.starts_with("Usage:\n  veer plugin ") && text.contains(sub) && text.contains("--socket PATH"), "{words:?}: {text}");
+        }
+    }
+    assert_eq!(cli(&["plugin", "disable", "upnp", "--help"]).lines().nth(1).unwrap().split("  ").nth(1), Some("veer plugin enable|disable ID"));
+    assert!(cli(&["plugin", "install", "--help"]).contains("install or update from a .veerpkg"));
+    assert!(!cli(&["plugin", "install", "--help"]).contains("uninstall"));
+    for sub in TOKEN_KEY_COMMANDS {
+        for word in ["help", "--help"] {
+            let (mut out, mut note) = (Vec::new(), Vec::new());
+            run_token_key_cli(sub, &strings(&[word, "--socket", "/nowhere/api.sock"]), &mut out, &mut note).unwrap();
+            assert!(String::from_utf8(out).unwrap().starts_with("Usage:"), "token {sub} {word}");
+        }
+    }
+    for noun in KINDS.iter().map(|kind| kind.noun) {
+        for words in [vec![noun, "help"], vec![noun, "delete", "1", "--help"], vec![noun, "add", "-h"]] {
+            assert!(cli(&words).starts_with(&format!("Usage:\n  veer {noun} [list]\n")), "{words:?}");
+        }
+    }
+}
+
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
+#[test]
+fn the_examples_of_the_usage_work() {
+    for kind in KINDS {
+        let usage = kind_usage(kind.noun);
+        let mut object = Map::new();
+        apply_sets(kind, &mut object, kind.example).unwrap();
+        assert_eq!(object.len(), kind.example.len());
+        let line = usage.lines().find(|line| line.starts_with(&format!("  veer {} add --set {}", kind.noun, kind.example[0]))).unwrap();
+        // The others name interfaces, which this host does not have.
+        if ["rule", "range"].contains(&kind.noun) || (kind.noun == "site" && crate::edition::SITES) {
+            let words: Vec<&str> = line.split_whitespace().skip(1).collect();
+            assert_eq!(run(&fixture(), &words).unwrap(), format!("added {} 1\n", kind.noun));
+        }
+    }
+}
+
+#[cfg_attr(not(feature = "userspace-forward"), ignore = "needs userspace forwarding")]
 #[test]
 fn api_calls_any_route_and_show_prints_views() {
     let f = fixture();
@@ -216,6 +417,114 @@ fn plugin_commands_call_the_plugin_routes() {
     assert_eq!(err(run_on(&scripted(&[]), &["plugin", "show", "../x"])), "invalid plugin id \"../x\"");
 }
 
+fn run_with_input(transport: &dyn ApiTransport, words: &[&str], input: &[u8]) -> (String, Result<()>) {
+    let mut out = Vec::new();
+    let result = CliArgs::parse(&strings(&words[2..])).and_then(|args| run_plugin_api_command_with(words[1], &args, transport, &mut &input[..], &mut out));
+    (String::from_utf8(out).unwrap(), result)
+}
+
+/// Installing, updating, rolling back and removing a plugin through the
+/// local chain as root: the review, the confirmation, the result.
+#[test]
+fn plugins_are_installed_updated_rolled_back_and_removed_from_the_cli() {
+    use crate::plugin_package_trust::test_support::{build_plugin_package_for_test, PluginPackageTestSpec};
+    let dir = TempDir::new();
+    let cfg = Arc::new(crate::plugin_control_runtime::test_support::plugins_enabled_test_config(Config { plugins_dir: dir.join("plugins"), ..Default::default() }));
+    let db = open_test_db();
+    let auth = Arc::new(new_web_auth(Arc::clone(&cfg), Some(db.db.clone()), None, WebAuthOptions::default()));
+    let t = InProcess { handler: build_api_handlers(cfg, Some(db.db.clone()), None, auth, None, None).local };
+    let package = |version: &'static str| {
+        let spec = PluginPackageTestSpec {
+            permissions: vec!["plugin.register"],
+            control: "exports.onReconcile = function () {};".into(),
+            ..PluginPackageTestSpec::new("cli_managed", version)
+        };
+        let path = dir.join(&format!("cli_managed-{version}.tar.gz"));
+        std::fs::write(&path, build_plugin_package_for_test(&spec)).unwrap();
+        path
+    };
+    let v1 = package("1.0.0");
+    // Anything but y: the review, and nothing changes.
+    let (out, result) = run_with_input(&t, &["plugin", "install", &v1], b"n\n");
+    assert_eq!(format!("{:#}", result.unwrap_err()), "not confirmed: nothing was changed (answer y, or pass --yes)");
+    assert!(out.starts_with("plugin cli_managed 1.0.0 (new)\n") && out.contains("UNSIGNED") && out.contains("plugin.register"), "{out}");
+    assert!(out.ends_with("Apply cli_managed 1.0.0? [y/N] "), "{out}");
+    let (out, result) = run_with_input(&t, &["plugin", "install", &v1], b"");
+    assert!(result.is_err() && out.ends_with("[y/N] \n"), "{out}");
+    assert!(run_on(&t, &["plugin", "list"]).unwrap().lines().all(|line| !line.starts_with("cli_managed")));
+    let (out, result) = run_with_input(&t, &["plugin", "install", &v1], b"y\n");
+    result.unwrap();
+    assert!(out.contains("? [y/N] install cli_managed 1.0.0\n"), "{out}");
+    let out = run_on(&t, &["plugin", "install", &package("2.0.0"), "--yes"]).unwrap();
+    assert!(out.starts_with("plugin cli_managed 1.0.0 -> 2.0.0\n") && out.contains("update cli_managed 2.0.0\n  watched for 10 minutes"), "{out}");
+    let history: Value = serde_json::from_str(&run_on(&t, &["plugin", "history", "cli_managed", "--json"]).unwrap()).unwrap();
+    let history_id = history[0]["id"].as_str().unwrap().to_string();
+    assert!(run_on(&t, &["plugin", "history", "cli_managed"]).unwrap().contains(&history_id));
+    let out = run_on(&t, &["plugin", "rollback", "cli_managed", &history_id, "-y"]).unwrap();
+    assert!(out.contains("2.0.0 -> 1.0.0") && out.contains("verified copy from this host's history") && out.contains("rollback cli_managed 1.0.0\n"), "{out}");
+    let (out, result) = run_with_input(&t, &["plugin", "uninstall", "cli_managed", "--purge-data"], b"yes\n");
+    result.unwrap();
+    assert!(out.starts_with("Uninstall plugin cli_managed and delete its data (records, files, secrets)? [y/N] ") && out.contains("uninstall cli_managed"), "{out}");
+    assert_eq!(err(run_on(&t, &["plugin", "install", "-"])), "give the package as a file: standard input answers the confirmation");
+    assert!(err(run_on(&t, &["plugin", "update", "cli_managed"])).contains("follows no repository"));
+    assert!(run_on(&t, &["plugin", "repos"]).unwrap().starts_with("ID"));
+}
+
+/// A repository installation applies its stages together; the approvals
+/// follow what the review showed.
+#[test]
+fn repository_installs_apply_their_stages_together() {
+    let signed = r#"{"id":"s1","plugin_id":"demo","version":"1.2.0","signed":true,"trusted":false,"publisher_status":"unknown","signer_name":"Acme","signer_id":"k1","privilege_digest":"d1","privilege_additions":["net.http"],"permissions":["net.http"],"dependencies":[{"id":"dep","version":">=2.0.0"}]}"#;
+    let tuf = r#"{"id":"s2","plugin_id":"dep","version":"2.0.0","existing_version":"1.0.0","signed":true,"trusted":true,"trust_source":"tuf","repository_id":"official","privilege_digest":"d2"}"#;
+    let plan: &'static str = Box::leak(format!(r#"{{"stages":[{signed},{tuf}],"reused":[{{"plugin_id":"base","version":"1.0.0"}}]}}"#).into_boxed_str());
+    let t = scripted(&[(200, plan), (200, r#"{"operation":"batch_apply","plugins":[{"plugin_id":"demo","version":"1.2.0","operation":"install"},{"plugin_id":"dep","version":"2.0.0","operation":"update"}]}"#)]);
+    let out = run_on(&t, &["plugin", "install", "--repository", "official", "demo@1.2.0", "--yes", "--remember-publisher"]).unwrap();
+    assert!(out.starts_with("already installed: base 1.0.0\nplugin demo 1.2.0 (new)\n"), "{out}");
+    let row = |label: &str, value: &str| format!("  {label:<17}{value}\n");
+    assert!(out.contains("Acme (k1), a publisher seen for the first time") && out.contains(&row("NEW permissions", "net.http")) && out.contains(&row("needs", "dep >=2.0.0")), "{out}");
+    assert!(out.contains(&format!("plugin dep 1.0.0 -> 2.0.0\n{}", row("signature", "verified by repository official"))), "{out}");
+    assert!(out.ends_with("install demo 1.2.0\nupdate dep 2.0.0\n"), "{out}");
+    let calls = t.calls.lock().unwrap().clone();
+    assert_eq!(calls[0], ("POST".into(), "/api/plugin-repositories/plan".into(), r#"{"plugin_id":"demo","repository_id":"official","version":"1.2.0"}"#.into()));
+    assert_eq!(calls[1].1, "/api/plugin-packages/apply-batch");
+    assert_eq!(
+        calls[1].2,
+        r#"{"stages":[{"approve_publisher":true,"approve_unsigned":false,"approved_privilege_digest":"d1","remember_publisher":true,"stage_id":"s1"},{"approve_publisher":false,"approve_unsigned":false,"approved_privilege_digest":"","remember_publisher":false,"stage_id":"s2"}]}"#
+    );
+
+    // update: the plugin's repository and the version it offers.
+    let t = scripted(&[
+        (200, r#"[{"plugin_id":"demo","current_version":"1.0.0","available_version":"1.2.0","repository_id":"official","status":"update_available","hold":false,"target":{"plugin_id":"demo","version":"1.2.0"}}]"#),
+        (200, r#"{"stages":[]}"#),
+    ]);
+    assert_eq!(run_on(&t, &["plugin", "update", "demo"]).unwrap(), "nothing to install\n");
+    assert_eq!(t.calls.lock().unwrap()[1].2, r#"{"plugin_id":"demo","repository_id":"official","version":"1.2.0"}"#);
+    let t = scripted(&[(200, r#"[{"plugin_id":"demo","current_version":"1.0.0","status":"held","hold":true,"reason":"held by policy"}]"#)]);
+    assert_eq!(run_on(&t, &["plugin", "update", "demo"]).unwrap(), "plugin demo: held (held by policy)\n");
+
+    // repos add reads the root from a file.
+    let dir = TempDir::new();
+    let root = dir.join("root.json");
+    std::fs::write(&root, br#"{"signed":{"_type":"root"}}"#).unwrap();
+    let t = scripted(&[(201, r#"{"id":"official"}"#)]);
+    let out = run_on(&t, &["plugin", "repos", "add", "official", "--metadata-url", "https://r.example/metadata/", "--targets-url", "https://r.example/targets/", "--root", &root]).unwrap();
+    assert_eq!(out, "added repository official; veer plugin repos refresh official reads its plugins\n");
+    assert_eq!(
+        t.calls.lock().unwrap()[0].2,
+        r#"{"channel":"stable","id":"official","metadata_url":"https://r.example/metadata/","name":"official","root":{"signed":{"_type":"root"}},"targets_url":"https://r.example/targets/"}"#
+    );
+    assert_eq!(err(run_on(&scripted(&[]), &["plugin", "repos", "add", "official"])), "--metadata-url is required");
+
+    // reload: the changes in the plugins directory, all or some.
+    let t = scripted(&[(200, r#"{"hot_reload":{"updates":[]}}"#), (200, r#"{"hot_reload":{"updates":[{"plugin_id":"b"}]}}"#)]);
+    assert_eq!(run_on(&t, &["plugin", "reload"]).unwrap(), "applied the changes in the plugins directory\n");
+    assert_eq!(run_on(&t, &["plugin", "reload", "a"]).unwrap(), "applied the changes of a\nstill waiting: b\n");
+    let calls = t.calls.lock().unwrap().clone();
+    assert_eq!((calls[0].1.as_str(), calls[0].2.as_str()), ("/api/plugins/reload", ""));
+    assert_eq!(calls[1].2, r#"{"plugin_ids":["a"]}"#);
+    assert_eq!(err(run_on(&scripted(&[]), &["plugin", "uninstall", "x", "--channel", "a"])), "flag --channel does not apply here");
+}
+
 #[test]
 fn flows_evict_sends_the_selectors() {
     let t = scripted(&[(200, r#"{"flows":3}"#)]);
@@ -223,6 +532,39 @@ fn flows_evict_sends_the_selectors() {
     assert_eq!(t.calls.lock().unwrap()[0].2, r#"{"client_ip":"192.168.1.0/24","egress_id":2}"#);
     assert!(err(run_on(&scripted(&[]), &["flows", "evict"])).starts_with("say which flows to evict"));
     assert_eq!(err(run_on(&scripted(&[]), &["flows", "evict", "--rule-id", "x"])), "--rule-id wants a number");
+}
+
+#[test]
+fn drops_waits_for_the_watch_and_lists_it() {
+    let finished = r#"{"state":"finished","seconds":1,"elapsed_seconds":1.0,"packets":9,"other_namespaces":4,"not_recorded":0,"entries_left_out":0,
+        "cards":[{"interface":"wan0","rx_missed":15,"rx_errors":0,"tx_errors":0}],
+        "entries":[
+            {"packets":8,"reason":"NO_SOCKET","reason_code":3,"function":"tcp_v4_rcv","interface":"wan0","ifindex":2,"protocol":"IPv4","transport":"TCP",
+             "example":{"length":60,"source":"192.0.2.1","source_port":40000,"destination":"198.51.100.7","destination_port":23}},
+            {"packets":1,"reason":"","reason_code":65537,"function":"","interface":"","ifindex":7,"protocol":"IPv6","transport":"UDP",
+             "example":{"length":90,"source":"2001:db8::1","source_port":1,"destination":"2001:db8::2","destination_port":2}}]}"#;
+    let t = scripted(&[(200, r#"{"state":"running","seconds":1,"elapsed_seconds":1.0}"#), (200, finished)]);
+    assert_eq!(
+        run_on(&t, &["drops", "--seconds", "1"]).unwrap(),
+        "\
+PACKETS  REASON     FUNCTION    INTERFACE  PROTOCOL  FIRST PACKET
+8        NO_SOCKET  tcp_v4_rcv  wan0       IPv4 TCP  192.0.2.1:40000 > 198.51.100.7:23
+1        #65537     -           #7         IPv6 UDP  [2001:db8::1]:1 > [2001:db8::2]:2
+wan0: the card counted 15 missed, 0 receive errors, 0 send errors
+4 packets dropped in other network namespaces (containers)
+"
+    );
+    let calls = t.calls.lock().unwrap();
+    assert_eq!((calls[0].0.as_str(), calls[0].1.as_str(), calls[0].2.as_str()), ("POST", "/api/diagnostics/drops", r#"{"seconds":1}"#));
+    assert_eq!((calls[1].0.as_str(), calls[1].1.as_str()), ("GET", "/api/diagnostics/drops"));
+    drop(calls);
+    let quiet = scripted(&[(200, r#"{"state":"finished","elapsed_seconds":10.0,"entries":[]}"#)]);
+    assert_eq!(run_on(&quiet, &["drops"]).unwrap(), "no packets dropped in 10.0 s\n");
+    let failed = [(200, r#"{"state":"finished","error":"no map"}"#)];
+    assert_eq!(err(run_on(&scripted(&failed), &["drops"])), "no map");
+    let (view, error) = printed_and_failed(&scripted(&failed), &["drops", "--json"]);
+    assert_eq!((view["state"].as_str(), error.as_str()), (Some("finished"), "no map"));
+    assert_eq!(err(run_on(&scripted(&[]), &["drops", "--seconds", "0"])), "--seconds wants a number above 0");
 }
 
 #[test]
@@ -322,7 +664,8 @@ fn the_local_socket_serves_the_cli() {
     let response = transport.call("GET", "/api/rules", None).unwrap();
     assert_eq!((response.status, String::from_utf8_lossy(&response.body).trim()), (200, "[]"));
     assert_eq!(response.header(READ_ONLY_HEADER), Some("0"));
-    let added = run_on(&transport, &["rule", "add", "--set", "in_ip=0.0.0.0", "--set", "in_port=8080", "--set", "out_ip=192.0.2.10", "--set", "out_port=80"]).unwrap();
+    let interfaces = ["--set", "in_interface=lo", "--set", "out_interface=lo"];
+    let added = run_on(&transport, &[&["rule", "add"], &interfaces[..], &["--set", "in_ip=0.0.0.0", "--set", "in_port=8080", "--set", "out_ip=192.0.2.10", "--set", "out_port=80"]].concat()).unwrap();
     assert_eq!(added, "added rule 1\n");
     runtime.block_on(server.shutdown(std::time::Duration::from_secs(5))).unwrap();
     assert!(transport.call("GET", "/api/rules", None).is_err());
@@ -332,6 +675,7 @@ fn the_local_socket_serves_the_cli() {
 /// and shutdown closing both.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg_attr(not(feature = "net-api"), ignore = "this build has no network API (edition::NET_API)")]
 fn the_daemon_serves_tcp_and_the_socket_and_read_only_mode_splits_them() {
     let dir = TempDir::new();
     let base = dir.0.to_string_lossy().into_owned();
@@ -340,8 +684,9 @@ fn the_daemon_serves_tcp_and_the_socket_and_read_only_mode_splits_them() {
     let db = open_test_db();
     // Port 0 means the default 8080: take a free one.
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port() as i64;
-    let cfg = Arc::new(Config { web_bind: "127.0.0.1".into(), web_port: port, web_token: "e2e-token-0123456789abcdef".into(), ..Default::default() });
-    let server = crate::api::start_api_in(cfg, Some(db.db.clone()), Some(Arc::new(ProcessManager::bare())), &base).unwrap();
+    let cfg = Arc::new(Config { web_bind: "127.0.0.1".into(), web_port: port, api_key: "e2e-token-0123456789abcdef".into(), ..Default::default() });
+    let host = crate::host_settings::ApiHost { base_dir: base.clone(), config_path: "config.json".into(), ..Default::default() };
+    let server = crate::api::start_api(cfg, Some(db.db.clone()), Some(Arc::new(ProcessManager::bare())), host).unwrap();
     assert!(server.serves_local());
     let addr = server.local_addr();
     let tcp = |method: &str, path: &str, body: &str| -> ApiResponse {
@@ -354,7 +699,7 @@ fn the_daemon_serves_tcp_and_the_socket_and_read_only_mode_splits_them() {
         parse_http_response(&raw).unwrap()
     };
     let socket = UnixSocketTransport { path: local_api_socket_path(&base) };
-    let rule = r#"{"in_ip":"0.0.0.0","in_port":8080,"out_ip":"192.0.2.10","out_port":80}"#;
+    let rule = r#"{"in_interface":"lo","out_interface":"lo","in_ip":"0.0.0.0","in_port":8080,"out_ip":"192.0.2.10","out_port":80}"#;
     let response = tcp("GET", "/api/rules", "");
     assert_eq!((response.status, response.header(READ_ONLY_HEADER)), (200, Some("0")));
 

@@ -14,6 +14,7 @@ use super::egress_nats::{load_effective_egress_nat_meta_by_ids, load_effective_e
 use super::rules::{load_effective_rule_meta_by_ids, load_effective_rule_protocol_by_ids, parse_optional_bool_query};
 use super::support::{process_manager_config, require_db, trimmed, write_error, write_internal_error, Pm};
 use super::write_json;
+use crate::dataplane_policy::{egress_target_id_for_rule_id, EgressTarget};
 use crate::db::{db_get_range_meta_by_ids, db_get_range_protocol_map_by_ids};
 use crate::gohttp::{Request, ResponseWriter};
 use crate::model::{
@@ -24,7 +25,7 @@ use crate::model::{
 use crate::procmgr_stats::{current_conn_count_for_protocol_datagrams, current_conn_count_for_protocol_with_icmp};
 
 /// Go `maxStatsPageSize`.
-pub const MAX_STATS_PAGE_SIZE: i64 = 500;
+pub const MAX_STATS_PAGE_SIZE: i64 = 5000;
 
 /// Go `statsListQuery`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +43,7 @@ impl Default for StatsListQuery {
 }
 
 /// Go `parseStatsListQuery`: page (default 1), page_size (default 20, at
-/// most 500), sort_key (one of `allowed`), sort_asc (default true).
+/// most 5000), sort_key (one of `allowed`), sort_asc (default true).
 pub fn parse_stats_list_query(r: &Request, allowed_sort_keys: &[&str]) -> Result<StatsListQuery, String> {
     let mut query = StatsListQuery::default();
     let values = r.query();
@@ -178,10 +179,25 @@ pub fn egress_nat_stats_sort_needs_all_meta(sort_key: &str) -> bool {
     matches!(sort_key, "parent_interface" | "child_interface" | "out_interface" | "out_source_ip" | "protocol" | "nat_type")
 }
 
-/// Go `populateEgressNATStatsItemsMeta`.
-pub fn populate_egress_nat_stats_items_meta(items: &mut [EgressNATStatsListItem], meta_by_id: &BTreeMap<i64, EgressNAT>) {
+/// Go `populateEgressNATStatsItemsMeta`. An item with the ID of an egress
+/// target gets the target's exit and plugin; it has no LAN interface,
+/// protocol or NAT type of its own (those come from the Egress NAT each
+/// steered flow matched).
+pub fn populate_egress_nat_stats_items_meta(
+    items: &mut [EgressNATStatsListItem],
+    meta_by_id: &BTreeMap<i64, EgressNAT>,
+    targets: &BTreeMap<i64, EgressTarget>,
+) {
     let empty = EgressNAT::default();
     for item in items {
+        if let Some(target) = targets.get(&item.egress_nat_stats_report__egress_natid) {
+            item.out_interface = target.out_interface.clone();
+            item.out_source_ip = target.out_source_ip.clone();
+            item.egress_id = target.egress_id;
+            item.plugin_id = target.plugin_id.clone();
+            item.remark = target.remark.clone();
+            continue;
+        }
         let meta = meta_by_id.get(&item.egress_nat_stats_report__egress_natid).unwrap_or(&empty);
         item.parent_interface = meta.parent_interface.clone();
         item.child_interface = meta.child_interface.clone();
@@ -384,7 +400,8 @@ pub fn handle_list_range_stats(w: &mut ResponseWriter, r: &mut Request, db: Opti
     write_json(w, 200, &resp);
 }
 
-/// Go `handleListEgressNATStats`.
+/// Go `handleListEgressNATStats`, and the plugins' egress targets: traffic
+/// steered to one counts for it, not for the Egress NAT it matched.
 pub fn handle_list_egress_nat_stats(w: &mut ResponseWriter, r: &mut Request, db: Option<&Db>, pm: Pm<'_>) {
     let query = match parse_stats_list_query(r, EGRESS_NAT_STATS_SORT_KEYS) {
         Ok(query) => query,
@@ -392,6 +409,7 @@ pub fn handle_list_egress_nat_stats(w: &mut ResponseWriter, r: &mut Request, db:
     };
     refresh_kernel_stats(pm);
     let stats_map = pm.map(|pm| pm.collect_egress_nat_stats()).unwrap_or_default();
+    let targets = pm.map(|pm| pm.egress_targets_by_rule_id()).unwrap_or_default();
     if stats_map.is_empty() {
         return write_json(w, 200, &paginate_egress_nat_stats_items(&[], &query));
     }
@@ -405,7 +423,7 @@ pub fn handle_list_egress_nat_stats(w: &mut ResponseWriter, r: &mut Request, db:
             Ok(meta) => meta,
             Err(err) => return write_internal_error(w, &err),
         };
-        populate_egress_nat_stats_items_meta(&mut result, &meta);
+        populate_egress_nat_stats_items_meta(&mut result, &meta, &targets);
     } else if query.sort_key == "current_conns" {
         let protocols = match load_effective_egress_nat_protocol_by_ids(db, &stats_ids, cfg.as_ref()) {
             Ok(protocols) => protocols,
@@ -427,7 +445,7 @@ pub fn handle_list_egress_nat_stats(w: &mut ResponseWriter, r: &mut Request, db:
             Ok(meta) => meta,
             Err(err) => return write_internal_error(w, &err),
         };
-        populate_egress_nat_stats_items_meta(resp.items.as_vec_mut(), &meta);
+        populate_egress_nat_stats_items_meta(resp.items.as_vec_mut(), &meta, &targets);
     }
     write_json(w, 200, &resp);
 }
@@ -441,7 +459,7 @@ pub fn handle_list_site_stats(w: &mut ResponseWriter, _r: &mut Request, pm: Pm<'
 
 /// Go `handleListCurrentConns`: the open connections of every rule, range,
 /// site and egress NAT (datagram flows counted for the protocols each one
-/// carries).
+/// carries), and of every plugin egress target (all of its flows).
 pub fn handle_list_current_conns(w: &mut ResponseWriter, _r: &mut Request, db: Option<&Db>, pm: Pm<'_>) {
     let (rule_stats, range_stats, site_counts, egress_nat_stats) = match pm {
         Some(pm) => {
@@ -479,7 +497,11 @@ pub fn handle_list_current_conns(w: &mut ResponseWriter, _r: &mut Request, db: O
         sites: site_counts.iter().map(|(id, current)| SiteCurrentConnsReport { site_id: *id, current_conns: *current }).collect::<Vec<_>>().into(),
         egress_nats: egress_nat_stats
             .iter()
-            .map(|(id, s)| EgressNATCurrentConnsReport { egress_natid: *id, current_conns: count(&egress_nat_protocols, id, s) })
+            .map(|(id, s)| EgressNATCurrentConnsReport {
+                egress_natid: *id,
+                current_conns: count(&egress_nat_protocols, id, s),
+                egress_id: u32::try_from(*id).ok().and_then(egress_target_id_for_rule_id).unwrap_or(0),
+            })
             .collect::<Vec<_>>()
             .into(),
     };

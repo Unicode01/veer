@@ -94,6 +94,8 @@ use veer_gocompat::log;
 use veer_gocompat::time::{GoDuration, GoTime};
 use veer_store::Db;
 
+use crate::dataplane_policy::EgressTarget;
+use crate::edition;
 use crate::gosync::{Condvar, Mutex};
 use crate::host_network::InterfaceInfo;
 use crate::model::{
@@ -526,6 +528,9 @@ pub struct ManagedRuntimeState {
     pub managed_runtime_reload_interfaces: BTreeSet<String>,
     pub managed_runtime_reload_suppress_until: BTreeMap<String, GoTime>,
     pub managed_runtime_reload_retry_delay: GoDuration,
+    /// The pending reload is only the retry of one that left issues: any
+    /// other request takes its place instead of waiting for it.
+    pub managed_runtime_reload_retry_waiting: bool,
     pub managed_runtime_link_instances: BTreeMap<String, ManagedRuntimeLinkInstance>,
     pub managed_runtime_reload_last_requested_at: GoTime,
     pub managed_runtime_reload_last_request_source: String,
@@ -548,6 +553,10 @@ pub struct KernelState {
     pub kernel_range_engines: BTreeMap<i64, String>,
     pub kernel_egress_nat_engines: BTreeMap<i64, String>,
     pub kernel_flow_owners: BTreeMap<u32, KernelCandidateOwner>,
+    /// The plugins' egress targets the last reconcile gave the dataplane.
+    /// The flows steered to one count under its own rule ID, not under the
+    /// Egress NAT they matched.
+    pub egress_targets: Vec<EgressTarget>,
     pub kernel_maintenance_at: GoTime,
     pub kernel_attachment_check_at: GoTime,
     pub kernel_attachment_heal_at: GoTime,
@@ -555,6 +564,12 @@ pub struct KernelState {
     pub last_kernel_attachment_issue: String,
     pub last_kernel_attachment_heal_summary: String,
     pub last_kernel_attachment_heal_error: String,
+    /// The interfaces the plugin hooks name, from the last attachment check.
+    pub plugin_hook_links: BTreeSet<String>,
+    /// The interfaces a full re-evaluation was last asked for because their
+    /// plugin hook was missing, with their ifindexes, and when.
+    pub unhooked_links: BTreeMap<String, i64>,
+    pub unhooked_links_at: GoTime,
     pub kernel_pressure_snapshot: KernelRuntimePressureSnapshot,
 }
 
@@ -564,6 +579,7 @@ pub struct KernelState {
 pub struct KernelStatsState {
     pub kernel_rule_stats: BTreeMap<i64, RuleStatsReport>,
     pub kernel_range_stats: BTreeMap<i64, RangeStatsReport>,
+    /// The Egress NATs by ID, and the egress targets by kernel rule ID.
     pub kernel_egress_nat_stats: BTreeMap<i64, EgressNATStatsReport>,
     /// Go initializes it with `emptyKernelRuleStatsSnapshot()`.
     pub kernel_stats_snapshot: KernelRuleStatsSnapshot,
@@ -623,6 +639,9 @@ pub struct KernelNetlinkState {
     /// Set while the monitor runs (Go's buffered(1) wake channel).
     pub kernel_netlink_recover_wake: Option<Arc<Notify>>,
     pub kernel_netlink_retry_at: GoTime,
+    /// When the last redistribution for rules that wait for an interface or
+    /// address is or was due (`redistribute_for_host_change_locked`).
+    pub host_change_redistribute_at: GoTime,
     pub kernel_netlink_recover_pending: bool,
     pub kernel_netlink_recover_source: String,
     pub kernel_netlink_recover_summary: String,
@@ -681,6 +700,14 @@ pub struct ProcessManager {
     pub plugin_mutation_gate: PluginMutationGate,
     /// The terminal table (crate::device_table); None in bare managers.
     pub device_table: Option<crate::device_table::DeviceTable>,
+    /// Receive packet steering (crate::receive_steering); None in bare
+    /// managers.
+    pub receive_steering: Option<crate::receive_steering::ReceiveSteering>,
+    /// Where the plugins' hooks send what they take, as of the last
+    /// reconcile of the plugin dataplane.
+    pub hook_outputs: Mutex<Vec<crate::device_table::HookOutput>>,
+    /// The packet drop watch (crate::drop_watch); locks itself.
+    pub drop_watch: crate::drop_watch::DropWatch,
     /// The last kernel memory view (crate::kernel_memory); locks itself.
     pub kernel_memory: crate::kernel_memory::KernelMemoryCache,
     /// The device inventory's LAN interfaces and probe pacing
@@ -702,6 +729,9 @@ pub struct ProcessManager {
     /// Go `panelRelay` (an `atomic.Value` holding a string); see
     /// notePanelRelayForward.
     pub panel_relay: Mutex<String>,
+    /// The settings that apply while the daemon runs (host_config.rs),
+    /// set when the API starts.
+    pub live_config: OnceLock<Arc<crate::host_config::LiveConfig>>,
     /// Set by changes that can move the managed network fingerprint.
     pub managed_runtime_drift_dirty: AtomicBool,
     /// True while the netlink monitor holds both its link and address
@@ -753,6 +783,9 @@ impl ProcessManager {
             plugin_catalog_cache: PluginCatalogCache::default(),
             plugin_mutation_gate: PluginMutationGate::default(),
             device_table: None,
+            receive_steering: None,
+            hook_outputs: Mutex::new(Vec::new()),
+            drop_watch: Default::default(),
             kernel_memory: Default::default(),
             device_inventory: Default::default(),
             state: Mutex::new(PmState::default()),
@@ -762,6 +795,7 @@ impl ProcessManager {
             plugin_package_mu: Mutex::new(()),
             plugin_catalog_update: Mutex::new(PluginCatalogUpdateState::default()),
             panel_relay: Mutex::new(String::new()),
+            live_config: OnceLock::new(),
             managed_runtime_drift_dirty: AtomicBool::new(false),
             netlink_inventory_watched: AtomicBool::new(false),
             listener: Mutex::new(None),
@@ -822,9 +856,11 @@ pub fn new_process_manager(db: Db, cfg: Arc<Config>, binary_hash: &str) -> Resul
         drop(ln);
         let _ = std::fs::remove_file(&sock_path);
     };
-    if let Err(err) = recover_plugin_package_state_if_present(&cfg, &db) {
-        abandon(ln);
-        return Err(err.context("recover plugin package state"));
+    if edition::PLUGIN_HOST {
+        if let Err(err) = recover_plugin_package_state_if_present(&cfg, &db) {
+            abandon(ln);
+            return Err(err.context("recover plugin package state"));
+        }
     }
     if let Err(err) = recover_pending_plugin_resource_migrations(&db) {
         abandon(ln);
@@ -836,6 +872,9 @@ pub fn new_process_manager(db: Db, cfg: Arc<Config>, binary_hash: &str) -> Resul
         // startup.
         log::printf!("plugin network recovery incomplete; affected resources remain fenced: {err:#}");
     }
+    // Before the engines size their maps; for the life of the process.
+    #[cfg(target_os = "linux")]
+    crate::kernel_capacity::configure_kernel_map_allocation(cfg.kernel_maps_preallocate, &crate::kernel_runtime_linux::kernel_release());
 
     let pm = Arc::new(ProcessManager {
         db: Some(db.clone()),
@@ -847,6 +886,7 @@ pub fn new_process_manager(db: Db, cfg: Arc<Config>, binary_hash: &str) -> Resul
         ipv6_runtime: new_ipv6_assignment_runtime(),
         kernel_runtime: new_kernel_rule_runtime(&cfg),
         device_table: Some(crate::device_table::new_device_table(&cfg, Some(db.clone()))),
+        receive_steering: crate::receive_steering::new_receive_steering(&cfg),
         listener: Mutex::new(Some(ln)),
         ..ProcessManager::bare()
     });
@@ -867,6 +907,11 @@ pub fn new_process_manager(db: Db, cfg: Arc<Config>, binary_hash: &str) -> Resul
     let control = new_plugin_control_runtime(&db, &cfg, Arc::downgrade(&pm));
     let _ = pm.plugin_control_runtime.set(control.clone());
     if let Some(manager) = plugin_control_manager(control.as_ref()) {
+        // Not in unit tests: they run in parallel, and a manager must not take
+        // the file of a hand-over test.
+        if !cfg!(test) {
+            manager.adopt_handed_off_processes();
+        }
         let secrets = match manager.require_plugin_secret_store() {
             Ok(secrets) => secrets,
             Err(err) => {
@@ -911,7 +956,7 @@ pub fn new_process_manager(db: Db, cfg: Arc<Config>, binary_hash: &str) -> Resul
     pm.managed_runtime_reload_loop.store(true, Ordering::SeqCst);
     runtime.spawn(pm.clone().managed_runtime_reload_loop());
     runtime.spawn(pm.clone().redistribute_loop());
-    if cfg.plugins_enabled() {
+    if edition::PLUGIN_HOST && cfg.plugins_enabled() {
         runtime.spawn(pm.clone().plugin_repository_refresh_loop());
     } else {
         pm.plugin_repository_refresh_done.close();

@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const domStub = require('./dom_stub.js');
 const vm = require('node:vm');
 
 function createInput(name) {
@@ -101,7 +102,6 @@ function createHarness() {
     'common.family.mixed': 'Mixed',
     'tab.diagnostics': 'Diagnostics',
     'interface.picker.placeholder': 'Search or select interface...',
-    'interface.search.placeholder': 'Filter interfaces...',
     'interface.search.noResults': 'No matching interfaces',
     'errors.operationFailed': 'Operation failed: {{message}}',
     'errors.actionFailed': '{{action}} failed: {{message}}',
@@ -121,7 +121,6 @@ function createHarness() {
     'egressNAT.scope.allChildren': 'All Eligible Child Interfaces',
     'egressNAT.scope.self': 'Selected Interface',
     'egressNAT.form.childInterfaceAll': 'All Eligible Child Interfaces',
-    'egressNAT.form.interfaceSearchPlaceholder': 'Filter interfaces...',
     'egressNAT.form.outInterfaceHintAuto': 'Auto-selected a likely uplink interface: {{name}}. You can still change it manually.',
     'validation.required': 'This field is required.',
     'validation.invalidID': 'The ID is invalid.',
@@ -136,6 +135,11 @@ function createHarness() {
     'validation.ruleBatchRequired': 'At least one batch operation is required.',
     'validation.sourceIPBackendFamily': 'Backend source IP must match the backend IP family.',
     'validation.rangeOrder': 'The start port must not exceed the end port.',
+    'runtimeReason.kernelOnly': 'Not forwarded: this build has no userspace forwarding, only the kernel forwards.',
+    'runtimeReason.notForwarded': 'Not forwarded: {{reason}} (this build has no userspace forwarding)',
+    'rule.engine.effective.none': 'Not forwarded',
+    'validation.kernelOnlyInterface': 'Only the kernel forwards in this build: choose both the inbound and the outbound interface.',
+    'validation.kernelOnlyLocal': 'Only the kernel forwards in this build: the target cannot be an address of this host.',
     'runtimeReason.kernelMixedFamily': 'The kernel dataplane does not support mixed IPv4/IPv6 forwarding yet.',
     'runtimeReason.kernelTransparentIPv6': 'The kernel dataplane does not support transparent IPv6 rules yet.',
     'runtimeReason.xdpGenericDisabled': 'XDP generic/mixed attachment is turned off (`xdp_generic` is false); only native (driver) mode can be used.',
@@ -173,7 +177,6 @@ function createHarness() {
     'validation.managedNetworkReservationMACConflict': 'That MAC is already claimed by fixed lease #{{id}}.',
     'validation.managedNetworkReservationIPConflict': 'That IPv4 is already claimed by fixed lease #{{id}}.',
     'validation.managedNetworkIPv4Required': 'Fill in the IPv4 gateway CIDR when IPv4 is enabled.',
-    'validation.managedNetworkIPv6Required': 'Select the IPv6 parent interface and parent prefix when IPv6 is enabled.',
     'validation.managedNetworkBridgeUplinkConflict': 'The bridge interface must be different from the uplink interface.',
     'validation.managedNetworkBridgeMode': 'Choose whether to create a new bridge or use an existing interface.',
     'validation.managedNetworkBridgeMissing': 'The selected bridge interface does not exist on this host.',
@@ -208,7 +211,6 @@ function createHarness() {
     'managedNetworkCandidate.action.edit': 'Edit Fixed Lease',
     'managedNetworkCandidate.action.fill': 'Fill Form',
     'managedNetworkCandidate.list.ipv4Candidates': 'IPv4 Candidates',
-    'managedNetworkCandidate.list.ipv4CandidateCount': '{{count}} candidates',
     'managedNetworkCandidate.list.empty': 'No guest MAC candidates discovered yet.',
     'managedNetwork.list.reservations': '{{count}} fixed lease(s)',
     'managedNetwork.repair.action': 'Repair Network',
@@ -466,6 +468,12 @@ function createHarness() {
   const notifications = [];
   const pendingRows = {};
   const app = {
+    ...domStub,
+    // A full build: every part (auth.js).
+    hasPart: () => true,
+    createNode(tagName, options) {
+      return { tagName, className: (options && options.className) || '', textContent: (options && options.text) || '' };
+    },
     state: {
       rules: { data: [], selectedIds: new Set(), batchDeleting: false },
       sites: { data: [] },
@@ -1051,6 +1059,7 @@ function createHarness() {
         if (pickerEl && opts.commitLabel !== false) pickerEl.value = this.interfaceOptionLabel(exact);
         return { value: exact.name, item: exact, items, text };
       }
+      if (text === hiddenEl.value) return { value: text, item: null, items, text };
       const matches = this.filterInterfaceItems(items, text);
       if (matches.length === 1) {
         hiddenEl.value = matches[0].name;
@@ -1064,7 +1073,7 @@ function createHarness() {
       const currentValue = hiddenEl ? String(hiddenEl.value || '').trim() : '';
       const currentText = String(pickerEl && pickerEl.value || '').trim();
       if (!currentText) return currentValue;
-      const result = this.syncInterfacePickerSelection(hiddenEl, pickerEl, Object.assign({}, options || {}, { commitLabel: true }));
+      const result = this.syncInterfacePickerSelection(hiddenEl, pickerEl, Object.assign({}, options || {}, { commitLabel: false }));
       if (result && result.value) return result.value;
       return currentText;
     },
@@ -1178,6 +1187,7 @@ function createHarness() {
   };
 
   const documentRef = {
+    createElement: createInput,
     hidden: false,
     activeElement: null,
     listeners: {},
@@ -1435,6 +1445,31 @@ test('getRuleEngineInfo uses translated runtime reason in badge title', () => {
   assert.match(info.title, /mixed IPv4\/IPv6 forwarding yet/);
 });
 
+test('a rule nothing forwards says so in a build with the kernel dataplane only', () => {
+  const { app } = createHarness();
+
+  const info = app.getRuleEngineInfo({ effective_engine: 'none', fallback_reason: 'kernel dataplane does not support mixed IPv4/IPv6 forwarding' });
+  assert.deepEqual([info.badgeClass, info.badgeText, info.hintText], ['badge-error', 'Not forwarded', '']);
+  assert.equal(app.getRuleEngineInfo({ effective_engine: 'none', enabled: false }).badgeClass, 'badge-disabled');
+  assert.match(info.title, /mixed IPv4\/IPv6 forwarding yet/);
+
+  const suffix = ' (this build of veer has no userspace forwarding)';
+  assert.equal(
+    app.translateRuntimeReason('not forwarded: kernel dataplane does not support mixed IPv4/IPv6 forwarding' + suffix),
+    'Not forwarded: The kernel dataplane does not support mixed IPv4/IPv6 forwarding yet. (this build has no userspace forwarding)'
+  );
+  assert.equal(
+    app.translateRuntimeReason('not forwarded: the table is full (64/64)' + suffix),
+    'Not forwarded: the table is full (64/64) (this build has no userspace forwarding)'
+  );
+  assert.equal(
+    app.translateRuntimeReason('not forwarded: this build of veer has no userspace forwarding'),
+    'Not forwarded: this build has no userspace forwarding, only the kernel forwards.'
+  );
+  assert.match(app.translateValidationMessage('in_interface is required: this build of veer forwards in the kernel only'), /choose both the inbound and the outbound/);
+  assert.match(app.translateValidationMessage('out_ip must not be an address of this host: this build of veer forwards in the kernel only'), /cannot be an address of this host/);
+});
+
 test('getAddressFamilyInfo identifies ipv6 and mixed routes', () => {
   const { app } = createHarness();
 
@@ -1502,7 +1537,7 @@ test('formatEgressNATChildScope shows selected-interface label for single-target
   assert.equal(app.formatEgressNATChildScope('', 'vmbr1'), 'All Eligible Child Interfaces');
 });
 
-test('formatEgressNATStatsChildScope shows ALL for wildcard parent takeover', () => {
+test('formatEgressNATStatsChildScope shows ALL for a wildcard parent and nothing for a single-target one', () => {
   const { app } = createHarness();
   app.interfaces = [
     { name: 'vmbr1', kind: 'bridge' },
@@ -1514,8 +1549,8 @@ test('formatEgressNATStatsChildScope shows ALL for wildcard parent takeover', ()
   assert.equal(app.formatEgressNATTableChildScope('', 'tap100i0'), 'Selected Interface');
   assert.equal(app.formatEgressNATTableChildScope('', 'enp1s0'), 'Selected Interface');
   assert.equal(app.formatEgressNATStatsChildScope('', 'vmbr1'), 'ALL');
-  assert.equal(app.formatEgressNATStatsChildScope('', 'tap100i0'), 'Selected Interface');
-  assert.equal(app.formatEgressNATStatsChildScope('', 'enp1s0'), 'Selected Interface');
+  assert.equal(app.formatEgressNATStatsChildScope('', 'tap100i0'), '');
+  assert.equal(app.formatEgressNATStatsChildScope('', 'enp1s0'), '');
 });
 
 test('populateEgressNATInterfaceSelectors filters standalone physical target from outbound list', () => {
@@ -2326,7 +2361,7 @@ test('loadManagedNetworkRuntimeStatus renders compact recovery badge', async () 
 
   assert.deepEqual(calls, [{ method: 'GET', path: '/api/managed-networks/runtime-status' }]);
   assert.equal(elements.managedNetworkRuntimeStatusBtn.hidden, false);
-  assert.equal(elements.managedNetworkRuntimeStatusBtn.textContent, 'Recovered');
+  assert.equal(elements.managedNetworkRuntimeStatusBtn.childNodes[1].textContent, 'Recovered');
   assert.match(elements.managedNetworkRuntimeStatusBtn.title, /Auto recovery completed successfully/);
   assert.match(elements.managedNetworkRuntimeStatusBtn.title, /Triggered Interfaces: tap100i0,vmbr1/);
   assert.match(elements.managedNetworkRuntimeStatusBtn.title, /Applied Summary: networks=1/);
@@ -2349,7 +2384,7 @@ test('loadManagedNetworkRuntimeStatus renders partial warning badge', async () =
   await app.loadManagedNetworkRuntimeStatus();
 
   assert.equal(elements.managedNetworkRuntimeStatusBtn.hidden, false);
-  assert.equal(elements.managedNetworkRuntimeStatusBtn.textContent, 'Partial');
+  assert.equal(elements.managedNetworkRuntimeStatusBtn.childNodes[1].textContent, 'Partial');
   assert.match(elements.managedNetworkRuntimeStatusBtn.title, /Targeted reload completed with runtime apply errors/);
   assert.match(elements.managedNetworkRuntimeStatusBtn.title, /Error: ipv6 assignment runtime reconcile: apply failed/);
 });
@@ -2802,6 +2837,113 @@ test('awaitAutoRefreshResume holds an in-flight response until interaction ends'
   assert.equal(resumed, true);
 });
 
+// core.js alone; the test answers each request and ends each hold itself.
+function createRequestHarness() {
+  const window = {};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'web', 'js', 'core.js'), 'utf8'), {
+    window, document: { getElementById: () => null }, console
+  });
+  const app = window.VeerApp;
+  const requests = [];
+  const holds = [];
+  app.authFetch = (url, init, options) => new Promise((resolve, reject) => requests.push({
+    call: init.method + ' ' + url,
+    background: options.background,
+    answer: (body) => resolve({ ok: true, json: async () => body }),
+    fail: () => reject(new Error('network'))
+  }));
+  app.awaitAutoRefreshResume = () => new Promise((resolve) => holds.push(resolve));
+  app.isAuthenticated = () => !!app.state.session;
+  app.state.session = {};
+  const context = { id: 1, cancelled: false };
+  const poll = (url) => {
+    app.state.pollRequestContext = context;
+    const answer = app.apiCall('GET', url);
+    app.state.pollRequestContext = null;
+    return answer;
+  };
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  return { app, requests, holds, context, poll, settle };
+}
+
+test('an automatic refresh that a write overtook asks again', async () => {
+  const { app, requests, holds, poll, settle } = createRequestHarness();
+  const list = poll('/api/rules');
+  requests[0].answer(['old']);
+  await settle();
+  // Saved while the answer is held.
+  const save = app.apiCall('POST', '/api/rules', { id: 1 });
+  requests[1].answer({});
+  await save;
+  holds[0]();
+  await settle();
+  assert.deepEqual(requests.map((request) => request.call), ['GET /api/rules', 'POST /api/rules', 'GET /api/rules']);
+  assert.equal(requests[2].background, true);
+  requests[2].answer(['new']);
+  await settle();
+  holds[1]();
+  assert.deepEqual(await list, ['new']);
+
+  // Saved before the answer came, by a write that ended without one.
+  const late = poll('/api/rules');
+  const lost = app.apiCall('DELETE', '/api/rules?id=1');
+  requests[4].fail();
+  await assert.rejects(lost);
+  requests[3].answer(['old']);
+  await settle();
+  holds[2]();
+  await settle();
+  assert.equal(requests.length, 6);
+  requests[5].answer([]);
+  await settle();
+  holds[3]();
+  assert.deepEqual(await late, []);
+});
+
+test('an automatic refresh asks once when nothing was written, or nobody is signed in any more', async () => {
+  const { app, requests, holds, context, poll, settle } = createRequestHarness();
+  const list = poll('/api/plugins');
+  requests[0].answer(['same']);
+  await settle();
+  // A read, and what a plugin's page asks by itself, change nothing.
+  const read = app.apiCall('GET', '/api/rules');
+  const query = app.apiCall('POST', '/api/plugins/dns_core/actions/status', { payload: {} }, { background: true });
+  requests[1].answer([]);
+  requests[2].answer({});
+  await Promise.all([read, query]);
+  holds[0]();
+  assert.deepEqual(await list, ['same']);
+
+  const overtaken = async () => {
+    const at = requests.length;
+    const answer = poll('/api/plugins');
+    requests[at].answer(['old']);
+    await settle();
+    const save = app.apiCall('PUT', '/api/plugins/dns_core/resources/server/main', {});
+    requests[at + 1].answer({});
+    await save;
+    context.cancelled = true;
+    return answer;
+  };
+  // Stopped, as when the browser's tab is hidden, its answer still shows.
+  const stopped = overtaken();
+  await settle();
+  holds[1]();
+  await settle();
+  assert.equal(requests.length, 6);
+  requests[5].answer(['new']);
+  await settle();
+  holds[2]();
+  assert.deepEqual(await stopped, ['new']);
+
+  const signedOut = overtaken();
+  await settle();
+  app.state.session = null;
+  holds[3]();
+  assert.deepEqual(await signedOut, ['old']);
+  assert.equal(requests.length, 8);
+});
+
 test('retryFailedDataLoads retries only stale known failures and deduplicates loaders', async () => {
   const { app } = createHarness();
   const calls = [];
@@ -2836,6 +2978,78 @@ test('retryFailedDataLoads can immediately retry all known failures on demand', 
   await app.retryFailedDataLoads({ force: true, limit: 16 });
 
   assert.deepEqual(calls.sort(), ['ranges', 'rules', 'sites']);
+});
+
+test('retries of an automatic refresh carry its context, also in what they start later', async () => {
+  const { app } = createHarness();
+  const stale = Date.now() - 5000;
+  const seen = [];
+  const note = (name) => seen.push([name, app.state.pollRequestContext && app.state.pollRequestContext.id]);
+  app.isAuthenticated = () => true;
+  app.refreshDashboard = async () => note('refresh');
+  app.state.requestFailures = {
+    'GET /api/rules': { path: '/api/rules', at: stale },
+    'GET /api/sites': { path: '/api/sites', at: stale }
+  };
+  app.loadRules = async () => {
+    note('rules');
+    throw new Error('still down');
+  };
+  app.loadSites = async () => {
+    const inSameRefresh = app.keepPollRequestContext();
+    note('sites');
+    await Promise.resolve();
+    note('after an answer');
+    await inSameRefresh(async () => note('second request'));
+  };
+  const consoleError = console.error;
+  console.error = () => {};
+  try {
+    await app.runAutoRefresh();
+  } finally {
+    console.error = consoleError;
+  }
+  const id = app.state.pollRefreshSequence;
+  assert.deepEqual(seen, [['refresh', id], ['rules', id], ['sites', id], ['after an answer', null], ['second request', id]]);
+  assert.equal(app.state.pollRequestContext, null);
+});
+
+test('a refresh of a page without plugins reads the plugins once a minute', async () => {
+  const { app } = createHarness();
+  let reads = 0;
+  app.isAuthenticated = () => true;
+  app.refreshDashboard = async () => {};
+  app.state.plugins = { data: [] };
+  app.loadPlugins = async () => { reads += 1; };
+  const refresh = async (tab, age) => {
+    app.state.activeTab = tab;
+    app.state.plugins.readAt = Date.now() - age;
+    const before = reads;
+    await app.runAutoRefresh();
+    return reads - before;
+  };
+  assert.equal(await refresh('rules', 50000), 0);
+  assert.equal(await refresh('rules', 60000), 1);
+  assert.equal(await refresh('settings', 60000), 1);
+  // These read them with every refresh already.
+  assert.equal(await refresh('plugins', 60000), 0);
+  assert.equal(await refresh('plugin-wan', 60000), 0);
+});
+
+test('every list and state the panel reads has a loader that retries it', () => {
+  const { app } = createHarness();
+  const dir = path.join(__dirname, '..', 'web', 'js');
+  const read = (name) => fs.readFileSync(path.join(dir, name), 'utf8');
+  const paths = new Set();
+  // A path that ends in a slash goes on with an id: whoever opened that page asks again.
+  fs.readdirSync(dir).filter((name) => name.endsWith('.js')).forEach((name) => {
+    for (const match of read(name).matchAll(/apiCall\('GET', '([^'?]+)[^']*'/g)) if (!match[1].endsWith('/')) paths.add(match[1]);
+  });
+  const parts = read('settings.js').match(/const PARTS = \[([^\]]+)\]/)[1];
+  for (const match of parts.matchAll(/'([a-z-]+)'/g)) paths.add('/api/settings/' + match[1]);
+  assert.ok(paths.has('/api/settings/system') && paths.has('/api/settings/read-only-keys'), parts);
+  assert.ok(paths.size > 20, [...paths].join(' '));
+  assert.deepEqual([...paths].filter((item) => !app.requestFailureLoaders[item]), []);
 });
 
 test('polling refreshes only the active tab and skips overlapping ticks', async () => {

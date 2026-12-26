@@ -5,24 +5,59 @@ use std::collections::BTreeMap;
 
 use veer_plugin::js::{self, get as g};
 use veer_plugin::netconf::iface_name;
-use veer_plugin::{bail, Result, Value};
+use veer_plugin::{bail, json, Result, Value};
+
+use crate::crypto::{base64_encode, hex_encode, percent_encode, sha256};
 
 pub const MAX_PROFILES: usize = 32;
 pub const MIN_TTL: u32 = 60;
 pub const MAX_TTL: u32 = 86_400;
 pub const DEFAULT_TTL: u32 = 300;
+/// The free plans of Aliyun and DNSPod take no shorter one.
+pub const DEFAULT_TTL_ALIYUN_DNSPOD: u32 = 600;
 pub const MIN_INTERVAL_SECONDS: u64 = 60;
 pub const MAX_INTERVAL_SECONDS: u64 = 86_400;
 pub const DEFAULT_INTERVAL_SECONDS: u64 = 300;
 pub const MAX_URL_LEN: usize = 512;
 pub const MAX_BODY_LEN: usize = 4096;
 pub const MAX_HEADERS: usize = 16;
+/// DNSPod's line for everyone without a line of their own.
+pub const DEFAULT_LINE: &str = "默认";
+
+/// The name of a DNSPod line. Without one it is the default line, which the
+/// international site calls `Default`.
+pub fn dnspod_line(raw: &str) -> &str {
+    if raw.is_empty() || raw.eq_ignore_ascii_case("default") { DEFAULT_LINE } else { raw }
+}
+
+/// The host's limit for the key of a KV entry or a secret.
+const MAX_STORE_KEY_LEN: usize = 64;
+
+/// Registry suffixes of two labels: a name of three labels that ends in one is
+/// a domain of its own, not a host in the suffix. A rule for every short
+/// ending would break hosts in real zones such as `nas.ab.de`.
+const TWO_LABEL_SUFFIXES: &[&str] = &[
+    "ac.cn", "com.cn", "edu.cn", "gov.cn", "net.cn", "org.cn",
+    "com.hk", "edu.hk", "idv.hk", "net.hk", "org.hk", "com.mo", "net.mo", "org.mo",
+    "com.tw", "edu.tw", "idv.tw", "net.tw", "org.tw",
+    "ac.jp", "co.jp", "ne.jp", "or.jp", "ac.kr", "co.kr", "ne.kr", "or.kr",
+    "com.sg", "edu.sg", "net.sg", "org.sg", "com.my", "net.my", "org.my",
+    "co.id", "my.id", "or.id", "web.id", "ac.th", "co.th", "in.th", "or.th",
+    "com.ph", "net.ph", "org.ph", "com.vn", "net.vn", "org.vn",
+    "ac.in", "co.in", "net.in", "org.in", "co.il", "org.il",
+    "com.au", "edu.au", "id.au", "net.au", "org.au", "ac.nz", "co.nz", "net.nz", "org.nz",
+    "ac.uk", "co.uk", "ltd.uk", "me.uk", "net.uk", "org.uk", "plc.uk",
+    "com.pl", "net.pl", "org.pl", "com.tr", "net.tr", "org.tr", "com.ua", "net.ua", "org.ua",
+    "com.ar", "net.ar", "org.ar", "com.br", "net.br", "org.br", "com.mx", "net.mx", "org.mx",
+    "co.za", "net.za", "org.za", "eu.org",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provider {
     Cloudflare,
     Aliyun,
     Dnspod,
+    Huaweicloud,
     Webhook,
 }
 
@@ -32,8 +67,9 @@ impl Provider {
             "cloudflare" => Ok(Provider::Cloudflare),
             "aliyun" => Ok(Provider::Aliyun),
             "dnspod" => Ok(Provider::Dnspod),
+            "huaweicloud" => Ok(Provider::Huaweicloud),
             "webhook" => Ok(Provider::Webhook),
-            other => bail!("unsupported provider '{other}' (expected cloudflare, aliyun, dnspod, or webhook)"),
+            other => bail!("unsupported provider '{other}' (expected cloudflare, aliyun, dnspod, huaweicloud, or webhook)"),
         }
     }
 
@@ -42,6 +78,7 @@ impl Provider {
             Provider::Cloudflare => "cloudflare",
             Provider::Aliyun => "aliyun",
             Provider::Dnspod => "dnspod",
+            Provider::Huaweicloud => "huaweicloud",
             Provider::Webhook => "webhook",
         }
     }
@@ -140,7 +177,7 @@ pub struct Profile {
 
 impl Profile {
     pub fn from_record(record: &Value) -> Result<Self> {
-        let key = js::token(g(record, "key"));
+        let key = js::text(g(record, "key"));
         let record_enabled = !js::is_false(g(record, "enabled"));
         let data = g(record, "data");
         if !data.is_object() {
@@ -152,8 +189,8 @@ impl Profile {
             let raw = js::text(g(data, "name"));
             if raw.is_empty() { key.clone() } else { raw }
         };
-        if name.len() > 64 {
-            bail!("profile {key}: name exceeds 64 bytes");
+        if name.chars().count() > 64 {
+            bail!("profile {key}: name exceeds 64 characters");
         }
 
         let domain = normalize_domain(&js::text(g(data, "domain")), provider != Provider::Webhook)?;
@@ -188,12 +225,9 @@ impl Profile {
         if zone_id.len() > 128 || zone_id.chars().any(|c| c.is_whitespace() || c == '/' || c == '?' || c == '#') {
             bail!("profile {key}: zone_id contains invalid characters");
         }
-        let line = {
-            let raw = js::text(g(data, "line"));
-            if raw.is_empty() { "默认".to_string() } else { raw }
-        };
-        if line.len() > 64 {
-            bail!("profile {key}: line exceeds 64 bytes");
+        let line = dnspod_line(&js::text(g(data, "line"))).to_string();
+        if line.chars().count() > 64 {
+            bail!("profile {key}: line exceeds 64 characters");
         }
 
         let webhook_url = normalize_optional_http_url_template(&js::text(g(data, "webhook_url")), "webhook_url")?;
@@ -203,8 +237,8 @@ impl Profile {
             Value::Null => String::new(),
             _ => bail!("profile {key}: webhook_body must be a string"),
         };
-        if webhook_body.len() > MAX_BODY_LEN {
-            bail!("profile {key}: webhook_body exceeds {MAX_BODY_LEN} bytes");
+        if webhook_body.chars().count() > MAX_BODY_LEN {
+            bail!("profile {key}: webhook_body exceeds {MAX_BODY_LEN} characters");
         }
         let webhook_content_type = {
             let raw = js::text(g(data, "webhook_content_type"));
@@ -215,8 +249,8 @@ impl Profile {
         }
         let webhook_headers = parse_headers(g(data, "webhook_headers"))?;
         let webhook_expect = js::text(g(data, "webhook_expect"));
-        if webhook_expect.len() > 256 {
-            bail!("profile {key}: webhook_expect exceeds 256 bytes");
+        if webhook_expect.chars().count() > 256 {
+            bail!("profile {key}: webhook_expect exceeds 256 characters");
         }
 
         Ok(Profile {
@@ -256,7 +290,8 @@ impl Profile {
     ///   `("example.com", "@", "example.com")`.
     /// - If `record` is empty and `domain` has >= 3 labels (e.g. `"home.example.com"`):
     ///   splits first label as RR -> `("example.com", "home", "home.example.com")`.
-    /// - If `record` is empty and `domain` has 2 labels (e.g. `"example.com"`):
+    /// - If `record` is empty and `domain` has 2 labels (e.g. `"example.com"`) or is
+    ///   one label under a registry suffix of two (e.g. `"example.com.cn"`):
     ///   `("example.com", "@", "example.com")`.
     pub fn split_domain(&self) -> (String, String, String) {
         let domain = self.domain.trim_end_matches('.');
@@ -269,18 +304,42 @@ impl Profile {
             }
             return (domain.to_string(), self.record.clone(), format!("{}.{domain}", self.record));
         }
-        let labels: Vec<&str> = domain.split('.').collect();
-        if labels.len() >= 3 {
-            let rr = labels[0].to_string();
-            let root = labels[1..].join(".");
-            (root, rr, domain.to_string())
-        } else {
-            (domain.to_string(), "@".to_string(), domain.to_string())
+        match domain.split_once('.') {
+            Some((rr, root)) if root.contains('.') && !TWO_LABEL_SUFFIXES.contains(&root) => (root.to_string(), rr.to_string(), domain.to_string()),
+            _ => (domain.to_string(), "@".to_string(), domain.to_string()),
         }
     }
 
     pub fn fqdn(&self) -> String {
         self.split_domain().2
+    }
+
+    /// A digest of where an update goes, what it writes besides the address and
+    /// which answer it needs. With another one, an address sent before says
+    /// nothing. It is kept in the open, so of the credentials it only holds
+    /// when they were saved.
+    pub fn target(&self, creds: &Credentials) -> String {
+        let mut target = json!([
+            self.provider.as_str(),
+            self.domain,
+            self.record,
+            self.zone_id,
+            self.api_base,
+            self.line,
+            self.ttl,
+            self.proxied,
+            self.webhook_url,
+            self.webhook_method,
+            self.webhook_body,
+            self.webhook_content_type,
+            self.webhook_headers,
+            creds.saved_at,
+        ]);
+        // Left out when empty, so that the digests stored without it hold.
+        if let Some(parts) = target.as_array_mut().filter(|_| !self.webhook_expect.is_empty()) {
+            parts.push(json!(self.webhook_expect));
+        }
+        hex_encode(&sha256(target.to_string().as_bytes())[..8])
     }
 }
 
@@ -294,12 +353,16 @@ pub struct Credentials {
     pub secret_id: String,
     pub secret_key: String,
     pub login_token: String,
+    pub huawei_access_key: String,
+    pub huawei_secret_key: String,
     pub webhook_url: String,
     pub auth_header_name: String,
     pub auth_header_value: String,
     pub basic_user: String,
     pub basic_password: String,
     pub secret_token: String,
+    /// When they were saved, in milliseconds.
+    pub saved_at: u64,
 }
 
 impl Credentials {
@@ -319,12 +382,15 @@ impl Credentials {
             secret_id: js::text(g(v, "secret_id")),
             secret_key: js::text(g(v, "secret_key")),
             login_token: js::text(g(v, "login_token")),
+            huawei_access_key: js::text(g(v, "huawei_access_key")),
+            huawei_secret_key: js::text(g(v, "huawei_secret_key")),
             webhook_url: js::text(g(v, "webhook_url")),
             auth_header_name: js::text(g(v, "auth_header_name")),
             auth_header_value: js::text(g(v, "auth_header_value")),
             basic_user: js::text(g(v, "basic_user")),
             basic_password: js::text(g(v, "basic_password")),
             secret_token: js::text(g(v, "secret_token")),
+            saved_at: g(v, "saved_at").as_u64().unwrap_or(0),
         }
     }
 
@@ -333,6 +399,7 @@ impl Credentials {
             Provider::Cloudflare => !self.api_token.is_empty() || (!self.api_email.is_empty() && !self.api_key.is_empty()),
             Provider::Aliyun => !self.access_key_id.is_empty() && !self.access_key_secret.is_empty(),
             Provider::Dnspod => (!self.secret_id.is_empty() && !self.secret_key.is_empty()) || !self.login_token.is_empty(),
+            Provider::Huaweicloud => !self.huawei_access_key.is_empty() && !self.huawei_secret_key.is_empty(),
             Provider::Webhook => !self.webhook_url.is_empty() || !profile_webhook_url.is_empty(),
         }
     }
@@ -368,6 +435,11 @@ impl Credentials {
                     bail!("dnspod requires secret_id + secret_key (Tencent Cloud API 3.0) or login_token");
                 }
             }
+            Provider::Huaweicloud => {
+                if self.huawei_access_key.is_empty() || self.huawei_secret_key.is_empty() {
+                    bail!("huaweicloud requires huawei_access_key and huawei_secret_key");
+                }
+            }
             Provider::Webhook => {
                 // Webhook may have credentials in URL, headers, basic auth, or token, or none if profile URL is used.
                 if !self.basic_password.is_empty() && self.basic_user.is_empty() {
@@ -378,22 +450,31 @@ impl Credentials {
         Ok(())
     }
 
-    /// Replaces any non-empty secret value occurring in `text` with `[redacted]`.
+    /// Replaces the secret values occurring in `text`, also in the form they
+    /// have in a URL, with `[redacted]`.
     pub fn redact(&self, text: &str) -> String {
+        // A service that repeats what it was sent may show a part of a value
+        // (the token after "Bearer" or the ID), or what was made of two.
+        let basic = base64_encode(format!("{}:{}", self.basic_user, self.basic_password).as_bytes());
         let mut out = text.to_string();
         for secret in [
+            // First: another one can be a part of it.
+            self.webhook_url.as_str(),
             &self.api_token,
             &self.api_key,
             &self.access_key_secret,
             &self.secret_key,
             &self.login_token,
+            self.login_token.split_once(',').map_or("", |(_, token)| token.trim()),
+            &self.huawei_secret_key,
             &self.auth_header_value,
+            self.auth_header_value.split_whitespace().next_back().unwrap_or(""),
+            if self.basic_password.is_empty() { "" } else { &basic },
             &self.basic_password,
             &self.secret_token,
-            &self.webhook_url,
         ] {
             if secret.len() >= 4 {
-                out = out.replace(secret.as_str(), "[redacted]");
+                out = out.replace(secret, "[redacted]").replace(&percent_encode(secret), "[redacted]");
             }
         }
         out
@@ -407,6 +488,7 @@ impl Credentials {
             "has_aliyun_key": !self.access_key_id.is_empty() && !self.access_key_secret.is_empty(),
             "has_tc3_key": !self.secret_id.is_empty() && !self.secret_key.is_empty(),
             "has_login_token": !self.login_token.is_empty(),
+            "has_huawei_key": !self.huawei_access_key.is_empty() && !self.huawei_secret_key.is_empty(),
             "has_webhook_url": !self.webhook_url.is_empty(),
             "has_auth_header": !self.auth_header_name.is_empty() && !self.auth_header_value.is_empty(),
             "has_basic_auth": !self.basic_user.is_empty(),
@@ -415,13 +497,33 @@ impl Credentials {
     }
 }
 
+/// The name of a profile's credentials in the secret store.
 pub fn secret_key(profile_key: &str) -> String {
-    format!("cred_{}", js::token_str(profile_key))
+    store_key("cred_", profile_key)
+}
+
+/// The name of a profile's state in the KV store.
+pub fn state_key(profile_key: &str) -> String {
+    store_key("ddns_state_", profile_key)
+}
+
+/// A profile's key can be as long as the whole name may be: a digest stands for
+/// one that does not fit behind the prefix.
+fn store_key(prefix: &str, profile_key: &str) -> String {
+    let name = format!("{prefix}{profile_key}");
+    if name.len() <= MAX_STORE_KEY_LEN {
+        return name;
+    }
+    format!("{prefix}{}", hex_encode(&sha256(profile_key.as_bytes())[..16]))
 }
 
 fn parse_ttl(raw: &Value, provider: Provider) -> Result<u32> {
     if raw.is_null() {
-        return Ok(if provider == Provider::Cloudflare { 1 } else { DEFAULT_TTL });
+        return Ok(match provider {
+            Provider::Cloudflare => 1,
+            Provider::Aliyun | Provider::Dnspod => DEFAULT_TTL_ALIYUN_DNSPOD,
+            Provider::Huaweicloud | Provider::Webhook => DEFAULT_TTL,
+        });
     }
     let Some(n) = raw.as_i64() else {
         bail!("ttl must be an integer");

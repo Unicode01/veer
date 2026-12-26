@@ -46,7 +46,9 @@ pub fn handle_list_rules(w: &mut ResponseWriter, r: &mut Request, db: Option<&Db
     let mut statuses: Vec<RuleStatus> = Vec::new();
     for rule in &rules {
         let mut item = build_rule_status(pm, rule, rule_runtime_status(rule, &running_rules, &failed_rules));
-        item.runtime_error = rule_errors.get(&rule.id).cloned().unwrap_or_default();
+        if let Some(error) = rule_errors.get(&rule.id) {
+            item.runtime_error = error.clone();
+        }
         if item.runtime_error.is_empty() && rule.enabled && rule.transparent {
             item.runtime_error = transparent_err.clone();
         }

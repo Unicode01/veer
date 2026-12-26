@@ -450,6 +450,8 @@ fn root_kernel_netfilter_plugin_pipeline_integration() {
     let failed = rt.reconcile(&with_builtin(vec![broken])).state_for(drop_plugin.id()).unwrap();
     assert!(failed.attached && !failed.error.is_empty() && failed.reason.contains("previous links preserved"), "failed state = {failed:?}");
     assert!(!ping(&ns.0, "-4", "127.0.0.1"), "previous drop link was not preserved");
+    let restored = reconcile(&drop_plugin, 2);
+    assert!(restored.reason.is_empty(), "the refused update left its reason behind: {restored:?}");
 
     reconcile(&plugin, 2);
     assert!(ping(&ns.0, "-4", "127.0.0.1") && ping(&ns.0, "-6", "::1"));

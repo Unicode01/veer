@@ -86,14 +86,24 @@ impl Drop for EgressNATIntegrationTopology {
     }
 }
 
-/// Go `setupEgressNATIntegrationTopology`.
+/// Go `setupEgressNATIntegrationTopology`: the client on a port of a bridge.
 pub fn setup_egress_nat_integration_topology() -> EgressNATIntegrationTopology {
+    setup_egress_nat_topology(true)
+}
+
+/// Go `setupEgressNATIntegrationDirectTopology`: no bridge, `bridge_if` is
+/// the host's end of the client's link itself and `child_host_if` is empty.
+pub fn setup_egress_nat_integration_direct_topology() -> EgressNATIntegrationTopology {
+    setup_egress_nat_topology(false)
+}
+
+fn setup_egress_nat_topology(bridged: bool) -> EgressNATIntegrationTopology {
     let suffix = (std::process::id() % 100000).to_string();
     let mut topology = EgressNATIntegrationTopology {
         client_ns: format!("fwec{suffix}"),
         backend_ns: format!("fweb{suffix}"),
-        bridge_if: truncate_if_name(format!("vmbr{suffix}")),
-        child_host_if: truncate_if_name(format!("tap{suffix}")),
+        bridge_if: truncate_if_name(format!("{}{suffix}", if bridged { "vmbr" } else { "fwfr" })),
+        child_host_if: if bridged { truncate_if_name(format!("tap{suffix}")) } else { String::new() },
         client_ns_if: truncate_if_name(format!("fwcn{suffix}")),
         uplink_host_if: truncate_if_name(format!("fwup{suffix}")),
         backend_ns_if: truncate_if_name(format!("fwbn{suffix}")),
@@ -108,13 +118,16 @@ pub fn setup_egress_nat_integration_topology() -> EgressNATIntegrationTopology {
     must_run_dataplane_perf_cmd(&["ip", "netns", "add", &t.client_ns]);
     must_run_dataplane_perf_cmd(&["ip", "netns", "add", &t.backend_ns]);
 
-    must_run_dataplane_perf_cmd(&["ip", "link", "add", &t.bridge_if, "type", "bridge"]);
+    if bridged {
+        must_run_dataplane_perf_cmd(&["ip", "link", "add", &t.bridge_if, "type", "bridge"]);
+        must_run_dataplane_perf_cmd(&["ip", "link", "add", &t.child_host_if, "type", "veth", "peer", "name", &t.client_ns_if]);
+        must_run_dataplane_perf_cmd(&["ip", "link", "set", &t.child_host_if, "master", &t.bridge_if]);
+        must_run_dataplane_perf_cmd(&["ip", "link", "set", &t.child_host_if, "up"]);
+    } else {
+        must_run_dataplane_perf_cmd(&["ip", "link", "add", &t.bridge_if, "type", "veth", "peer", "name", &t.client_ns_if]);
+    }
     must_run_dataplane_perf_cmd(&["ip", "addr", "add", &format!("{EGRESS_NAT_BRIDGE_ADDR}/24"), "dev", &t.bridge_if]);
     must_run_dataplane_perf_cmd(&["ip", "link", "set", &t.bridge_if, "up"]);
-
-    must_run_dataplane_perf_cmd(&["ip", "link", "add", &t.child_host_if, "type", "veth", "peer", "name", &t.client_ns_if]);
-    must_run_dataplane_perf_cmd(&["ip", "link", "set", &t.child_host_if, "master", &t.bridge_if]);
-    must_run_dataplane_perf_cmd(&["ip", "link", "set", &t.child_host_if, "up"]);
     must_run_dataplane_perf_cmd(&["ip", "link", "set", &t.client_ns_if, "netns", &t.client_ns]);
 
     must_run_dataplane_perf_cmd(&["ip", "link", "add", &t.uplink_host_if, "type", "veth", "peer", "name", &t.backend_ns_if]);
@@ -132,7 +145,7 @@ pub fn setup_egress_nat_integration_topology() -> EgressNATIntegrationTopology {
         must_run_dataplane_perf_cmd(&["ip", "netns", "exec", ns, "ip", "route", "replace", "default", "via", gateway, "dev", nsif]);
     }
 
-    if dataplane_perf_disable_offloads() {
+    if dataplane_perf_disable_offloads() && bridged {
         best_effort_disable_dataplane_perf_offloads_on(&t.child_host_if, &t.uplink_host_if, (&t.client_ns, &t.client_ns_if), (&t.backend_ns, &t.backend_ns_if));
     }
     topology
@@ -505,12 +518,15 @@ const DATAPLANE_PERF_TCP_SOCKET_BUF: usize = 4 << 20;
 pub struct TcRuleMutationSteadyClient {
     ready: mpsc::Receiver<Result<(), String>>,
     handle: Option<JoinHandle<Result<String, String>>>,
+    stop: Arc<AtomicBool>,
 }
 
 /// Go `startTCRuleMutationSteadyClientWithDuration`.
 pub fn start_tc_rule_mutation_steady_client_with_duration(client_ns: &str, target: &str, duration: Duration) -> TcRuleMutationSteadyClient {
     let (ready_tx, ready_rx) = mpsc::channel();
     let target = target.to_string();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
     let handle = spawn_in_named_netns(client_ns, move || {
         // Go runTCRuleMutationSteadyClientHelper.
         let run = || -> Result<String, String> {
@@ -536,7 +552,7 @@ pub fn start_tc_rule_mutation_steady_client_with_duration(client_ns: &str, targe
             };
             exchange(&mut conn)?;
             let _ = ready_tx.send(Ok(()));
-            while Instant::now() < deadline {
+            while Instant::now() < deadline && !stopped.load(Ordering::Relaxed) {
                 exchange(&mut conn)?;
             }
             Ok(format!("DONE payload_bytes={total} elapsed_ms={}", duration.as_millis()))
@@ -547,7 +563,7 @@ pub fn start_tc_rule_mutation_steady_client_with_duration(client_ns: &str, targe
         }
         result
     });
-    TcRuleMutationSteadyClient { ready: ready_rx, handle: Some(handle) }
+    TcRuleMutationSteadyClient { ready: ready_rx, handle: Some(handle), stop }
 }
 
 impl TcRuleMutationSteadyClient {
@@ -566,10 +582,22 @@ impl TcRuleMutationSteadyClient {
     pub fn wait(mut self) -> Result<String, String> {
         self.handle.take().expect("steady client").join().unwrap_or_else(|_| Err("steady client panicked".into()))
     }
+
+    /// Whether the exchange goes on: neither failed nor over.
+    pub fn is_running(&self) -> bool {
+        self.handle.as_ref().is_some_and(|handle| !handle.is_finished())
+    }
+
+    /// Ends the exchange before its time.
+    pub fn finish(self) -> Result<String, String> {
+        self.stop.store(true, Ordering::Relaxed);
+        self.wait()
+    }
 }
 
 impl Drop for TcRuleMutationSteadyClient {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }

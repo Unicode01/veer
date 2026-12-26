@@ -70,6 +70,12 @@ macro_rules! go_json_struct {
             )*)?
         }
 
+        #[allow(dead_code)]
+        impl $name {
+            /// The JSON names of the fields.
+            pub const JSON_FIELDS: &'static [&'static str] = &[ $( $json, )* ];
+        }
+
         impl $crate::json::Marshal for $name {
             fn marshal_json(&self, e: &mut $crate::json::EncodeState) -> $crate::json::Result<()> {
                 let mut s = e.begin_struct();

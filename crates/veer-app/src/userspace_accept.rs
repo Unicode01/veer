@@ -26,18 +26,22 @@ pub fn userspace_tcp_budget() -> &'static UdpNatEntryBudget {
 /// One acquired unit of [`userspace_tcp_budget`], released on drop (Go's
 /// `defer userspaceTCPBudget.release()` / `budgetTCPConn.Close`).
 #[derive(Debug)]
-pub struct TcpBudgetPermit(());
+pub struct TcpBudgetPermit(&'static UdpNatEntryBudget);
 
 impl TcpBudgetPermit {
     /// Go `userspaceTCPBudget.tryAcquire()`.
     pub fn try_acquire() -> Option<TcpBudgetPermit> {
-        userspace_tcp_budget().try_acquire().then_some(TcpBudgetPermit(()))
+        TcpBudgetPermit::of(userspace_tcp_budget())
+    }
+
+    pub(crate) fn of(budget: &'static UdpNatEntryBudget) -> Option<TcpBudgetPermit> {
+        budget.try_acquire().then_some(TcpBudgetPermit(budget))
     }
 }
 
 impl Drop for TcpBudgetPermit {
     fn drop(&mut self) {
-        userspace_tcp_budget().release();
+        self.0.release();
     }
 }
 

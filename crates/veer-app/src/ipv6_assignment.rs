@@ -13,6 +13,7 @@ use anyhow::{anyhow, Result};
 use veer_sys::goip::{self, IpNet};
 use veer_sys::netutil;
 
+use crate::api_validation::{text_length_refusal, MAX_REMARK_CHARS};
 use crate::config::go_trim_space;
 use crate::gosync::{Mutex, MutexGuard, RwLock};
 use crate::host_network::{load_current_host_network_interfaces, HostNetworkInterface};
@@ -392,6 +393,9 @@ pub fn normalize_and_validate_ipv6_assignment(
         }
     } else if item.id != 0 {
         issue("id", "must be omitted when creating an ipv6 assignment");
+    }
+    if let Some(message) = text_length_refusal(&item.remark, MAX_REMARK_CHARS) {
+        issue("remark", &message);
     }
     if item.parent_interface.is_empty() {
         issue("parent_interface", "is required");

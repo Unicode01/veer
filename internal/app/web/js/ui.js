@@ -3,7 +3,9 @@
   if (!app) return;
 
   app.storageKeys = Object.assign({
-    activeTab: 'veer_active_tab'
+    activeTab: 'veer_active_tab',
+    startPage: 'veer_start_page',
+    pageSizes: 'veer_page_sizes'
   }, app.storageKeys || {});
   app.legacyStorageKeys = Object.assign({
     activeTab: 'forward_active_tab'
@@ -55,7 +57,6 @@
     clearIPv6AssignmentsFilter: app.$('clearIPv6AssignmentsFilter'),
     workersFilterMeta: app.$('workersFilterMeta'),
     workersSearchInput: app.$('workersSearchInput'),
-    refreshWorkersBtn: app.$('refreshWorkersBtn'),
     emptyAddRuleBtn: app.$('emptyAddRuleBtn'),
     emptyAddSiteBtn: app.$('emptyAddSiteBtn'),
     emptyAddRangeBtn: app.$('emptyAddRangeBtn'),
@@ -63,7 +64,6 @@
     emptyAddManagedNetworkReservationBtn: app.$('emptyAddManagedNetworkReservationBtn'),
     emptyAddEgressNATBtn: app.$('emptyAddEgressNATBtn'),
     emptyAddIPv6AssignmentBtn: app.$('emptyAddIPv6AssignmentBtn'),
-    emptyRefreshWorkersBtn: app.$('emptyRefreshWorkersBtn'),
     rulesPagination: app.$('rulesPagination'),
     sitesPagination: app.$('sitesPagination'),
     rangesPagination: app.$('rangesPagination'),
@@ -84,18 +84,13 @@
     pluginUIMeta: app.$('pluginUIMeta'),
     pluginUIFrame: app.$('pluginUIFrame'),
     closePluginUIBtn: app.$('closePluginUIBtn'),
-    pluginUpdateSelectionBar: app.$('pluginUpdateSelectionBar'),
-    pluginUpdateSelectionMeta: app.$('pluginUpdateSelectionMeta'),
-    applyPluginUpdateBtn: app.$('applyPluginUpdateBtn'),
     pluginManagerModal: app.$('pluginManagerModal'),
     pluginManagerTitle: app.$('pluginManagerTitle'),
     pluginManagerMeta: app.$('pluginManagerMeta'),
     pluginManagerNav: app.$('pluginManagerNav'),
     pluginManagerBody: app.$('pluginManagerBody'),
     closePluginManagerBtn: app.$('closePluginManagerBtn'),
-    addPluginBtn: app.$('addPluginBtn'),
     managePluginsAdvancedBtn: app.$('managePluginsAdvancedBtn'),
-    refreshPluginsBtn: app.$('refreshPluginsBtn'),
     pluginsPagination: app.$('pluginsPagination'),
     ruleStatsPagination: app.$('ruleStatsPagination'),
     siteStatsPagination: app.$('siteStatsPagination'),
@@ -108,7 +103,21 @@
     storedActiveTab = localStorage.getItem(app.legacyStorageKeys.activeTab);
     if (storedActiveTab !== null) localStorage.setItem(app.storageKeys.activeTab, storedActiveTab);
   }
-  app.state.activeTab = app.state.activeTab || storedActiveTab || 'rules';
+  // The page a panel opened without one in its address shows: the last
+  // visited one, or the one chosen in Settings.
+  app.getStartPage = function getStartPage() {
+    const page = localStorage.getItem(app.storageKeys.startPage) || '';
+    return /^[a-z0-9_-]+$/.test(page) ? page : '';
+  };
+  app.setStartPage = function setStartPage(page) {
+    if (page) localStorage.setItem(app.storageKeys.startPage, page);
+    else localStorage.removeItem(app.storageKeys.startPage);
+  };
+  app.rememberTab = function rememberTab(tabId) {
+    localStorage.setItem(app.storageKeys.activeTab, tabId);
+    localStorage.setItem(app.legacyStorageKeys.activeTab, tabId);
+  };
+  app.state.activeTab = app.state.activeTab || app.getStartPage() || storedActiveTab || 'rules';
   if (app.state.activeTab === 'workers' || app.state.activeTab === 'rule-stats') {
     app.state.activeTab = 'diagnostics';
   }
@@ -184,11 +193,36 @@
     }
   };
 
+  // How many rows a list shows on a page is kept for each list in this browser.
+  function storedPageSizes() {
+    try {
+      return Object.assign({}, JSON.parse(localStorage.getItem(app.storageKeys.pageSizes)));
+    } catch (e) {
+      return {};
+    }
+  }
+  // Only a size the list offers counts: the lists may offer others one day.
+  app.restorePageSize = function restorePageSize(table) {
+    const size = storedPageSizes()[table];
+    if (app.paginationConfig[table].pageSizes.includes(size)) app.state[table].pageSize = size;
+  };
+  function rememberPageSize(table, size) {
+    const sizes = storedPageSizes();
+    if (size === app.getDefaultPageSize(table)) delete sizes[table];
+    else sizes[table] = size;
+    try {
+      localStorage.setItem(app.storageKeys.pageSizes, JSON.stringify(sizes));
+    } catch (e) {
+      console.error('keep page size:', e);
+    }
+  }
+
   ['rules', 'sites', 'ranges', 'managedNetworks', 'managedNetworkReservationCandidates', 'managedNetworkReservations', 'egressNATs', 'ipv6Assignments', 'workers', 'plugins', 'ruleStats', 'siteStats', 'rangeStats', 'egressNATStats'].forEach((table) => {
     if (!app.state[table]) return;
     app.state[table].searchQuery = app.state[table].searchQuery || '';
     app.state[table].page = Math.max(1, parseInt(app.state[table].page, 10) || 1);
     app.state[table].pageSize = Math.max(1, parseInt(app.state[table].pageSize, 10) || ((table.indexOf('Stats') >= 0) ? 20 : 10));
+    app.restorePageSize(table);
     if (table === 'rules' && !(app.state.rules.selectedIds instanceof Set)) {
       app.state.rules.selectedIds = new Set(app.state.rules.selectedIds || []);
     }
@@ -512,6 +546,9 @@
       const trigger = dropdown.querySelector('.action-dropdown-trigger');
       const menu = dropdown.querySelector('.action-dropdown-menu');
       if (trigger) trigger.setAttribute('aria-expanded', 'false');
+      // The focus does not stay on an item nobody sees: a dialog that opens
+      // next returns it to the button of the menu.
+      if (trigger && menu && menu.contains(document.activeElement)) trigger.focus({ preventScroll: true });
       if (menu) {
         menu.style.left = '';
         menu.style.top = '';
@@ -637,15 +674,15 @@
     return state && state.pageSize ? state.pageSize : 10;
   };
 
+  // The page size is a setting of the list, not a part of the view that
+  // "Reset View" takes back.
   app.hasTableViewChanges = function hasTableViewChanges(table) {
     const state = app.state[table];
     if (!state) return false;
-    const hasSelection = state.selectedIds instanceof Set && state.selectedIds.size > 0;
     return app.hasActiveFilters(state) ||
-      !!state.sortKey ||
-      state.page !== 1 ||
-      state.pageSize !== app.getDefaultPageSize(table) ||
-      hasSelection;
+      (state.sortKey || '') !== (state.defaultSort || '') ||
+      state.sortAsc === false ||
+      state.page !== 1;
   };
 
   app.resetTableView = function resetTableView(table) {
@@ -654,10 +691,9 @@
 
     if (Object.prototype.hasOwnProperty.call(state, 'filterTag')) state.filterTag = '';
     state.searchQuery = '';
-    state.sortKey = '';
+    state.sortKey = state.defaultSort || '';
     state.sortAsc = true;
     state.page = 1;
-    state.pageSize = app.getDefaultPageSize(table);
 
     if (state.selectedIds instanceof Set) state.selectedIds.clear();
 
@@ -669,12 +705,45 @@
     if (!container) return;
 
     const opts = options || {};
+    const unread = app.listUnread(container);
+    const failed = unread && container.dataset.loaded === 'failed';
     const title = container.querySelector('.empty-title');
-    if (title) title.textContent = opts.message || '';
-    if (opts.actionButton) opts.actionButton.hidden = !opts.showAction;
+    if (title) app.setText(title, failed ? app.t('common.listFailed') : unread ? app.t('common.loading') : opts.message || '');
+    if (opts.actionButton) opts.actionButton.hidden = unread || !opts.showAction;
+    let retry = container.dataset && container.dataset.load ? container.querySelector('.empty-retry') : null;
+    if (failed && !retry) {
+      retry = app.createNode('button', { className: 'mini-btn empty-retry', text: app.t('common.retry'), attrs: { type: 'button' } });
+      retry.addEventListener('click', async () => {
+        retry.disabled = true;
+        try {
+          await app[container.dataset.load]();
+        } finally {
+          retry.disabled = false;
+        }
+      });
+      container.appendChild(retry);
+    }
+    if (retry) {
+      retry.hidden = !failed;
+      app.setText(retry, app.t('common.retry'));
+    }
 
-    container.classList.toggle('is-filtered-empty', !!opts.filtered);
+    container.classList.toggle('is-filtered-empty', !!opts.filtered && !unread);
     container.style.display = 'block';
+  };
+
+  // "Nothing here yet" may only be said of a list that was read. The hint of a
+  // list from the API names its loader (data-load), which records each answer
+  // here; a refresh that fails later leaves the rows that were read.
+  app.listUnread = function listUnread(container) {
+    return !!(container && container.dataset && container.dataset.load && container.dataset.loaded !== '1');
+  };
+
+  app.noteListLoad = function noteListLoad(container, error) {
+    if (!container || !container.dataset || (error && container.dataset.loaded === '1')) return false;
+    if (error && error.message === 'unauthorized') return false;
+    container.dataset.loaded = error ? 'failed' : '1';
+    return true;
   };
 
   app.hideEmptyState = function hideEmptyState(container) {
@@ -725,7 +794,7 @@
     } else if (target === 'diagnostics') {
       appendDashboardLoader(tasks, 'loadWorkers');
       appendDashboardLoader(tasks, 'loadAllStats');
-    }
+    } else if (target === 'settings') appendDashboardLoader(tasks, 'loadSettings');
 
     return Promise.all(tasks);
   };
@@ -764,6 +833,7 @@
     if (opts.includePlugins) appendDashboardLoader(tasks, 'loadPlugins');
     if (opts.includeWorkers) appendDashboardLoader(tasks, 'loadWorkers');
     if (opts.includeStats) appendDashboardLoader(tasks, 'loadAllStats');
+    if (app.state.activeTab === 'settings') appendDashboardLoader(tasks, 'loadSettings');
     return Promise.all(tasks);
   };
 
@@ -803,7 +873,9 @@
     const state = app.state[table];
     if (!config || !state || !config.container) return;
 
-    if (!totalItems) {
+    const pageSizes = config.pageSizes || [10, 20, 50];
+    // A list that fits the smallest page has nothing to page through or to choose.
+    if (!(totalItems > Math.min(...pageSizes))) {
       config.container.hidden = true;
       app.clearNode(config.container);
       return;
@@ -811,7 +883,6 @@
 
     const info = app.getPaginationInfo(state, totalItems);
     config.container.hidden = false;
-    app.clearNode(config.container);
 
     const summary = app.createNode('div', {
       className: 'table-pagination-summary',
@@ -828,7 +899,7 @@
       className: 'pagination-size-select',
       dataset: { table: table }
     });
-    (config.pageSizes || [10, 20, 50]).forEach((size) => {
+    pageSizes.forEach((size) => {
       const option = document.createElement('option');
       option.value = String(size);
       option.textContent = String(size);
@@ -837,6 +908,12 @@
     });
     sizeLabel.appendChild(sizeText);
     sizeLabel.appendChild(sizeSelect);
+    actions.appendChild(sizeLabel);
+    // One page: the size stays, to go back to a smaller one.
+    if (info.totalPages === 1) {
+      app.patchChildren(config.container, [summary, actions]);
+      return;
+    }
 
     const prevBtn = app.createActionButton({
       className: 'pagination-btn',
@@ -861,12 +938,8 @@
       disabled: info.page >= info.totalPages
     });
 
-    actions.appendChild(sizeLabel);
-    actions.appendChild(prevBtn);
-    actions.appendChild(pageLabel);
-    actions.appendChild(nextBtn);
-    config.container.appendChild(summary);
-    config.container.appendChild(actions);
+    actions.appendChild(app.createNode('div', { className: 'pagination-pages', children: [prevBtn, pageLabel, nextBtn] }));
+    app.patchChildren(config.container, [summary, actions]);
   };
 
   app.goToPage = function goToPage(table, page) {
@@ -887,6 +960,7 @@
     if (!config || !state || typeof config.render !== 'function') return;
     state.pageSize = Math.max(1, parseInt(pageSize, 10) || state.pageSize || 10);
     state.page = 1;
+    rememberPageSize(table, state.pageSize);
     if (typeof config.reload === 'function') {
       config.reload();
       return;
@@ -1091,11 +1165,21 @@
     app.renderOverview();
   };
 
+  // A plugin that does not run answers no reads and is not asked again: with
+  // a newly read plugin list its failed reads are no failures any more.
+  app.clearStoppedPluginFailures = function clearStoppedPluginFailures(plugins) {
+    const running = new Set((Array.isArray(plugins) ? plugins : []).filter((plugin) => plugin && plugin.status === 'active').map((plugin) => encodeURIComponent(plugin.id)));
+    requestFailureEntries().forEach((failure) => {
+      const read = /^\/api\/plugins\/([^/]+)\/resources\//.exec(failure.path);
+      if (read && !running.has(read[1])) app.clearRequestFailure('GET', failure.path);
+    });
+  };
+
   app.renderOverview = function renderOverview() {
-    if (app.el.overviewRulesValue) app.el.overviewRulesValue.textContent = String((app.state.rules.data || []).length);
-    if (app.el.overviewSitesValue) app.el.overviewSitesValue.textContent = String((app.state.sites.data || []).length);
-    if (app.el.overviewRangesValue) app.el.overviewRangesValue.textContent = String((app.state.ranges.data || []).length);
-    if (app.el.overviewWorkersValue) app.el.overviewWorkersValue.textContent = String((app.state.workers.data || []).length);
+    app.setText(app.el.overviewRulesValue, (app.state.rules.data || []).length);
+    app.setText(app.el.overviewSitesValue, (app.state.sites.data || []).length);
+    app.setText(app.el.overviewRangesValue, (app.state.ranges.data || []).length);
+    app.setText(app.el.overviewWorkersValue, (app.state.workers.data || []).length);
 
     const runningTotal =
       (app.state.rules.data || []).filter((item) => item.enabled !== false && item.status === 'running').length +
@@ -1103,15 +1187,9 @@
       (app.state.ranges.data || []).filter((item) => item.enabled !== false && item.status === 'running').length +
       (app.state.egressNATs.data || []).filter((item) => item.enabled !== false && item.status === 'running').length;
 
-    if (app.el.overviewRunningValue) app.el.overviewRunningValue.textContent = String(runningTotal);
+    app.setText(app.el.overviewRunningValue, runningTotal);
     const busy = app.state.activeRequests > 0;
-    [app.el.refreshNowBtn, app.el.refreshWorkersBtn, app.el.emptyRefreshWorkersBtn, app.el.applyPluginUpdateBtn, app.el.refreshPluginsBtn, app.el.repairManagedNetworkRuntimeBtn, app.el.reloadManagedNetworkRuntimeBtn].forEach((button) => {
-      if (!button) return;
-      button.disabled = busy;
-      button.classList.toggle('is-busy', busy);
-      button.setAttribute('aria-busy', busy ? 'true' : 'false');
-    });
-    (app.el.refreshCurrentConnsBtns || []).forEach((button) => {
+    [app.el.refreshNowBtn, app.el.refreshCurrentConnsBtn, app.el.repairManagedNetworkRuntimeBtn, app.el.reloadManagedNetworkRuntimeBtn].forEach((button) => {
       if (!button) return;
       button.disabled = busy;
       button.classList.toggle('is-busy', busy);
@@ -1123,18 +1201,18 @@
       app.el.lastSyncLabel.classList.toggle('is-error', showFailure);
       app.el.lastSyncLabel.disabled = !showFailure;
       if (busy) {
-        app.el.lastSyncLabel.textContent = app.t('overview.syncing');
+        app.setText(app.el.lastSyncLabel, app.t('overview.syncing'));
         app.el.lastSyncLabel.title = '';
       } else if (showFailure) {
-        app.el.lastSyncLabel.textContent = app.t('overview.syncFailed', { count: failures.length });
+        app.setText(app.el.lastSyncLabel, app.t('overview.syncFailed', { count: failures.length }));
         app.el.lastSyncLabel.title = '';
         app.el.lastSyncLabel.setAttribute('aria-controls', 'overviewSyncPopover');
         app.el.lastSyncLabel.setAttribute('aria-haspopup', 'dialog');
         app.el.lastSyncLabel.setAttribute('aria-label', app.t('overview.syncFailed', { count: failures.length }) + '. ' + app.t('overview.syncFailuresTitle'));
       } else {
-        app.el.lastSyncLabel.textContent = app.state.lastSyncAt
+        app.setText(app.el.lastSyncLabel, app.state.lastSyncAt
           ? app.t('overview.lastSync', { time: new Intl.RelativeTimeFormat(app.state.locale, { numeric: 'auto' }).format(-Math.max(0, Math.floor((Date.now() - app.state.lastSyncAt) / 1000)), 'second') })
-          : app.t('overview.awaitingSync');
+          : app.t('overview.awaitingSync'));
         app.el.lastSyncLabel.title = app.state.lastSyncAt ? new Date(app.state.lastSyncAt).toLocaleString(app.state.locale) : '';
         app.el.lastSyncLabel.removeAttribute('aria-controls');
         app.el.lastSyncLabel.removeAttribute('aria-haspopup');
@@ -1172,17 +1250,18 @@
     if (!target || !state) return;
 
     const filtered = app.hasActiveFilters(state);
-    const total = typeof totalCount === 'number' ? totalCount : (state.data || []).length;
-    const shown = typeof visibleCount === 'number' ? visibleCount : total;
+    // Without counts (the page's language changed) the ones of the last render stand.
+    if (typeof visibleCount === 'number') state.filterCounts = [visibleCount, totalCount];
+    const count = (state.data || []).length;
+    const [shown, total] = state.filterCounts || [count, count];
     if (target.meta) {
-      target.meta.hidden = false;
-      target.meta.textContent = filtered
-        ? app.t('filter.summary.filtered', { visible: shown, total: total })
-        : app.t('filter.summary.all', { count: total });
+      // How much a filter leaves; the whole list is counted in the navigation already.
+      target.meta.hidden = !filtered || app.listUnread(app.el['no' + table.charAt(0).toUpperCase() + table.slice(1)] || (table === 'ipv6Assignments' ? app.el.noIPv6Assignments : null));
+      app.setText(target.meta, app.t('filter.summary.filtered', { visible: shown, total: total }));
     }
     if (target.clear) {
       target.clear.hidden = !app.hasTableViewChanges(table);
-      target.clear.textContent = app.t('filter.reset');
+      app.setText(target.clear, app.t('filter.reset'));
     }
   };
 
@@ -1206,6 +1285,11 @@
     const nextTab = document.querySelector('.tab[data-tab="' + tabId + '"]');
     const nextPanel = app.$('tab-' + tabId);
     if (!nextTab || !nextPanel) return;
+    // A page of a part this build lacks (a saved tab, an old link).
+    if (nextTab.dataset.part && !app.hasPart(nextTab.dataset.part)) {
+      if (tabId !== 'rules') app.activateTab('rules', opts);
+      return;
+    }
 
     document.querySelectorAll('.tab').forEach((tab) => {
       const active = tab === nextTab;
@@ -1222,10 +1306,8 @@
 
     app.state.activeTab = tabId;
     app.updateOverviewVisibility(tabId);
-    if (opts.persist !== false) {
-      localStorage.setItem(app.storageKeys.activeTab, tabId);
-      localStorage.setItem(app.legacyStorageKeys.activeTab, tabId);
-    }
+    if (typeof app.syncPluginVisibility === 'function') app.syncPluginVisibility();
+    if (opts.persist !== false || opts.remember) app.rememberTab(tabId);
     if (opts.focus) nextTab.focus();
     app.closeDropdowns();
     if (!opts.skipLoad) app.handleTabLoad(tabId);
@@ -1382,6 +1464,10 @@
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       if (app.el.confirmModal && app.el.confirmModal.classList.contains('active')) {
+        // Only the question closes: the drawer or the dialog under it would
+        // take the same key press for itself.
+        e.preventDefault();
+        e.stopImmediatePropagation();
         app.closeConfirmModal(false);
         return;
       }
@@ -1391,7 +1477,8 @@
     if (app.el.confirmModal && app.el.confirmModal.classList.contains('active')) {
       if (e.key === 'Enter') {
         e.preventDefault();
-        app.closeConfirmModal(true);
+        // A repeat comes from the press that opened the dialog.
+        if (!e.repeat) app.closeConfirmModal(document.activeElement !== app.el.confirmCancelBtn);
         return;
       }
 
@@ -1434,18 +1521,21 @@
   document.addEventListener('scroll', app.scheduleDropdownPosition, true);
 
   app.apiCall = (function wrapApiCall(original) {
-    return async function apiCall(method, path, body) {
-      app.state.activeRequests++;
-      app.renderOverview();
+    return async function apiCall(method, path, body, options) {
+      // The 5 s refresh and the pages' own polls work in the background: they
+      // must not switch buttons off and on under someone's finger.
+      const shown = app.state.pollRequestContext || (options && options.background) ? 0 : 1;
+      app.state.activeRequests += shown;
+      if (shown) app.renderOverview();
       try {
-        const result = await original(method, path, body);
+        const result = await original(method, path, body, options);
         app.clearRequestFailure(method, path);
         return result;
       } catch (error) {
         app.recordRequestFailure(method, path, error);
         throw error;
       } finally {
-        app.state.activeRequests = Math.max(0, app.state.activeRequests - 1);
+        app.state.activeRequests = Math.max(0, app.state.activeRequests - shown);
         app.renderOverview();
       }
     };

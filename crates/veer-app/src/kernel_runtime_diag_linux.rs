@@ -9,7 +9,8 @@ use crate::kernel_runtime_stats_linux::{kernel_map_has_per_cpu_value, kernel_pos
 use crate::model::KernelEngineRuntimeView;
 
 veer_ebpf::pod! {
-    /// Go `kernelDiagValueV4` (struct diag_value_v4, 192 bytes).
+    /// Go `kernelDiagValueV4` (struct diag_value_v4, 200 bytes with
+    /// `map_alloc_fail`, which Go has not).
     #[derive(Debug, PartialEq, Eq, Hash)]
     pub struct KernelDiagValueV4 {
         pub fib_non_success: u64,
@@ -36,6 +37,7 @@ veer_ebpf::pod! {
         pub oversize_drop: u64,
         pub fragment_forwarded: u64,
         pub flow_cache_hit: u64,
+        pub map_alloc_fail: u64,
     }
 }
 
@@ -101,6 +103,7 @@ pub fn apply_kernel_runtime_diag_view(view: &mut KernelEngineRuntimeView, snapsh
     view.diag_oversize_drop = c.oversize_drop;
     view.diag_fragment_forwarded = c.fragment_forwarded;
     view.diag_flow_cache_hit = c.flow_cache_hit;
+    view.diag_map_alloc_fail = c.map_alloc_fail;
     view.diag_snapshot_error = snapshot.last_error.clone();
 }
 
@@ -133,6 +136,7 @@ pub fn aggregate_kernel_per_cpu_diag(values: &[KernelDiagValueV4]) -> KernelDiag
         out.oversize_drop = out.oversize_drop.wrapping_add(v.oversize_drop);
         out.fragment_forwarded = out.fragment_forwarded.wrapping_add(v.fragment_forwarded);
         out.flow_cache_hit = out.flow_cache_hit.wrapping_add(v.flow_cache_hit);
+        out.map_alloc_fail = out.map_alloc_fail.wrapping_add(v.map_alloc_fail);
     }
     out
 }
@@ -143,14 +147,14 @@ mod tests {
 
     #[test]
     fn diag_value_matches_the_c_layout() {
-        assert_eq!(std::mem::size_of::<KernelDiagValueV4>(), 192);
+        assert_eq!(std::mem::size_of::<KernelDiagValueV4>(), 200);
     }
 
     #[test]
     fn per_cpu_diag_sums_every_counter() {
-        let one = KernelDiagValueV4 { fib_non_success: 1, flow_cache_hit: 2, xdp_redirect_invoked: u64::MAX, ..Default::default() };
+        let one = KernelDiagValueV4 { fib_non_success: 1, flow_cache_hit: 2, xdp_redirect_invoked: u64::MAX, map_alloc_fail: 3, ..Default::default() };
         let sum = aggregate_kernel_per_cpu_diag(&[one, one]);
-        assert_eq!((sum.fib_non_success, sum.flow_cache_hit, sum.xdp_redirect_invoked), (2, 4, u64::MAX - 1));
+        assert_eq!((sum.fib_non_success, sum.flow_cache_hit, sum.xdp_redirect_invoked, sum.map_alloc_fail), (2, 4, u64::MAX - 1, 6));
     }
 
     // TestApplyKernelRuntimeDiagView (kernel_runtime_view_linux_test.go).
@@ -182,6 +186,7 @@ mod tests {
             oversize_drop: 23,
             fragment_forwarded: 24,
             flow_cache_hit: 25,
+            map_alloc_fail: 26,
         };
         apply_kernel_runtime_diag_view(&mut view, &KernelRuntimeDiagSnapshot { counters, last_error: "diag lookup failed".into() });
         assert_eq!((view.diag_fib_non_success, view.diag_redirect_drop, view.diag_nat_reserve_fail, view.diag_reply_flow_recreated), (4, 3, 5, 12));
@@ -201,6 +206,7 @@ mod tests {
             (18, 19, 20, 21)
         );
         assert_eq!((view.diag_pmtu_to_stack, view.diag_oversize_drop, view.diag_fragment_forwarded, view.diag_flow_cache_hit), (22, 23, 24, 25));
+        assert_eq!(view.diag_map_alloc_fail, 26);
         assert_eq!(view.diag_snapshot_error, "diag lookup failed");
         assert_eq!(snapshot_kernel_runtime_diag_from_map(None), KernelRuntimeDiagSnapshot::default());
     }

@@ -292,7 +292,7 @@ Run "veer plugin help", "veer kfuncs help", "veer hot-restart help" or
 ```
 
 `veer help <anything>` ignores the rest. The Rust daemon adds the line
-`  veer token <command>     keep panel tokens as SHA-256 only, or issue new ones`
+`  veer token <command>     the API key as SHA-256 only or renewed, and read-only keys`
 after `veer tls` and names `"veer token help"` in the last sentence (2.9);
 the CLI corpus test expects that text wherever Go printed the usage.
 
@@ -483,6 +483,10 @@ install dir) and print to **stderr**
 - Subcommands `hash`, `reset`, `help|-h|--help`; errors `token subcommand is required`,
   `unknown token subcommand %q`. Both take `--install-dir DIR` (default: the
   binary's directory) and `--config FILE` (default `<install-dir>/config.json`).
+- `create NAME`, `list` and `revoke NAME|ID` (read-only keys, 2026-12-23) are
+  API commands: they go through `api.sock` and take `--install-dir`, `--socket`
+  and `--json` (`api_cli/token_keys.rs`). The rest of this section is about
+  `hash` and `reset`.
 - Both edit the file in place: only the token members change (replaced, or
   inserted after the web token, indented like it), the result must pass the
   daemon's validation before it replaces the file (temporary file, rename,

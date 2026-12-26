@@ -1,43 +1,47 @@
-# 插件侧 P2 缺口评估：DNS 跟随出口、HMAC、gRPC
+# Evaluation of the Plugins' P2 Gaps: DNS Following the Exit, HMAC, gRPC
 
-插件侧开发 13 个插件时记下了三项可选缺口。三项的结论都是宿主不改：每项都有更小、更合适的做法。以下写明原因和建议做法。
+English | [简体中文](PLUGIN-P2-EVAL.zh-CN.md)
 
-## 1. tc_steer：DNS 跟随出口
+While the 13 plugins were developed, three optional gaps were written down on the plugin side. The conclusion for all three is that the host does not change: each has a smaller and more suitable solution. This document gives the reasons and the recommended way.
 
-需求：LAN 客户端被分流到代理出口后，它的 DNS 也应走代理核心，避免泄漏或被污染。
+## 1. tc_steer: DNS following the exit
 
-客户端的 DNS 有两种去向，要分开看：
+The need: when a LAN client is steered to a proxy exit, its DNS should go through the proxy core too, so that it does not leak or get poisoned.
 
-- **直接发往公网解析器**（例如 `8.8.8.8:53`）。这是普通的转发流量，会命中 Egress NAT。`veer_policy_select_egress()` 对它照常生效，分流 Hook 选中的出口同样作用于这个客户端的 UDP/TCP 53。出口是代理核心的 TUN 时，核心自己的 DNS 劫持（Mihomo `dns-hijack`、sing-box `hijack-dns`）会接管这些查询。这条路径已经跟随出口，不缺东西。
-- **发往路由器自己**（网关地址的 53 端口）。这是本机流量，不经过转发，core 按设计忽略 `egress_id`。回答查询的是路由器上的解析器（dns_core）。
+A client's DNS goes to one of two places, which have to be looked at separately:
 
-所以缺口只在第二种：路由器上的解析器不知道这个客户端被分到了哪个出口。
+- **Straight to a public resolver** (`8.8.8.8:53`, for example). This is ordinary forwarded traffic and matches egress NAT. `veer_policy_select_egress()` works for it as usual, and the exit chosen by the steering hook applies to this client's UDP/TCP 53 as well. When the exit is the TUN of a proxy core, the core's own DNS hijacking (`dns-hijack` in Mihomo, `hijack-dns` in sing-box) takes these queries over. This path already follows the exit and lacks nothing.
+- **To the router itself** (port 53 of the gateway address). This is local traffic that is not forwarded, and the core ignores `egress_id` by design. The query is answered by the resolver on the router (dns_core).
 
-**建议做法（插件侧，宿主不改）**：
+So the gap is only in the second case: the resolver on the router does not know which exit the client was given.
 
-- dns_core 的规则增加按客户端匹配（源地址、网段或 MAC）。命中后用一个上游组，这个组的服务器是代理核心的 DNS 入站（例如 `127.0.0.1:1053`）。dns_core 已经支持按域名选上游组、上游绑定接口，只缺客户端这个匹配维度。
-- vpn_core 把“哪些客户端走哪个出口”写成一个资源。dns_core 通过 `resource_access` 读取，并订阅 `resource.changed` 跟随变化。两边不需要互相调用。
+**Recommended (on the plugin side, without changing the host)**:
 
-**宿主不做的方案**：在 TC core 里给发往本机的包加“按客户端改写目的端口”。这需要一个新的本机 DNAT 判定和回包反向改写，相当于在 core 里再加一套带状态的 NAT。core 程序在 5.15 内核上已经接近校验器上限，为一个解析器层面就能解决的问题承担这个风险不值得。
+- Rules of dns_core learn to match by client (source address, network or MAC). A match uses an upstream group whose server is the DNS inbound of the proxy core (such as `127.0.0.1:1053`). dns_core already supports choosing an upstream group by domain and binding an upstream to an interface; only matching by client is missing.
+- vpn_core writes "which clients use which exit" as a resource. dns_core reads it through `resource_access` and subscribes to `resource.changed` to follow changes. The two do not have to call each other.
+
+**Implemented** in dns_core 0.7.0 and vpn_core 0.24.0 this way, with one difference: the servers are the DNS servers of the client's exit, asked over the exit's interface, instead of a DNS inbound on `127.0.0.1`. That works for every kind of exit (WireGuard as well), a proxy core that takes over DNS on its TUN still answers itself, and the core needs no further port. See chapter 16 of the [design of dns_core](plugins/dns_core/DESIGN.md).
+
+**What the host will not do**: rewriting the destination port per client for packets to the host in the TC core. That needs a new DNAT decision for local traffic and the reverse rewriting of replies, in effect another stateful NAT inside the core. The core programs are already close to the verifier's limit on kernel 5.15, and it is not worth taking this risk for a problem that can be solved in the resolver.
 
 ## 2. crypto.hmacSha1 / crypto.hmacSha256
 
-结论：不加宿主方法。
+Conclusion: no host method is added.
 
-- 插件都是原生 Rust，在插件里算 HMAC 只是一次本地函数调用。做成宿主方法反而多一次跨进程往返，还要把密钥传过 worker 边界。
-- 现有的 `crypto.md5`、`crypto.randomBytes` 是早期 JavaScript 插件时代留下的，不代表新的方向。
-- ddns 已自带纯 Rust 实现，不阻塞任何插件。
-- 以后若有多个插件都要用，合适的位置是 SDK（`veer-plugin` crate 里加一个可选 feature 的 `crypto` 模块，用 `hmac` + `sha2`，这两个 crate 已在仓库的 Cargo.lock 里），而不是控制 API，也不需要升 SDK 契约。
+- All plugins are native Rust, so computing an HMAC in the plugin is just a local function call. A host method would add a round trip between processes and pass the key across the worker boundary.
+- The existing `crypto.md5` and `crypto.randomBytes` are left from the early days of JavaScript plugins and do not stand for a new direction.
+- ddns already has a pure Rust implementation of its own, so no plugin is blocked.
+- If several plugins need it later, the right place is the SDK (a `crypto` module behind an optional feature of the `veer-plugin` crate, with `hmac` + `sha2`, which are both in the repository's Cargo.lock already), not the control API, and the SDK contract does not have to be raised.
 
-## 3. net.grpc（Xray 的 API）
+## 3. net.grpc (Xray's API)
 
-结论：不做，投入与收益不成比例。
+Conclusion: not done, the effort is out of proportion to the gain.
 
-做 gRPC 客户端，宿主要实现 HTTP/2（帧、流控、HPACK）、gRPC 帧和 protobuf 编解码。还要设计一套与具体服务无关的调用描述（服务名、方法、消息格式），并跟上 Xray 各版本的 proto 变化。整体规模远超其他控制 API。
+For a gRPC client the host would have to implement HTTP/2 (frames, flow control, HPACK), gRPC framing and protobuf encoding and decoding. It would also need a way to describe calls that does not depend on a particular service (service name, method, message format), and to keep up with the proto changes of Xray's versions. All in all this is far larger than any other control API.
 
-Xray 自己就提供了不需要宿主 gRPC 的途径：
+Xray itself offers ways that need no gRPC in the host:
 
-- **管理和统计**：Xray 二进制自带 `xray api` 子命令（查询统计、增删入站和用户等），它内部就是 gRPC 客户端。插件用 `process.exec`（`exec` 权限）调用 `xray api ... --server=127.0.0.1:<api 端口>`，解析输出即可。这类操作频率低，每次启动一个短进程的开销可以接受。
-- **高频统计**：Xray 的 `metrics` 配置项开一个 HTTP 监听，以 JSON 输出统计计数。插件用 `net.http.request` 轮询，不需要 gRPC。
+- **Management and statistics**: the Xray binary has the `xray api` subcommands (query statistics, add and remove inbounds and users, and so on), which are a gRPC client inside. A plugin calls `xray api ... --server=127.0.0.1:<API port>` through `process.exec` (the `exec` permission) and parses the output. Such operations are rare, so starting a short process each time is acceptable.
+- **Frequent statistics**: the `metrics` setting of Xray opens an HTTP listener that prints the counters as JSON. A plugin polls it with `net.http.request` and needs no gRPC.
 
-如果以后出现必须走长连接 gRPC 流的需求（例如订阅实时日志），再单独评估。届时更可能的做法是让插件自己的服务线程直接连本机端口，而不是在宿主里实现通用 gRPC。
+If a need for a long-lived gRPC stream comes up later (subscribing to live logs, for example), it will be evaluated separately. More likely than a general gRPC in the host is then that the plugin's own service thread connects to the local port directly.

@@ -7,10 +7,11 @@ a static Rust veer-app library test binary (x86_64 musl: cargo-zigbuild test
 scripts/build-ebpf.sh, so it embeds the core objects) and the bundled
 plugins' objects listed in PLUGIN_OBJECTS. The guest runs the Rust ports of
 TestLoadEmbeddedKernelCollectionsSmoke, which loads the TC, TC-stats, XDP
-and XDP-stats collections and the XDP plugin dispatcher the way the runtime
-does, and of TestLoadBundledPluginObjectsSmoke, which loads each plugin
-object behind that dispatcher the way the XDP plugin runtime does (TESTS, by
-exact libtest name). A verifier that rejects any program, a test that is
+and XDP-stats collections, the TC ones with the device table and the XDP
+plugin dispatcher the way the runtime does, and of
+TestLoadBundledPluginObjectsSmoke, which loads the firewall behind that
+dispatcher the way the XDP plugin runtime does, and the same for the plugin
+objects of the TC pipeline (TESTS, by exact libtest name). A verifier that rejects any program, a test that is
 missing from the binary or does not pass, or a skipped test (a `skip:` or
 `skipped:` line) fails the check. With --host the same tests also run on the
 kernel this script runs on, such as a CI runner's, inside the root test
@@ -70,18 +71,27 @@ KERNELS = {
     ),
 }
 # The Rust ports (veer-app, `#[ignore]`d root tests) of
-# TestLoadEmbeddedKernelCollectionsSmoke and TestLoadBundledPluginObjectsSmoke.
+# TestLoadEmbeddedKernelCollectionsSmoke and TestLoadBundledPluginObjectsSmoke,
+# and the one for the TC pipeline.
 TESTS = (
     "kernel_runtime_linux::tests::root_load_embedded_kernel_collections_smoke",
     "kernel_plugin_xdp_linux::tests::root_load_bundled_plugin_objects_smoke",
+    "kernel_plugin_pipeline_linux::tests::root_load_bundled_pipeline_objects_smoke",
 )
 # libtest: root and unit tests alike, one at a time, their output shown (the
 # skip lines among it).
 TEST_ARGS = ("--include-ignored", "--exact", "--test-threads=1", "--show-output") + TESTS
-# Bundled plugin objects the plugin smoke test loads, relative to the
-# repository root (scripts/build-plugin-ebpf.sh builds them); the test reads
+# Bundled plugin objects the plugin smoke tests load, relative to the
+# repository root (scripts/build-plugin-ebpf.sh builds them); the tests read
 # them from VEER_TEST_PLUGINS_DIR (the guest's /repo/plugins).
-PLUGIN_OBJECTS = ("plugins/firewall/firewall.o",)
+PLUGIN_OBJECTS = (
+    "plugins/firewall/firewall.o",
+    "plugins/multiwan/multiwan_steer.o",
+    "plugins/packet_observer/packet_observer.o",
+    "plugins/pppoe_client/pppoe_tunnel.o",
+    "plugins/vpn_core/tunnel_adapter.o",
+    "plugins/vpn_core/vpn_steer.o",
+)
 INIT = f"""#!/bin/sh
 export PATH=/bin
 mount -t proc proc /proc

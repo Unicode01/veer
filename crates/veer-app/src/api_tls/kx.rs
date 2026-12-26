@@ -7,7 +7,7 @@
 //! P-384 and P-521 among the curves and allows X25519MLKEM768; Chrome asks
 //! servers for hybrid ML-KEM; the AI-lab findings behind them leave NIST's
 //! post-quantum standards alone) traffic recorded today should not hang on
-//! a 256-bit curve alone: the panel carries its management tokens and
+//! a 256-bit curve alone: the panel carries its API key and
 //! session cookies. ML-KEM is libcrux's (Cryspen; formally verified, the
 //! same code OpenSSH and NSS ship). The X25519 half is ring's, through
 //! rustls' own group, so only the composition is new here; it follows

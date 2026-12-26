@@ -17,11 +17,11 @@ use veer_gocompat::fmt::quote;
 use crate::config::go_trim_space;
 use crate::host_summary::GOARCH;
 use crate::kernel_runtime::{KERNEL_ENGINE_TC, KERNEL_ENGINE_XDP};
-use crate::model::{LoadedPlugin, PluginHook, PluginObject, PluginObjectProgram, PluginObjectStateMap, PluginResourceLimits};
+use crate::model::{LoadedPlugin, PluginHook, PluginObject, PluginObjectProgram, PluginResourceLimits};
 use crate::plugin_manifest::pending::*;
 use crate::plugin_manifest::{normalize_plugin_object_architecture, trim_lower};
 use crate::plugin_native_manifest::join_native;
-use crate::plugin_object_summary::{load_verified_plugin_object_spec_summary, summarize_plugin_object_spec};
+use crate::plugin_object_summary::load_verified_plugin_object_spec_summary;
 use crate::plugin_paths::{path_within_root, read_bounded_regular_file_at_path};
 use crate::plugin_resource_limits::plugin_resource_limits_from_config;
 
@@ -228,17 +228,6 @@ pub fn resolve_plugin_object_spec(object: &mut PluginObject, object_path: &str, 
         declared.instruction_count = found.instruction_count;
     }
     Ok(())
-}
-
-/// Go `validatePluginObjectStateMapSpecs`.
-pub fn validate_plugin_object_state_map_specs(contracts: &[PluginObjectStateMap], spec: Option<&CollectionSpec>) -> Result<()> {
-    if contracts.is_empty() {
-        return Ok(());
-    }
-    let Some(spec) = spec else {
-        return Err(anyhow!("state map validation requires an eBPF collection spec"));
-    };
-    summarize_plugin_object_spec(spec).validate_state_maps(contracts)
 }
 
 /// Go `pluginObjectMapTypeSupportsStatePreservation`.

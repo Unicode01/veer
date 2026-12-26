@@ -42,6 +42,8 @@ const SAFETY_REPAIR_MS: u64 = 300_000;
 const EVENT_REPAIR_DELAY_MS: u64 = 250;
 const RETRY_MIN_MS: u64 = 2000;
 const RETRY_MAX_MS: u64 = 60_000;
+/// Of a delegated network. A provider itself gets a /20 at most, as a rule.
+const SHORTEST_PREFIX: u8 = 20;
 // NUD_NOARP | NUD_PERMANENT: entries this plugin installs. Dynamic entries
 // cycle through reachable and stale on their own and are not drift.
 const NUD_STATIC: i64 = 0x40 | 0x80;
@@ -285,11 +287,16 @@ fn session_in_target_phase(key: &str, record: &Value, status_record: Option<&Val
         return Ok(false);
     }
     let phase = js::text(g(status, "phase"));
-    if js::is_false(g(record, "enabled")) {
-        return Ok(phase == "disabled" || phase == "deleted");
-    }
-    if !session_usable(&normalize_session(key, js::or(g(record, "data"), &json!({})))) {
+    let enabled = !js::is_false(g(record, "enabled"));
+    // What is pending waits for the session as the rest does.
+    if enabled && !session_usable(&normalize_session(key, js::or(g(record, "data"), &json!({})))) {
         return Ok(phase == "skipped");
+    }
+    if truthy(g(status, "pending")) {
+        return Ok(false);
+    }
+    if !enabled {
+        return Ok(phase == "disabled" || phase == "deleted");
     }
     Ok(phase == "applied")
 }
@@ -300,11 +307,16 @@ fn session_repair_healthy(host: &Host, key: &str, record: &Value, status_record:
         return Ok(false);
     }
     let phase = js::text(g(status, "phase"));
-    if js::is_false(g(record, "enabled")) {
-        return Ok(phase == "disabled" || phase == "deleted");
-    }
-    if !session_usable(&normalize_session(key, js::or(g(record, "data"), &json!({})))) {
+    let enabled = !js::is_false(g(record, "enabled"));
+    // What is pending waits for the session as the rest does.
+    if enabled && !session_usable(&normalize_session(key, js::or(g(record, "data"), &json!({})))) {
         return Ok(phase == "skipped");
+    }
+    if truthy(g(status, "pending")) {
+        return Ok(false);
+    }
+    if !enabled {
+        return Ok(phase == "disabled" || phase == "deleted");
     }
     Ok(phase == "applied" && boundary_healthy(host, status)?)
 }
@@ -528,9 +540,18 @@ fn disable_session_runtime(host: &Host, record: &Value) -> Result<()> {
     let raw = js::merge(js::or(g(record, "data"), &json!({})), &json!({"state": "down", "usable": false}));
     let plan = load_plan(host, &json!({"key": key, "session": raw}))?;
     let local_interface = safe_iface_name(js::first(&[g(&plan.profile, "local_interface"), g(&raw, "local_interface"), &json!("")]));
-    let previous_managed = managed_link_proven(&previous) && previous_matches_interface(&previous, &local_interface);
+    let managed = boundary_managed(host, &previous)?;
+    let previous_managed = managed && previous_matches_interface(&previous, &local_interface);
     let previous_segmentation_ready = js::is_true(g(&previous, "noarp_ready")) && !managed_link_changed(&previous, &plan.profile);
-    let cleanup_errors = if previous_managed { cleanup_managed_state(host, &previous, &plan.profile) } else { Vec::new() };
+    // The boundary stays for the next session, with what the profile gives
+    // it. One the profile no longer names goes.
+    let mut wanted = Installed::listed(&local_interface, &plan.profile);
+    if previous_managed {
+        wanted.add_link(boundary(&previous));
+    }
+    let mut stale = held(&previous, managed).without(&wanted);
+    stale.remove_links(host, &Value::Null)?;
+    stale.remove(host);
     let pipeline_interface = if previous_managed {
         json!(js::text(js::or(g(&previous, "pipeline_interface"), &json!(""))))
     } else {
@@ -556,7 +577,11 @@ fn disable_session_runtime(host: &Host, record: &Value) -> Result<()> {
         "handoff_mode": handoff_mode,
         "addresses": g(&plan.profile, "addresses"),
         "routes": g(&plan.profile, "routes"),
-        "cleanup_errors": cleanup_errors,
+        "rules": g(&plan.profile, "rules"),
+        "neighbors": g(&plan.profile, "neighbors"),
+        "ipv6_route_table": g(&plan.profile, "ipv6_route_table"),
+        "ipv6_rule_priority": g(&plan.profile, "ipv6_rule_priority"),
+        "cleanup_errors": stale.errors(),
         "managed_link": previous_managed,
         "original_arp": g(&previous, "original_arp"),
         "arp_disabled_by_plugin": js::is_true(g(&previous, "arp_disabled_by_plugin")) && previous_matches_interface(&previous, &local_interface),
@@ -571,6 +596,7 @@ fn disable_session_runtime(host: &Host, record: &Value) -> Result<()> {
         });
         status["veer_core"] = veer_core_handoff(&handoff_profile, previous_segmentation_ready);
     }
+    stale.set_pending(&mut status);
     set_record_if_changed(host, "status", &key, &status, false)
 }
 
@@ -608,6 +634,12 @@ fn load_plan(host: &Host, payload: &Value) -> Result<Plan> {
     let inline = if truthy(inline_session) { inline_session } else if truthy(payload) { payload } else { &Value::Null };
     let raw_session = js::merge(&session_base, inline);
     let session = normalize_session(&key, &raw_session);
+    // A driver that writes the session itself (PPPoE Client) leaves it as it
+    // came, so this comes back with every repair.
+    let given = first_text(&[g(&raw_session, "pd_prefix")]);
+    if !given.is_empty() && !assignable_prefix(&given) {
+        host.warn(&format!("WAN {key}: the uplink delegated {given}, which is no network of one line: not used"));
+    }
     let profile_raw = js::merge(&js::merge(&raw_session, &load_profile(host, &key)?), payload);
     let profile = normalize_profile(host, &key, &session, &profile_raw)?;
     Ok(Plan { key, session, profile })
@@ -653,7 +685,7 @@ fn apply_session(host: &Host, plan: &Plan) -> Result<()> {
     let profile = &plan.profile;
     if !session_usable(session) {
         let previous_segmentation_ready = js::is_true(g(&previous, "noarp_ready")) && !managed_link_changed(&previous, profile);
-        let status = json!({
+        let mut status = json!({
             "phase": "skipped",
             "reason": "wan session is not usable",
             "wan_id": plan.key,
@@ -686,22 +718,28 @@ fn apply_session(host: &Host, plan: &Plan) -> Result<()> {
             "ipv6_route_table": g(&previous, "ipv6_route_table"),
             "ipv6_rule_priority": g(&previous, "ipv6_rule_priority"),
         });
+        Installed::pending(&previous).set_pending(&mut status);
         return set_record_if_changed(host, "status", &plan.key, &status, false);
     }
 
-    let replacement = replace_handoff_link(host, &previous, profile)?;
-    let mut cleanup_errors = replacement.cleanup_errors;
-    let link = replacement.link;
-    let same_managed_link = managed_link_proven(&previous) && !managed_link_changed(&previous, profile);
-    cleanup_errors.extend(cleanup_managed_state(host, &previous, profile));
     let local_interface = js::text(&profile["local_interface"]);
+    let mut wanted = Installed::listed(&local_interface, profile);
+    wanted.add_link(boundary(profile));
+    let previous = claim(host, plan, previous, &wanted)?;
+    let LinkReplacement { mut held, mut cleanup_errors, link, managed } = replace_handoff_link(host, &previous, profile)?;
+    if !managed {
+        held.forget_link(&local_interface);
+    }
+    let mut stale = held.without(&wanted);
+    stale.remove(host);
+    cleanup_errors.extend(stale.errors());
     replace_addrs(host, &local_interface, &js::array(&profile["addresses"]))?;
     replace_neighbors(host, &local_interface, &js::array(&profile["neighbors"]))?;
     replace_routes(host, &local_interface, &js::array(&profile["routes"]))?;
     replace_rules(host, &js::array(&profile["rules"]))?;
     let handoff = veer_core_handoff(profile, link.noarp_ready);
     let pipeline = link.pipeline.as_ref();
-    let status = json!({
+    let mut status = json!({
         "phase": "applied",
         "wan_id": plan.key,
         "profile_key": session["profile_key"],
@@ -746,13 +784,14 @@ fn apply_session(host: &Host, plan: &Plan) -> Result<()> {
         "ipv6_route_table": profile["ipv6_route_table"],
         "ipv6_rule_priority": profile["ipv6_rule_priority"],
         "cleanup_errors": cleanup_errors,
-        "managed_link": link.created || same_managed_link,
+        "managed_link": managed,
         "veer_core": handoff,
         "veer_parent_interface": handoff["parent_interface"],
         "egress_nat_parent_interface": handoff["egress_nat_interface"],
         "egress_nat_redirect_mode": handoff["egress_nat_redirect_mode"],
         "egress_nat_virtual_source_ip": false,
     });
+    stale.set_pending(&mut status);
     set_record_if_changed(host, "status", &plan.key, &status, true)
 }
 
@@ -760,55 +799,101 @@ fn previous_status(host: &Host, key: &str) -> Result<Value> {
     host.resources_data("status", key)
 }
 
-fn cleanup_managed_state(host: &Host, previous: &Value, profile: &Value) -> Vec<String> {
-    let mut errors = Vec::new();
-    if !managed_link_proven(previous) || managed_link_changed(previous, profile) {
-        return errors;
-    }
-    cleanup_removed_rules(host, g(previous, "rules"), g(profile, "rules"), &mut errors);
-    cleanup_removed_addrs(host, g(previous, "local_interface"), g(previous, "addresses"), g(profile, "local_interface"), g(profile, "addresses"), &mut errors);
-    cleanup_removed_routes(host, g(previous, "local_interface"), g(previous, "routes"), g(profile, "local_interface"), g(profile, "routes"), &mut errors);
-    cleanup_removed_neighbors(host, g(previous, "local_interface"), g(previous, "neighbors"), g(profile, "local_interface"), g(profile, "neighbors"), &mut errors);
-    errors
+/// The link a profile or a status names as the WAN boundary. Another kind of
+/// link under the same name is another link.
+fn boundary(data: &Value) -> Value {
+    let mode = previous_handoff_mode(data);
+    let pipeline = if mode == "segmented_veth" { safe_iface_name(g(data, "pipeline_interface")) } else { String::new() };
+    json!({"name": safe_iface_name(g(data, "local_interface")), "handoff_mode": mode, "pipeline_interface": pipeline})
 }
 
-struct LinkReplacementCleanup {
-    errors: Vec<String>,
-    deleted: bool,
+/// Whether WAN Core created the boundary the status names. The host's books
+/// say so also when the apply that created it was cut off before its status.
+fn boundary_managed(host: &Host, status: &Value) -> Result<bool> {
+    let local = safe_iface_name(g(status, "local_interface"));
+    if local.is_empty() || js::text(g(status, "phase")) == "deleted" {
+        return Ok(false);
+    }
+    Ok(managed_link_proven(status) || owns_link(host, &local)?)
 }
 
-fn cleanup_managed_link_replacement(host: &Host, previous: &Value, profile: &Value) -> LinkReplacementCleanup {
-    let mut result = LinkReplacementCleanup { errors: Vec::new(), deleted: false };
-    if !managed_link_changed(previous, profile) {
-        return result;
+/// What may be in the kernel for the WAN of `status`: what it lists, and what
+/// an unfinished run was about to add or could not remove. Of a boundary that
+/// is not WAN Core's own only the rules count.
+fn held(status: &Value, managed: bool) -> Installed {
+    let local = safe_iface_name(g(status, "local_interface"));
+    let mut held = Installed::listed(&local, status);
+    held.add_link(boundary(status));
+    if !managed {
+        held.forget_link(&local);
     }
-    let local = safe_iface_name(g(previous, "local_interface"));
-    if local.is_empty() {
-        return result;
+    held.extend(Installed::pending(status));
+    held
+}
+
+/// Stores what is about to be added, before it is added: the handler may be
+/// cut off at any host call from here on, and the next one starts from this.
+/// Returns the status as it is stored then; with nothing new it writes
+/// nothing.
+fn claim(host: &Host, plan: &Plan, previous: Value, wanted: &Installed) -> Result<Value> {
+    let fresh = safe_iface_name(g(&previous, "local_interface")).is_empty() || js::text(g(&previous, "phase")) == "deleted";
+    let mut claimed = if fresh {
+        json!({
+            "phase": "applying",
+            "wan_id": plan.key,
+            "profile_key": plan.session["profile_key"],
+            "driver": plan.session["driver"],
+            "driver_plugin": plan.session["driver_plugin"],
+            "state": plan.session["state"],
+            "usable": false,
+            "local_interface": plan.profile["local_interface"],
+            "pipeline_interface": plan.profile["pipeline_interface"],
+            "handoff_mode": plan.profile["handoff_mode"],
+            "managed_link": false,
+        })
+    } else {
+        previous.clone()
+    };
+    let mut pending = Installed::pending(&previous);
+    let new = wanted.clone().without(&pending).without(&held(&claimed, true));
+    if !fresh && new.is_empty() {
+        return Ok(previous);
     }
-    cleanup_removed_rules(host, g(previous, "rules"), g(profile, "rules"), &mut result.errors);
-    if !managed_link_proven(previous) {
-        restore_previous_arp(host, previous, &mut result.errors);
-        return result;
-    }
-    match host.call("net.link.delete", json!([local])) {
-        Ok(_) => result.deleted = true,
-        Err(err) => result.errors.push(format!("old WAN handoff {local}: {err}")),
-    }
-    result
+    pending.extend(new);
+    pending.set_pending(&mut claimed);
+    let enabled = !fresh && host.resources_get("status", &plan.key)?.is_some_and(|record| !js::is_false(g(&record, "enabled")));
+    set_record_if_changed(host, "status", &plan.key, &claimed, enabled)?;
+    Ok(claimed)
 }
 
 struct LinkReplacement {
+    /// What is left in the kernel of what `previous` knows about, with the
+    /// links that could not be deleted and why.
+    held: Installed,
     cleanup_errors: Vec<String>,
     link: HandoffLink,
+    managed: bool,
 }
 
+/// Takes away the links `previous` knows about, except the boundary of the
+/// profile, and makes sure of that one.
 fn replace_handoff_link(host: &Host, previous: &Value, profile: &Value) -> Result<LinkReplacement> {
-    let cleanup = cleanup_managed_link_replacement(host, previous, profile);
+    let managed = boundary_managed(host, previous)?;
+    let changed = managed_link_changed(previous, profile);
+    let mut held = held(previous, managed);
+    let mut cleanup_errors = Vec::new();
+    held.remove_links(host, &boundary(profile))?;
+    if changed && !managed {
+        restore_previous_arp(host, previous, &mut cleanup_errors);
+    }
+    let deleted = changed && managed && !held.links().contains(&boundary(previous));
     match ensure_handoff_link(host, profile, previous) {
-        Ok(link) => Ok(LinkReplacement { cleanup_errors: cleanup.errors, link }),
+        Ok(link) => {
+            let managed = managed && !changed || link.created || owns_link(host, &js::text(&profile["local_interface"]))?;
+            Ok(LinkReplacement { held, cleanup_errors, link, managed })
+        }
         Err(err) => {
-            if !cleanup.deleted {
+            if !deleted {
                 return Err(err);
             }
             let rollback_error = rollback_previous_handoff(host, previous, profile);
@@ -863,22 +948,7 @@ fn rollback_previous_handoff(host: &Host, previous: &Value, next_profile: &Value
 }
 
 fn managed_link_changed(previous: &Value, profile: &Value) -> bool {
-    let previous_local = safe_iface_name(g(previous, "local_interface"));
-    if previous_local.is_empty() {
-        return false;
-    }
-    if previous_local != safe_iface_name(g(profile, "local_interface")) {
-        return true;
-    }
-    let previous_mode = previous_handoff_mode(previous);
-    let next_mode = normalize_handoff_mode(js::or(g(profile, "handoff_mode"), &json!("direct")));
-    if previous_mode != next_mode {
-        return true;
-    }
-    if next_mode == "segmented_veth" {
-        return safe_iface_name(g(previous, "pipeline_interface")) != safe_iface_name(g(profile, "pipeline_interface"));
-    }
-    false
+    !safe_iface_name(g(previous, "local_interface")).is_empty() && boundary(previous) != boundary(profile)
 }
 
 fn previous_handoff_mode(previous: &Value) -> String {
@@ -910,68 +980,38 @@ fn previous_matches_interface(previous: &Value, local_interface: &str) -> bool {
 }
 
 fn link_delete_skip_reason(previous: &Value) -> &'static str {
-    if js::is_true(g(previous, "managed_link")) && js::text(g(previous, "phase")) == "deleted" {
+    if js::text(g(previous, "phase")) == "deleted" {
         return "previous wan_core status already deleted this plugin-managed handoff";
     }
     "no previous wan_core status proves this handoff was plugin-managed"
 }
 
-fn teardown_profile(profile: &Value) -> Value {
-    json!({
-        "local_interface": profile["local_interface"],
-        "pipeline_interface": profile["pipeline_interface"],
-        "handoff_mode": profile["handoff_mode"],
-        "addresses": [],
-        "routes": [],
-        "rules": [],
-        "neighbors": [],
-    })
-}
-
-fn teardown_previous_state(previous: &Value) -> Value {
-    json!({
-        "phase": js::or(g(previous, "phase"), &json!("")),
-        "managed_link": js::is_true(g(previous, "managed_link")),
-        "local_interface": js::or(g(previous, "local_interface"), &json!("")),
-        "pipeline_interface": js::or(g(previous, "pipeline_interface"), &json!("")),
-        "handoff_mode": previous_handoff_mode(previous),
-        "original_arp": g(previous, "original_arp"),
-        "arp_disabled_by_plugin": js::is_true(g(previous, "arp_disabled_by_plugin")),
-        "noarp_ready": js::is_true(g(previous, "noarp_ready")),
-        "interface_preparation_request": js::or(g(previous, "interface_preparation_request"), &Value::Null),
-        "addresses": js::array(g(previous, "addresses")),
-        "routes": js::array(g(previous, "routes")),
-        "rules": js::array(g(previous, "rules")),
-        "neighbors": js::array(g(previous, "neighbors")),
-    })
-}
-
 fn teardown_session(host: &Host, plan: &Plan) -> Result<()> {
     let previous = previous_status(host, &plan.key)?;
     host.resources_set("sessions", &plan.key, &plan.session, false)?;
-    let previous_teardown = teardown_previous_state(&previous);
-    let teardown_target = if !safe_iface_name(g(&previous_teardown, "local_interface")).is_empty() {
-        teardown_profile(&previous_teardown)
-    } else {
-        teardown_profile(&plan.profile)
-    };
-    let mut cleanup_errors = cleanup_managed_state(host, &previous_teardown, &teardown_target);
-    if !managed_link_proven(&previous_teardown) {
-        cleanup_removed_rules(host, g(&previous_teardown, "rules"), &json!([]), &mut cleanup_errors);
-    }
+    let managed = boundary_managed(host, &previous)?;
+    let mut held = held(&previous, managed);
+    held.remove(host);
+    let mut arp_errors = Vec::new();
     let mut delete_error = String::new();
-    let delete_target = if managed_link_proven(&previous_teardown) { safe_iface_name(g(&previous_teardown, "local_interface")) } else { String::new() };
-    let delete_skipped = delete_target.is_empty();
     let mut arp_restored = false;
-    if !delete_target.is_empty() {
-        if let Err(err) = host.call("net.link.delete", json!([delete_target])) {
-            delete_error = err.to_string();
+    let old = boundary(&previous);
+    let delete_target = if managed { js::text(&old["name"]) } else { String::new() };
+    if managed && held.has_rule_naming(&delete_target) {
+        delete_error = format!("a rule that names {delete_target} is still there");
+    } else if managed {
+        match delete_link(host, &delete_target) {
+            Ok(()) => held.forget_link(&delete_target),
+            Err(err) => delete_error = err.to_string(),
         }
     } else {
-        arp_restored = restore_previous_arp(host, &previous_teardown, &mut cleanup_errors);
+        arp_restored = restore_previous_arp(host, &previous, &mut arp_errors);
     }
-    let link_deleted = !delete_target.is_empty() && delete_error.is_empty();
-    let arp_disabled_before = js::is_true(g(&previous_teardown, "arp_disabled_by_plugin"));
+    held.remove_links(host, &old)?;
+    let mut cleanup_errors = held.errors();
+    cleanup_errors.extend(arp_errors);
+    let link_deleted = managed && delete_error.is_empty();
+    let arp_disabled_before = js::is_true(g(&previous, "arp_disabled_by_plugin"));
     let arp_still_managed = if link_deleted {
         false
     } else if !delete_error.is_empty() {
@@ -981,27 +1021,30 @@ fn teardown_session(host: &Host, plan: &Plan) -> Result<()> {
     };
     // The driver stays named while the cleanup is unfinished: it checks the
     // status before it retries the teardown, and nothing may rewrite it first.
+    let named = if managed { &old } else { &plan.profile };
     let mut status = json!({
         "phase": "deleted",
         "wan_id": plan.key,
         "profile_key": plan.session["profile_key"],
         "driver": plan.session["driver"],
         "driver_plugin": plan.session["driver_plugin"],
-        "local_interface": if delete_target.is_empty() { plan.profile["local_interface"].clone() } else { json!(delete_target) },
-        "pipeline_interface": plan.profile["pipeline_interface"],
-        "handoff_mode": plan.profile["handoff_mode"],
+        "local_interface": if managed { json!(delete_target) } else { plan.profile["local_interface"].clone() },
+        "pipeline_interface": named["pipeline_interface"],
+        "handoff_mode": named["handoff_mode"],
         "cleanup_errors": cleanup_errors,
-        "managed_link": js::is_true(g(&previous_teardown, "managed_link")) || !delete_target.is_empty(),
-        "original_arp": g(&previous_teardown, "original_arp"),
+        // Until it is deleted: a repeat has nothing to look for then.
+        "managed_link": managed && !link_deleted,
+        "original_arp": g(&previous, "original_arp"),
         "arp_disabled_by_plugin": arp_still_managed,
-        "noarp_ready": arp_still_managed && js::is_true(g(&previous_teardown, "noarp_ready")),
+        "noarp_ready": arp_still_managed && js::is_true(g(&previous, "noarp_ready")),
         "arp_restored": arp_restored && arp_disabled_before,
-        "link_delete_skipped": delete_skipped,
+        "link_delete_skipped": !managed,
         "veer_core": veer_core_handoff(&plan.profile, false),
     });
-    if delete_skipped {
-        status["link_delete_skip_reason"] = json!(link_delete_skip_reason(&previous_teardown));
+    if !managed {
+        status["link_delete_skip_reason"] = json!(link_delete_skip_reason(&previous));
     }
+    held.set_pending(&mut status);
     if !delete_error.is_empty() {
         status["phase"] = json!("delete_failed");
         status["last_error"] = json!(delete_error);
@@ -1031,10 +1074,20 @@ fn session_usable(session: &Value) -> bool {
 fn prepare_handoff(host: &Host, plan: &Plan) -> Result<Value> {
     let previous = previous_status(host, &plan.key)?;
     let profile = &plan.profile;
-    let replacement = replace_handoff_link(host, &previous, profile)?;
-    let cleanup_errors = replacement.cleanup_errors;
-    let link = replacement.link;
-    let same_managed_link = managed_link_proven(&previous) && !managed_link_changed(&previous, profile);
+    let mut wanted = Installed::default();
+    wanted.add_link(boundary(profile));
+    let previous = claim(host, plan, previous, &wanted)?;
+    let changed = managed_link_changed(&previous, profile);
+    let LinkReplacement { held, mut cleanup_errors, link, managed } = replace_handoff_link(host, &previous, profile)?;
+    // The boundary keeps what the last session installed on it until the next
+    // one is applied. Of another boundary only the rules are left.
+    let mut stale = held.without(&wanted);
+    if changed {
+        stale.remove(host);
+    } else {
+        stale = stale.without(&Installed::listed(&js::text(&profile["local_interface"]), &previous));
+    }
+    cleanup_errors.extend(stale.errors());
     let handoff = veer_core_handoff(profile, link.noarp_ready);
     let pipeline = link.pipeline.as_ref();
     let mut status = json!({
@@ -1063,10 +1116,16 @@ fn prepare_handoff(host: &Host, plan: &Plan) -> Result<Value> {
         "interface_preparation": link.interface_preparation,
         "addresses": profile["addresses"],
         "cleanup_errors": cleanup_errors,
-        "managed_link": link.created || same_managed_link,
+        "managed_link": managed,
         "veer_core": handoff,
         "note": "The local boundary is prepared; WAN egress remains disabled until a usable session is applied.",
     });
+    if !changed && g(&previous, "addresses").is_array() {
+        for field in ["addresses", "routes", "rules", "neighbors", "ipv6_route_table", "ipv6_rule_priority"] {
+            status[field] = g(&previous, field).clone();
+        }
+    }
+    stale.set_pending(&mut status);
     if !cleanup_errors.is_empty() {
         status["last_error"] = json!(cleanup_errors.join("; "));
     }
@@ -1259,10 +1318,13 @@ fn veer_core_handoff(profile: &Value, segmentation_ready: bool) -> Value {
 
 fn normalize_session(key: &str, raw: &Value) -> Value {
     let ipv6_addresses = js::array(g(raw, "ipv6_addresses"));
-    let pd_prefixes = js::array(g(raw, "pd_prefixes"));
+    // The plugins of the LAN take the first of these if there is no pd_prefix.
+    let pd_prefixes: Vec<Value> = js::array(g(raw, "pd_prefixes")).into_iter().filter(|item| assignable_prefix(&delegated(item))).collect();
     let dns_servers = js::array(g(raw, "dns_servers"));
     let first_ipv6 = ipv6_addresses.first().map(|item| g(item, "address").clone()).unwrap_or(Value::Null);
-    let first_pd = pd_prefixes.first().map(|item| g(item, "prefix").clone()).unwrap_or(Value::Null);
+    let assignable = |prefix: String| if assignable_prefix(&prefix) { prefix } else { String::new() };
+    let pd_prefix = assignable(first_text(&[g(raw, "pd_prefix")]));
+    let pd_prefix = if pd_prefix.is_empty() { pd_prefixes.first().map(delegated).unwrap_or_default() } else { pd_prefix };
     json!({
         "wan_id": js::token(js::or(g(raw, "wan_id"), &json!(key))),
         "profile_key": js::token(js::or(g(raw, "profile_key"), &json!(key))),
@@ -1280,8 +1342,8 @@ fn normalize_session(key: &str, raw: &Value) -> Value {
         "ipv6_link_local": first_text(&[g(raw, "ipv6_link_local")]),
         "ipv6_peer_link_local": first_text(&[g(raw, "ipv6_peer_link_local"), g(raw, "peer_ipv6_link_local")]),
         "ipv6_gateway": first_text(&[g(raw, "ipv6_gateway"), g(raw, "ipv6_router")]),
-        "ipv6_prefix": first_text(&[g(raw, "ipv6_prefix")]),
-        "pd_prefix": first_text(&[g(raw, "pd_prefix"), &first_pd]),
+        "ipv6_prefix": assignable(first_text(&[g(raw, "ipv6_prefix")])),
+        "pd_prefix": pd_prefix,
         "pd_prefixes": pd_prefixes,
         "dns_servers": dns_servers,
         "install_default_route_v6": js::bool_value(g(raw, "install_default_route_v6"), false),
@@ -1289,6 +1351,22 @@ fn normalize_session(key: &str, raw: &Value) -> Value {
         "session_id": js::int_value(g(raw, "session_id"), 0, 65535, 0),
         "updated_at": first_text(&[g(raw, "updated_at")]),
     })
+}
+
+/// The network of an entry of `pd_prefixes`.
+fn delegated(item: &Value) -> String {
+    if item.is_object() { first_text(&[g(item, "prefix"), g(item, "cidr")]) } else { first_text(&[item]) }
+}
+
+/// Whether an uplink can have been given this network. Its routes and rules
+/// here take everything in it: with half of the IPv6 Internet for a prefix the
+/// LAN, and every other uplink, would lose the hosts there.
+fn assignable_prefix(value: &str) -> bool {
+    let Some((ip, bits)) = value.split_once('/').filter(|_| valid_ipv6_cidr(value)) else {
+        return false;
+    };
+    let first = ip.parse::<std::net::Ipv6Addr>().map_or(0, |ip| ip.segments()[0]);
+    bits.parse::<u8>().is_ok_and(|bits| bits >= SHORTEST_PREFIX) && (first & 0xe000 == 0x2000 || first & 0xfe00 == 0xfc00)
 }
 
 fn normalize_profile(host: &Host, key: &str, session: &Value, raw: &Value) -> Result<Value> {
@@ -1356,12 +1434,14 @@ fn normalize_profile(host: &Host, key: &str, session: &Value, raw: &Value) -> Re
                 json!({"dst": "0.0.0.0/0", "dev": local_interface, "src": ipv4, "metric": route_metric}),
             );
         }
-        if install_default_route_v6 {
+        // The route is asked for before the session is there. One that got no
+        // IPv6 network has nothing to route.
+        let source_prefix = ipv6_route_source_prefix(session);
+        if install_default_route_v6 && (!segmented || !source_prefix.is_empty()) {
             if segmented {
-                let source_prefix = ipv6_route_source_prefix(session);
                 let gateway = first_text(&[g(session, "ipv6_gateway"), g(session, "ipv6_peer_link_local")]);
-                if source_prefix.is_empty() || gateway.is_empty() || !truthy(g(session, "peer_mac")) {
-                    bail!("segmented IPv6 default route requires delegated/source prefix, IPv6 peer gateway and peer MAC");
+                if gateway.is_empty() || !truthy(g(session, "peer_mac")) {
+                    bail!("segmented IPv6 default route requires IPv6 peer gateway and peer MAC");
                 }
                 routes = append_route_unique(
                     routes,
@@ -1460,11 +1540,7 @@ fn stable_token_hash(value: &str) -> u32 {
 }
 
 fn ipv6_route_source_prefix(session: &Value) -> String {
-    let value = first_text(&[g(session, "pd_prefix"), g(session, "ipv6_prefix")]);
-    if !value.is_empty() && valid_ipv6_cidr(&value) {
-        return value;
-    }
-    strict_ipv6_host_cidr(&js::text(g(session, "ipv6")))
+    first_text(&[g(session, "pd_prefix"), g(session, "ipv6_prefix"), &json!(strict_ipv6_host_cidr(&js::text(g(session, "ipv6"))))])
 }
 
 fn normalize_interface_preparation(value: &Value, mtu: &Value) -> Value {

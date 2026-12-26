@@ -219,6 +219,8 @@ veer_gocompat::go_json_struct! {
         pub platform: String => "platform",
         pub kernel_helper: bool => "kernel_helper",
         pub module_version: String => "module_version" [omitempty],
+        /// How the build differs from the full edition (edition.rs).
+        pub edition: String => "edition" [omitempty],
     }
 }
 
@@ -231,17 +233,21 @@ veer_gocompat::go_json_struct! {
         pub web_port: i64 => "web_port" as "int",
         pub web_bind: String => "web_bind",
         pub web_ui_enabled_setting: Option<Box<bool>> => "web_ui_enabled" [omitempty],
-        pub web_token: String => "web_token",
-        /// The lowercase hex SHA-256 of the web token, in place of web_token
-        /// (crate::management_token). Not in Go.
-        pub web_token_sha256: String => "web_token_sha256" [omitempty],
+        /// The API key: Bearer requests, the key login of the panel and
+        /// everything a plugin administrator token was once needed for
+        /// (crate::management_token). Not in Go, which called it web_token.
+        pub api_key: String => "api_key" [omitempty],
+        /// The lowercase hex SHA-256 of the API key, in place of api_key.
+        /// Not in Go.
+        pub api_key_sha256: String => "api_key_sha256" [omitempty],
+        /// The former names of the two above, which configs written before
+        /// the API key keep; load_config_data moves them over and empties
+        /// these.
+        pub legacy_web_token: String => "web_token" [omitempty],
+        pub legacy_web_token_sha256: String => "web_token_sha256" [omitempty],
         pub web_tls_setting: Option<Box<bool>> => "web_tls" [omitempty],
         pub web_tls_cert_file: String => "web_tls_cert_file" [omitempty],
         pub web_tls_key_file: String => "web_tls_key_file" [omitempty],
-        pub plugin_admin_token: String => "plugin_admin_token" [omitempty],
-        /// The lowercase hex SHA-256 of the plugin admin token, in place of
-        /// plugin_admin_token. Not in Go.
-        pub plugin_admin_token_sha256: String => "plugin_admin_token_sha256" [omitempty],
         pub web_auth_realms_setting: GoSlice<String> => "web_auth_realms" [omitempty],
         pub web_session_idle_minutes: i64 => "web_session_idle_minutes" [omitempty] as "int",
         pub web_session_max_hours: i64 => "web_session_max_hours" [omitempty] as "int",
@@ -255,6 +261,9 @@ veer_gocompat::go_json_struct! {
         pub plugins_dataplane_setting: Option<Box<bool>> => "plugins_dataplane_enabled" [omitempty],
         pub plugins_min_sandbox_level: String => "plugins_min_sandbox_level" [omitempty],
         pub plugins_require_signed: Option<Box<bool>> => "plugins_require_signed_packages" [omitempty],
+        /// Retired: read so that older files load, used by nothing.
+        /// Plugins are installed on the host (`veer plugin install`), never
+        /// over the network (api_plugin_install_policy.rs).
         pub plugins_remote_install_enabled: bool => "plugins_remote_install_enabled",
         pub plugins_dir: String => "plugins_dir",
         pub plugins_max_installed: i64 => "plugins_max_installed" as "int",
@@ -276,11 +285,24 @@ veer_gocompat::go_json_struct! {
         /// blocking on the TC engine (docs/DEVICES.md). Read at start. Not
         /// in Go.
         pub device_table: bool => "device_table" [omitempty],
+        /// Times the TCP handshakes of egress NAT connections, per exit and
+        /// device (crate::tcp_latency). Read at start. Not in Go.
+        pub tcp_latency: bool => "tcp_latency" [omitempty],
         /// The kernel engines' IPv6 rule, flow and NAT maps are sized from
         /// the start. Off (the default), they are one-entry placeholders
         /// until an engine has an IPv6 rule (docs/KERNEL.md). Read at
         /// start. Not in Go.
         pub kernel_ipv6_maps: bool => "kernel_ipv6_maps" [omitempty],
+        /// The flow and NAT maps reserve every entry when they are created,
+        /// as before 2026-12. Off (the default), on Linux 6.6 and later they
+        /// take memory per entry and start at the largest size the host's
+        /// memory allows (docs/README.md "Adaptive map capacity"). Read at
+        /// start. Not in Go.
+        pub kernel_maps_preallocate: bool => "kernel_maps_preallocate" [omitempty],
+        /// Receive packet steering on the ports the forwarding receives on
+        /// (crate::receive_steering, docs/README.md). Read at start. Not in
+        /// Go.
+        pub kernel_receive_steering: bool => "kernel_receive_steering" [omitempty],
         pub experimental: GoMap<String, bool> => "experimental_features",
         pub tags: GoSlice<String> => "tags",
     }
@@ -427,6 +449,21 @@ veer_gocompat::go_json_struct! {
         pub package: String => "package",
         pub version: String => "version",
         pub source_dir: String => "source_dir",
+    }
+}
+
+veer_gocompat::go_json_struct! {
+    /// A port of crate::receive_steering. Not in Go.
+    #[derive(Debug, Clone, Default, PartialEq)]
+    pub struct ReceiveSteeringPort ["app.ReceiveSteeringPort"] {
+        pub interface: String => "interface",
+        /// Its receive queues, and the CPUs its packets may go to.
+        pub queues: i64 => "queues" as "int",
+        pub cpus: i64 => "cpus" as "int",
+        /// `on`, `queues` (it has a queue for every CPU), `kept` (somebody
+        /// else set the CPUs) or `failed`, with the error.
+        pub state: String => "state",
+        pub error: String => "error" [omitempty],
     }
 }
 
@@ -644,6 +681,9 @@ veer_gocompat::go_json_struct! {
     pub struct EgressNATCurrentConnsReport ["app.EgressNATCurrentConnsReport"] {
         pub egress_natid: i64 => "egress_nat_id" as "int64",
         pub current_conns: i64 => "current_conns" as "int64",
+        /// Set for a plugin's egress target, whose `egress_nat_id` is its
+        /// kernel rule ID (not in Go).
+        pub egress_id: u32 => "egress_id" [omitempty] as "uint32",
     }
 }
 
@@ -673,6 +713,11 @@ veer_gocompat::go_json_struct! {
         pub out_source_ip: String => "out_source_ip",
         pub protocol: String => "protocol",
         pub nat_type: String => "nat_type",
+        /// Set for a plugin's egress target, whose `egress_nat_id` is its
+        /// kernel rule ID (not in Go, like the two fields below).
+        pub egress_id: u32 => "egress_id" [omitempty] as "uint32",
+        pub plugin_id: String => "plugin_id" [omitempty],
+        pub remark: String => "remark" [omitempty],
     }
     extra {
         /// Go `CurrentConns` (not in JSON).
@@ -858,6 +903,12 @@ veer_gocompat::go_json_struct! {
         /// capacity left them short, and the next one waits (10 minutes).
         /// Not in Go.
         pub map_growth_backoff: bool => "map_growth_backoff" [omitempty],
+        /// The flow and NAT maps are to grow, but the memory the kernel has
+        /// available would not hold the larger ones with enough left over:
+        /// they keep their size, degraded_reason says how much was short,
+        /// and no rebuild is asked for until the memory is there. Not in
+        /// Go.
+        pub map_growth_memory_pressure: bool => "map_growth_memory_pressure" [omitempty],
         pub active_entries: i64 => "active_entries" as "int",
         pub attachments: i64 => "attachments" as "int",
         pub attachments_healthy: bool => "attachments_healthy",
@@ -925,6 +976,11 @@ veer_gocompat::go_json_struct! {
         pub diag_oversize_drop: u64 => "diag_oversize_drop" [omitempty] as "uint64",
         pub diag_fragment_forwarded: u64 => "diag_fragment_forwarded" [omitempty] as "uint64",
         pub diag_flow_cache_hit: u64 => "diag_flow_cache_hit" [omitempty] as "uint64",
+        /// Flow records and NAT port reservations that failed because the
+        /// kernel had no memory for the element (-ENOMEM, diag_v4's
+        /// map_alloc_fail); only maps created without preallocation allocate
+        /// on an update. Full maps are not counted here. Not in Go.
+        pub diag_map_alloc_fail: u64 => "diag_map_alloc_fail" [omitempty] as "uint64",
         pub diag_snapshot_error: String => "diag_snapshot_error" [omitempty],
         pub last_reconcile_at: GoTime => "last_reconcile_at" [omitzero],
         pub last_reconcile_ms: i64 => "last_reconcile_ms" [omitempty] as "int64",
@@ -968,10 +1024,21 @@ veer_gocompat::go_json_struct! {
         /// Whether the TC dataplane runs with the terminal table
         /// (docs/DEVICES.md). Not in Go.
         pub device_table: bool => "device_table" [omitempty],
+        /// Config `tcp_latency`. Not in Go.
+        pub tcp_latency: bool => "tcp_latency" [omitempty],
         /// Whether an engine runs with sized IPv6 rule, flow and NAT maps
         /// (each engine's `ipv6_maps` says which). Not in Go.
         pub ipv6_maps: bool => "ipv6_maps" [omitempty],
         pub kernel_map_profile: String => "kernel_map_profile" [omitempty],
+        /// The flow and NAT maps allocate an entry when a connection adds
+        /// it (BPF_F_NO_PREALLOC) and start at the largest size of the
+        /// profile, which the base limits then are (config
+        /// `kernel_maps_preallocate`, Linux 6.6 and later). Not in Go.
+        pub kernel_maps_on_demand: bool => "kernel_maps_on_demand" [omitempty],
+        /// Config `kernel_receive_steering`, and what it did with each port
+        /// the forwarding receives on. Not in Go.
+        pub kernel_receive_steering: bool => "kernel_receive_steering" [omitempty],
+        pub kernel_receive_steering_ports: GoSlice<ReceiveSteeringPort> => "kernel_receive_steering_ports" [omitempty],
         pub kernel_map_total_memory_bytes: u64 => "kernel_map_total_memory_bytes" [omitempty] as "uint64",
         pub kernel_rules_map_base_limit: i64 => "kernel_rules_map_base_limit" [omitempty] as "int",
         pub kernel_flows_map_base_limit: i64 => "kernel_flows_map_base_limit" [omitempty] as "int",
@@ -2625,6 +2692,8 @@ veer_gocompat::go_json_struct! {
         pub interface: String => "interface",
         pub interfaces: GoSlice<String> => "interfaces",
         pub tc_egress: Option<Box<bool>> => "tc_egress" [omitempty],
+        pub idle_maps: GoSlice<String> => "idle_maps" [omitempty],
+        pub output_interface: String => "output_interface" [omitempty],
     }
 }
 
@@ -3219,6 +3288,11 @@ veer_gocompat::go_json_struct! {
         /// DNS servers asked in order for the source's name through
         /// `interface` (`ip`, `ip:port`; control.dns_resolvers.v1).
         pub resolvers: GoSlice<String> => "resolvers" [omitempty],
+        /// Download through this HTTP or SOCKS5 proxy, as `proxy` of
+        /// `net.http.request` (control.process_binaries.proxy.v1).
+        pub proxy: String => "proxy" [omitempty],
+        pub proxy_username: String => "proxy_username" [omitempty],
+        pub proxy_password: String => "proxy_password" [omitempty],
         /// Install from this file of the plugin's file areas,
         /// `<area>/<name>`, instead of a download
         /// (control.files.v1).
@@ -4266,6 +4340,14 @@ veer_gocompat::go_json_struct! {
         pub tc_fallback: String => "tc_fallback" [omitempty],
         pub tc_egress: String => "tc_egress" [omitempty],
     }
+    extra {
+        /// The maps of the hook's object nothing uses yet, from the hook's
+        /// binding record (crate::plugin_hook_bindings).
+        pub idle_maps: Vec<String>,
+        /// The interface the hook sends the frames it takes from its
+        /// interfaces by, from its binding record; empty when it does not say.
+        pub output_interface: String,
+    }
 }
 
 veer_gocompat::go_json_struct! {
@@ -4900,6 +4982,38 @@ veer_gocompat::go_json_struct! {
         pub created_at: String => "created_at",
         pub runtime_version: String => "runtime_version",
         pub files: GoSlice<PluginStateBackupFile> => "files",
+        /// Set in a full backup (host_backup.rs, format 2).
+        pub host: Option<Box<HostBackupInfo>> => "host" [omitempty],
+    }
+}
+
+veer_gocompat::go_json_struct! {
+    /// What a full backup says about the Veer it came from.
+    #[derive(Debug, Clone, Default)]
+    pub struct HostBackupInfo ["app.hostBackupInfo"] {
+        pub veer_version: String => "veer_version",
+        pub revision: String => "revision" [omitempty],
+        pub hostname: String => "hostname" [omitempty],
+        pub platform: String => "platform" [omitempty],
+        pub edition: String => "edition" [omitempty],
+        /// The database engine: `sqlite` or `file`.
+        pub store: String => "store",
+        /// The archive holds the API key, the plugin secrets' key
+        /// and the panel's certificates.
+        pub includes_secrets: bool => "includes_secrets",
+        pub plugins: GoSlice<HostBackupPlugin> => "plugins" [omitempty],
+    }
+}
+
+veer_gocompat::go_json_struct! {
+    /// A plugin installed when a full backup was made. The backup holds its
+    /// data, not its package.
+    #[derive(Debug, Clone, Default)]
+    pub struct HostBackupPlugin ["app.hostBackupPlugin"] {
+        pub id: String => "id",
+        pub name: String => "name",
+        pub version: String => "version",
+        pub enabled: bool => "enabled",
     }
 }
 
@@ -4983,6 +5097,31 @@ veer_gocompat::go_json_struct! {
         pub phase: String => "phase",
         pub last_error: String => "last_error" [omitempty],
         pub items: GoSlice<PluginStateRestoreItem> => "items",
+        /// Set in the restore of a full backup (host_restore.rs, format 2).
+        pub host: Option<Box<HostRestoreJournal>> => "host" [omitempty],
+    }
+}
+
+veer_gocompat::go_json_struct! {
+    /// The restore of a full backup: what it has beyond the plugin state.
+    #[derive(Debug, Clone, Default)]
+    pub struct HostRestoreJournal ["app.hostRestoreJournal"] {
+        pub config_path: String => "config_path",
+        /// The panel's own settings come from the backup too.
+        pub panel_access: bool => "panel_access" [omitempty],
+        /// The panel's certificate directory, when it is restored too.
+        pub tls_dir: String => "tls_dir" [omitempty],
+        /// Starts of the daemon with the restored state that did not get as
+        /// far as serving.
+        pub attempts: i64 => "attempts" [omitempty] as "int",
+        /// The tables that describe this host were taken over from its own
+        /// database.
+        pub carried: bool => "carried" [omitempty],
+        /// For the record of the outcome.
+        pub backup_created_at: String => "backup_created_at" [omitempty],
+        pub backup_hostname: String => "backup_hostname" [omitempty],
+        pub backup_version: String => "backup_version" [omitempty],
+        pub safety_backup: String => "safety_backup" [omitempty],
     }
 }
 
@@ -5203,6 +5342,9 @@ veer_gocompat::go_json_struct! {
         /// The panel and the API cannot change anything (read-only mode;
         /// not in Go).
         pub read_only: bool => "read_only" [omitempty],
+        /// What this build was made without (`edition::missing_panel_parts`;
+        /// not in Go).
+        pub missing_parts: GoSlice<String> => "missing_parts" [omitempty],
     }
 }
 

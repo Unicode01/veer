@@ -306,9 +306,6 @@ pub fn handle_plugin_package_uninstall_api(w: &mut ResponseWriter, r: &mut Reque
 /// Go `handlePluginTrustAPI`: GET the keys; POST adds one (201, plugin
 /// admin), DELETE revokes one (plugin admin).
 pub fn handle_plugin_trust_api(w: &mut ResponseWriter, r: &mut Request, cfg: &Arc<Config>, db: Option<&Db>, pm: Pm<'_>) {
-    if r.method != "GET" && !super::require_plugin_admin_request(w, r, Some(cfg)) {
-        return;
-    }
     let pm = pm.map(|pm| &**pm);
     let _unlock = lock_plugin_package_operations(pm);
     let Some(manager) = package_manager(w, cfg, db, pm) else { return };

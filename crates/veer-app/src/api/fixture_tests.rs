@@ -5,7 +5,12 @@
 //! serves the fixture plugins of tests/fixtures/api/plugins.json, which
 //! both harnesses write into the profile's plugins directory (one fixed
 //! modification time); its process manager has the profile's database and
-//! configuration and is shutting down (no reconcile runs).
+//! configuration and is shutting down (no reconcile runs). Go opened the
+//! package, trust and repository routes to it with
+//! plugins_remote_install_enabled; Rust serves them to root on the host
+//! only (the local socket, `veer plugin install`), so the profile has a
+//! second listener with the local chain as root behind the same security
+//! headers, and its cases on those routes go there.
 //!
 //! Normalized on both sides (and only there): the Date header, the random
 //! session id and signature inside session cookies (the ticket's JSON is
@@ -73,28 +78,23 @@ const RESULTS: &str = include_str!("../../tests/fixtures/api/results.jsonl");
 const PLUGINS: &str = include_str!("../../tests/fixtures/api/plugins.json");
 
 const TOKEN: &str = "corpus-web-token-0123456789";
-const ADMIN: &str = "corpus-admin-token-0123456789";
 
 fn profile_config(name: &str) -> Config {
     let mut cfg = Config {
-        web_token: TOKEN.into(),
+        api_key: TOKEN.into(),
         web_auth_realms_setting: vec!["system".to_string(), "token".to_string()].into_iter().collect(),
-        plugin_admin_token: ADMIN.into(),
         ..Default::default()
     };
     match name {
         "proxy" => cfg.web_trusted_proxies = vec!["127.0.0.1".to_string()].into_iter().collect(),
+        // The retired switch: it opens nothing now.
         "gate_open" => cfg.plugins_remote_install_enabled = true,
         "noui" => {
             cfg.web_ui_enabled_setting = Some(Box::new(false));
-            cfg.plugin_admin_token = String::new();
         }
         "tokenonly" => cfg.web_auth_realms_setting = Default::default(),
         "tls" => cfg.web_tls_setting = Some(Box::new(true)),
-        "plugins" => {
-            cfg = crate::plugin_control_runtime::test_support::plugins_enabled_test_config(cfg);
-            cfg.plugins_remote_install_enabled = true;
-        }
+        "plugins" => cfg = crate::plugin_control_runtime::test_support::plugins_enabled_test_config(cfg),
         _ => {}
     }
     cfg
@@ -122,6 +122,8 @@ struct Profile {
     now: Arc<Mutex<GoTime>>,
     logs: Arc<Mutex<Vec<String>>>,
     server: crate::api_listener::ApiServer,
+    /// The local chain as root (the plugins profile): the install routes.
+    host: Option<(SocketAddr, crate::api_listener::ApiServer)>,
     _db: TestDb,
     _dir: TempDir,
 }
@@ -153,6 +155,7 @@ fn start_profile(rt: &tokio::runtime::Runtime, name: &str) -> Profile {
             accounts: files,
             now: Some(Arc::new(move || clock.lock().clone())),
             logf: Some(Arc::new(move |line: &str| sink.lock().push(line.to_string()))),
+            read_only_keys: None,
         },
     ));
     let handler = build_api_handler_with_auth(Arc::clone(&cfg), Some(db.db.clone()), Some(Arc::clone(&pm)), Arc::clone(&auth));
@@ -160,7 +163,41 @@ fn start_profile(rt: &tokio::runtime::Runtime, name: &str) -> Profile {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = serve_api_listener(listener, handler, panel, Some(panel_relay), api_server_params()).unwrap();
-    Profile { addr, dir_json, pm, auth, now, logs, server, _db: db, _dir: dir }
+    let host = (name == "plugins").then(|| {
+        let local = build_api_handlers(Arc::clone(&cfg), Some(db.db.clone()), Some(Arc::clone(&pm)), Arc::clone(&auth), None, None).local;
+        let root: BoxHandler = Arc::new(move |w: &mut ResponseWriter, r: &mut Request| {
+            r.ctx = r.ctx.with_value(Arc::new(crate::gohttp::server::UnixPeer { uid: 0, gid: 0, pid: None }));
+            local.serve_http(w, r);
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = security_headers_middleware(crate::gohttp::gzip::gzip_middleware(root));
+        (addr, serve_api_listener(listener, handler, None, None, api_server_params()).unwrap())
+    });
+    Profile { addr, dir_json, pm, auth, now, logs, server, host, _db: db, _dir: dir }
+}
+
+/// Where the case goes: the install routes of a profile with the local
+/// chain to the host's listener.
+fn case_addr(p: &Profile, c: &Value) -> SocketAddr {
+    // The request line of a raw case.
+    let raw = s(c, "raw");
+    let mut line = raw.split("\r\n").next().unwrap_or_default().split(' ');
+    let (method, target) = match s(c, "method").as_str() {
+        "" => (line.next().unwrap_or_default().to_string(), line.next().unwrap_or_default().to_string()),
+        method => (method.to_string(), s(c, "target")),
+    };
+    match &p.host {
+        Some((host, _)) if !method.is_empty() && s(c, "conn").is_empty() => {
+            let request = Request::new(&method, target.split('?').next().unwrap_or_default(), Vec::new());
+            if crate::api_plugin_install_policy::plugin_remote_install_api_request(&request) {
+                *host
+            } else {
+                p.addr
+            }
+        }
+        _ => p.addr,
+    }
 }
 
 impl Drop for Profile {
@@ -196,7 +233,7 @@ fn ticket(p: &Profile, realm: &str, iat: i64, seen: i64) -> String {
 }
 
 fn expand(p: &Profile, text: &str, saved: &BTreeMap<String, Saved>) -> String {
-    let mut text = text.replace("{{addr}}", &p.addr.to_string()).replace("{{token}}", TOKEN).replace("{{admin}}", ADMIN);
+    let mut text = text.replace("{{addr}}", &p.addr.to_string()).replace("{{token}}", TOKEN);
     for (name, session) in saved {
         text = text.replace(&format!("{{{{cookie:{name}}}}}"), &session.cookie).replace(&format!("{{{{csrf:{name}}}}}"), &session.csrf);
     }
@@ -463,9 +500,11 @@ fn exchange(rt: &tokio::runtime::Runtime, p: &Profile, c: &Value, saved: &BTreeM
     if conn == "tls" {
         return testclient::raw_tls_exchange(p.addr, &request, head, &[b"http/1.1"]).ok().map(|x| x.response);
     }
-    testclient::raw_exchange(p.addr, &request, head).ok()
+    testclient::raw_exchange(case_addr(p, c), &request, head).ok()
 }
 
+// The corpus asks for the panel's files and counts the plugins.
+#[cfg_attr(not(all(feature = "webui", not(feature = "linked-plugins"))), ignore = "needs the panel and no linked plugins")]
 #[test]
 fn api_fixture_corpus_matches_go() {
     let go_results = std::env::var("RIIR_API_GO_RESULTS").ok().map(|path| std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{path}: {err}")));
@@ -600,6 +639,9 @@ fn api_fixture_corpus_matches_go() {
     veer_gocompat::log::set_output(None);
     for p in profiles.values() {
         p.server.close();
+        if let Some((_, host)) = &p.host {
+            host.close();
+        }
     }
     if let Ok(path) = std::env::var("RIIR_API_RUST_RESULTS") {
         std::fs::write(path, got_lines.join("\n") + "\n").unwrap();
@@ -629,7 +671,7 @@ fn profile_pm(profile: &str, db: &TestDb, cfg: &Arc<Config>) -> ProcessManager {
 /// Go `riirAPIRuntimeState`: workers, stats and plans derived from the
 /// stored rules, ranges, sites and egress NATs.
 fn runtime_state(p: &Profile) {
-    use crate::dataplane::{RuleDataplanePlan, RULE_ENGINE_KERNEL, RULE_ENGINE_USERSPACE};
+    use crate::dataplane::{RuleDataplanePlan, RULE_ENGINE_FALLBACK, RULE_ENGINE_KERNEL};
     use crate::kernel_runtime::KERNEL_ENGINE_TC;
     use crate::model::{EgressNATStatsReport, RangeStatsReport, RuleStatsReport, SiteStatsReport};
     use crate::procmgr::{WorkerInfo, WORKER_KIND_RANGE, WORKER_KIND_RULE, WORKER_KIND_SHARED};
@@ -687,7 +729,7 @@ fn runtime_state(p: &Profile) {
                 id,
                 RuleDataplanePlan {
                     kernel_eligible: true,
-                    effective_engine: RULE_ENGINE_USERSPACE.into(),
+                    effective_engine: RULE_ENGINE_FALLBACK.into(),
                     fallback_reason: "tc: verifier rejected program".into(),
                     ..Default::default()
                 },
@@ -784,7 +826,7 @@ fn runtime_state(p: &Profile) {
                     id,
                     RuleDataplanePlan {
                         kernel_eligible: false,
-                        effective_engine: RULE_ENGINE_USERSPACE.into(),
+                        effective_engine: RULE_ENGINE_FALLBACK.into(),
                         kernel_reason: "tc map ABI mismatch".into(),
                         ..Default::default()
                     },
@@ -965,6 +1007,7 @@ fn riir_api_auth_interop() {
             accounts: files,
             now: Some(Arc::new(move || clock.lock().clone())),
             logf: Some(Arc::new(move |line: &str| sink.lock().push(line.to_string()))),
+            read_only_keys: None,
         },
     ));
     let handler = build_api_handler_with_auth(cfg, Some(db.clone()), Some(Arc::new(ProcessManager::bare())), auth);
@@ -1059,13 +1102,13 @@ fn riir_api_tls_interop() {
     match step.as_str() {
         "generate" => {
             let panel = crate::api_tls::setup_panel_tls(Some(&cfg), &dir).unwrap();
-            lines.push(format!("generated {}", panel.fingerprint));
+            lines.push(format!("generated {}", panel.fingerprint()));
         }
         "serve" => {
             let (cert_path, _) = crate::api_tls::panel_tls_paths(&dir);
             let (fingerprint, leaf) = crate::api_tls::panel_certificate_file_fingerprint(&cert_path).unwrap();
             let panel = Arc::new(crate::api_tls::setup_panel_tls(Some(&cfg), &dir).unwrap());
-            lines.push(format!("file {fingerprint} served {} same {}", panel.fingerprint, fingerprint == panel.fingerprint));
+            lines.push(format!("file {fingerprint} served {} same {}", panel.fingerprint(), fingerprint == panel.fingerprint()));
             let ips: Vec<String> = leaf.ip_addresses.iter().map(veer_sys::goip::ip_string).collect();
             lines.push(format!(
                 "leaf cn {} dns [{}] has-loopback {} ten-years {}",

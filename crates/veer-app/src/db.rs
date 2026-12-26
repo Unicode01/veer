@@ -17,6 +17,7 @@ pub use veer_store::{SCHEMA, SCHEMA_CONSTRAINT_INDEXES, SCHEMA_INDEXES};
 
 use crate::api::RuleFilter;
 use crate::dataplane::normalize_rule_engine_preference;
+use crate::edition;
 use crate::model::{EgressNAT, IPv6Assignment, ManagedNetwork, ManagedNetworkReservation, PortRange, Rule, Site};
 use pending::{
     hydrate_ipv6_assignment_compatibility_fields, normalize_egress_nat_protocol, normalize_egress_nat_type,
@@ -37,10 +38,12 @@ pub fn init_db(path: &str) -> Result<Db> {
     store::init_db(path)
 }
 
+#[cfg(feature = "store-sqlite")]
 pub fn ensure_table(db: &Db, table: &str, columns: &[(&str, &str)]) -> Result<()> {
     store::ensure_table(db, table, columns)
 }
 
+#[cfg(feature = "store-sqlite")]
 pub fn ensure_constraint_indexes(db: &Db, indexes: &[DbConstraintIndexDefinition]) -> Result<()> {
     store::ensure_constraint_indexes(db, indexes)
 }
@@ -400,15 +403,32 @@ pub fn db_delete_site(db: &dyn SqlRuleStore, id: i64) -> Result<()> {
     store::delete_site(db, id)
 }
 
+// A build without the sites reads none: what a full build stored stays in the
+// database, but takes no ports from the rules and starts no proxy.
+
 pub fn db_get_sites(db: &dyn SqlRuleStore) -> Result<Vec<Site>> {
+    if !edition::SITES {
+        return Ok(Vec::new());
+    }
     Ok(from_store_site_slice(store::get_sites(db)?))
 }
 
 pub fn db_get_enabled_sites(db: &dyn SqlRuleStore) -> Result<Vec<Site>> {
+    if !edition::SITES {
+        return Ok(Vec::new());
+    }
     Ok(from_store_site_slice(store::get_enabled_sites(db)?))
 }
 
 pub fn db_count_enabled_sites(db: &dyn SqlRuleStore) -> Result<i64> {
+    if !edition::SITES {
+        return Ok(0);
+    }
+    db_count_stored_enabled_sites(db)
+}
+
+/// The enabled sites in the database, served by this build or not.
+pub fn db_count_stored_enabled_sites(db: &dyn SqlRuleStore) -> Result<i64> {
     store::count_enabled_sites(db)
 }
 
@@ -699,7 +719,7 @@ mod tests {
 
     use veer_store::{ExecResult, GoRow, RuleStore};
 
-    use super::test_support::{open_test_db, TempDir};
+    use super::test_support::open_test_db;
     use super::*;
 
     /// Go `countingRuleStore`: counts successful queries.
@@ -727,7 +747,7 @@ mod tests {
         }
     }
 
-    use rusqlite::types::ToSql;
+    use veer_store::ToSql;
 
     fn index_names(db: &Db) -> BTreeSet<String> {
         let mut got = BTreeSet::new();
@@ -757,10 +777,11 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "store-sqlite")]
     #[test]
     fn ensure_constraint_indexes_skips_dirty_duplicate_data() {
         // Go openSchemaOnlyTestDB: the tables without any index.
-        let dir = TempDir::new();
+        let dir = super::test_support::TempDir::new();
         let db = Db::open(&(dir.join("forward-schema-only.db") + "?_pragma=journal_mode(WAL)"));
         for (table, cols) in SCHEMA {
             ensure_table(&db, table, cols).unwrap_or_else(|e| panic!("ensureTable({table}) error = {e:#}"));

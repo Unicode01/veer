@@ -1,5 +1,5 @@
 {
-  "version": 37,
+  "version": 47,
   "runtime": {
     "api_version": "v1",
     "runtime_version": "1.0.0",
@@ -54,6 +54,8 @@
       "control.net_offloads.v1",
       "control.dns_client.v1",
       "control.dns_resolvers.v1",
+      "control.http_proxy.v1",
+      "control.http_keep_alive.v1",
       "control.net_events.v1",
       "control.net_icmp.v1",
       "control.net_policy_events.v1",
@@ -62,6 +64,8 @@
       "control.netns_provider.v1",
       "control.netns_scoped.v1",
       "control.net_policy.v1",
+      "control.net_qdisc.veer_nat.v1",
+      "control.net_qdisc.fq.v1",
       "control.net_transactions.v1",
       "control.durable_operations.v1",
       "control.tuntap_provider.v1",
@@ -78,6 +82,7 @@
       "control.process_binaries.v1",
       "control.process_binaries.zip.v1",
       "control.process_binaries.interface.v1",
+      "control.process_binaries.proxy.v1",
       "control.raw_l2",
       "control.read_only.v1",
       "control.read_only_events.v1",
@@ -94,14 +99,19 @@
       "dataplane.egress_targets.v1",
       "dataplane.egress_targets.ipv6_route.v1",
       "dataplane.egress_targets.ipv6_nptv6.v1",
+      "dataplane.egress_targets.tcp_listener.v1",
       "dataplane.flow_evict.v1",
+      "dataplane.flow_evict.interfaces.v1",
       "dataplane.accounting.v1",
+      "dataplane.tcp_latency.v1",
       "dataplane.kfuncs.handoff.v1",
       "dataplane.kfuncs.handoff_ingress.v1",
       "dataplane.kfuncs.wan.v1",
       "dataplane.tc_pipeline.v2",
       "dataplane.hook_order.v1",
       "dataplane.hook_bindings.v1",
+      "dataplane.idle_maps.v1",
+      "dataplane.hook_output.v1",
       "dataplane.xdp_pipeline.v1",
       "dataplane.xdp_tc_fallback.v1",
       "dataplane.xdp_tc_egress.v1",
@@ -109,6 +119,7 @@
       "dataplane.netfilter_skb_dynptr.v1",
       "ebpf.bounded_reads.v1",
       "ebpf.map_transactions.v1",
+      "ebpf.map_share.v1",
       "ebpf.monotonic_clock.v1",
       "ebpf.ring_push.v1",
       "ebpf.private_maps",
@@ -513,6 +524,22 @@
         "max_response_bytes": 75497472
       },
       {
+        "method": "dataplane.latency.read",
+        "any_permissions": [
+          "dataplane.flow_evict",
+          "dataplane.accounting_read"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main",
+          "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
         "method": "devices.list",
         "permissions": [
           "devices.read"
@@ -611,6 +638,9 @@
         "permissions": [
           "ebpf.map_read"
         ],
+        "conditional_permissions": [
+          "ebpf.map_write"
+        ],
         "phases": [
           "runtime"
         ],
@@ -649,6 +679,21 @@
         "contexts": [
           "main",
           "worker"
+        ],
+        "max_request_bytes": 20971520,
+        "max_response_bytes": 75497472
+      },
+      {
+        "method": "ebpf.mapShare",
+        "permissions": [
+          "ebpf.map_read",
+          "ebpf.map_write"
+        ],
+        "phases": [
+          "runtime"
+        ],
+        "contexts": [
+          "main"
         ],
         "max_request_bytes": 20971520,
         "max_response_bytes": 75497472
@@ -3421,6 +3466,7 @@
     "dataplane.accounting.read",
     "dataplane.egressTargets.list",
     "dataplane.flows.evict",
+    "dataplane.latency.read",
     "devices.list",
     "ebpf.loadObject",
     "ebpf.mapClear",
@@ -3430,6 +3476,7 @@
     "ebpf.mapOpen",
     "ebpf.mapPut",
     "ebpf.mapScan",
+    "ebpf.mapShare",
     "ebpf.mapTransaction",
     "ebpf.monotonicMs",
     "ebpf.ringRead",

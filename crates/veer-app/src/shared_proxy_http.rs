@@ -46,7 +46,7 @@ use crate::shared_proxy::{
     SharedProxyRoute, SiteStats, SHARED_PROXY_INITIAL_READ_TIMEOUT, SHARED_PROXY_MAX_HEADER_BYTES,
 };
 use crate::userspace_accept::{accept_userspace_tcp, TcpBudgetPermit};
-use crate::worker::gonet::set_go_tcp_conn_options;
+use crate::worker::gonet::set_go_tcp_accepted_options;
 use crate::worker::tcp_relay::proxy_streams;
 
 /// Go's `IdleTimeout` of the server and `IdleConnTimeout` of the backend
@@ -249,6 +249,9 @@ type Sender = hyper::client::conn::http1::SendRequest<ProxyBody>;
 #[derive(Default)]
 struct SharedHttpSession {
     inner: Mutex<SessionInner>,
+    /// The client's place in the budget, until the connection has ended and
+    /// the tunnel it may have become.
+    _permit: Option<TcpBudgetPermit>,
 }
 
 #[derive(Default)]
@@ -479,7 +482,7 @@ fn request_host(req: &Request<Incoming>) -> Result<String, Response<ProxyBody>> 
 }
 
 /// Go `handleHTTPRequest`.
-async fn handle_http_request(engine: &SharedProxyEngine, session: &SharedHttpSession, peer: SocketAddr, mut req: Request<Incoming>) -> Response<ProxyBody> {
+async fn handle_http_request(engine: &SharedProxyEngine, session: &Arc<SharedHttpSession>, peer: SocketAddr, mut req: Request<Incoming>) -> Response<ProxyBody> {
     let in_host = match request_host(&req) {
         Ok(host) => host,
         Err(res) => return res,
@@ -590,7 +593,9 @@ async fn handle_http_request(engine: &SharedProxyEngine, session: &SharedHttpSes
         }
         let backend_upgrade = hyper::upgrade::on(&mut res);
         if let Some(client_upgrade) = client_upgrade {
+            let session = session.clone();
             tokio::spawn(async move {
+                let _session = session;
                 let (Ok(client), Ok(backend)) = tokio::join!(client_upgrade, backend_upgrade) else { return };
                 let mut client = TokioIo::new(client);
                 let mut backend = TokioIo::new(backend);
@@ -616,7 +621,7 @@ impl SharedProxyEngine {
         loop {
             let Ok((conn, peer)) = accept_userspace_tcp(ctx, || ln.accept()).await else { return };
             let Some(permit) = TcpBudgetPermit::try_acquire() else { continue };
-            set_go_tcp_conn_options(&conn);
+            set_go_tcp_accepted_options(&conn);
             tokio::spawn(serve_http_conn(self.clone(), conn, peer, permit));
         }
     }
@@ -624,9 +629,8 @@ impl SharedProxyEngine {
 
 /// One client connection of [`SharedProxyEngine::serve_http`].
 async fn serve_http_conn(engine: Arc<SharedProxyEngine>, conn: TcpStream, peer: SocketAddr, permit: TcpBudgetPermit) {
-    let _permit = permit;
     let activity = ConnActivity::new();
-    let session = Arc::new(SharedHttpSession::default());
+    let session = Arc::new(SharedHttpSession { _permit: Some(permit), ..Default::default() });
     let io = TokioIo::new(ActivityStream { inner: conn, activity: activity.clone() });
     let service = {
         let (engine, session, activity) = (engine.clone(), session.clone(), activity.clone());

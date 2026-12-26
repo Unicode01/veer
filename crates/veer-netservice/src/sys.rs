@@ -154,6 +154,10 @@ pub(crate) fn send_packet_frame(ether_type: u16, ifindex: i32, dst_mac: &[u8], f
     Ok(())
 }
 
+/// The frames a server looks at before it turns to its other sockets and to
+/// whether it is to stop. The poll reports what is left again.
+pub(crate) const READ_ATTEMPTS: usize = 32;
+
 /// `recvfrom(fd, buf, MSG_DONTWAIT)`.
 pub(crate) fn recv_dontwait(fd: RawFd, buf: &mut [u8]) -> anyhow::Result<usize> {
     // SAFETY: buf is a live, writable buffer of buf.len() bytes; the source

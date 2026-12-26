@@ -9,8 +9,11 @@
 //! [`EmbedFs`] is Go's `embed.FS` (behind `http.FS`): files with no
 //! modification time, so no Last-Modified and no If-Modified-Since.
 
+use std::io::Read as _;
+
 use veer_gocompat::time::GoTime;
 
+use super::gzip::accepts_gzip;
 use super::header::trim_string;
 use super::mime::type_by_extension;
 use super::request::Request;
@@ -47,6 +50,10 @@ pub trait File {
     fn read_dir(&mut self) -> Result<Vec<FileInfo>, FsError>;
     /// The whole content.
     fn read_all(&mut self) -> Result<Vec<u8>, FsError>;
+    /// The content as gzip, where the file system keeps it that way.
+    fn gzipped(&self) -> Option<&'static [u8]> {
+        None
+    }
 }
 
 /// Go `http.FileSystem`: `name` is slash-separated and starts with `/`.
@@ -65,25 +72,47 @@ pub fn valid_path(name: &str) -> bool {
     name.split('/').all(|elem| !elem.is_empty() && elem != "." && elem != "..")
 }
 
+/// A file of an [`EmbedFs`].
+pub struct EmbeddedFile {
+    pub name: &'static str,
+    /// The content, as gzip with `gzip_of`.
+    pub data: &'static [u8],
+    /// The size of the content `data` is the gzip of.
+    pub gzip_of: Option<usize>,
+}
+
+impl EmbeddedFile {
+    fn size(&self) -> i64 {
+        self.gzip_of.unwrap_or(self.data.len()) as i64
+    }
+
+    fn content(&self) -> std::io::Result<Vec<u8>> {
+        let Some(size) = self.gzip_of else { return Ok(self.data.to_vec()) };
+        let mut content = Vec::with_capacity(size);
+        flate2::read::GzDecoder::new(self.data).read_to_end(&mut content)?;
+        Ok(content)
+    }
+}
+
 /// Go's `embed.FS` behind `http.FS`: a static table of files.
 pub struct EmbedFs {
-    files: &'static [(&'static str, &'static [u8])],
+    files: &'static [EmbeddedFile],
 }
 
 struct EmbedFile {
-    fs: &'static [(&'static str, &'static [u8])],
+    fs: &'static [EmbeddedFile],
     name: String,
-    data: Option<&'static [u8]>,
+    file: Option<&'static EmbeddedFile>,
 }
 
 impl EmbedFs {
-    pub const fn new(files: &'static [(&'static str, &'static [u8])]) -> EmbedFs {
+    pub const fn new(files: &'static [EmbeddedFile]) -> EmbedFs {
         EmbedFs { files }
     }
 
     /// The file's content (tests).
-    pub fn get(&self, name: &str) -> Option<&'static [u8]> {
-        self.files.iter().find(|(n, _)| *n == name).map(|(_, d)| *d)
+    pub fn get(&self, name: &str) -> Option<Vec<u8>> {
+        self.files.iter().find(|file| file.name == name).and_then(|file| file.content().ok())
     }
 }
 
@@ -93,12 +122,12 @@ impl FileSystem for EmbedFs {
         if !valid_path(name) {
             return Err(FsError::NotExist);
         }
-        if let Some((_, data)) = self.files.iter().find(|(n, _)| *n == name) {
-            return Ok(Box::new(EmbedFile { fs: self.files, name: name.to_string(), data: Some(data) }));
+        if let Some(file) = self.files.iter().find(|file| file.name == name) {
+            return Ok(Box::new(EmbedFile { fs: self.files, name: name.to_string(), file: Some(file) }));
         }
         let prefix = if name == "." { String::new() } else { format!("{name}/") };
-        if self.files.iter().any(|(n, _)| n.starts_with(&prefix)) {
-            return Ok(Box::new(EmbedFile { fs: self.files, name: name.to_string(), data: None }));
+        if self.files.iter().any(|file| file.name.starts_with(&prefix)) {
+            return Ok(Box::new(EmbedFile { fs: self.files, name: name.to_string(), file: None }));
         }
         Err(FsError::NotExist)
     }
@@ -109,20 +138,20 @@ impl File for EmbedFile {
         let base = url::path_base(&self.name);
         Ok(FileInfo {
             name: base,
-            size: self.data.map(|d| d.len() as i64).unwrap_or(0),
-            is_dir: self.data.is_none(),
+            size: self.file.map(|file| file.size()).unwrap_or(0),
+            is_dir: self.file.is_none(),
             mod_time: None,
         })
     }
 
     fn read_dir(&mut self) -> Result<Vec<FileInfo>, FsError> {
-        if self.data.is_some() {
+        if self.file.is_some() {
             return Err(FsError::Other("not a directory".into()));
         }
         let prefix = if self.name == "." { String::new() } else { format!("{}/", self.name) };
         let mut entries: Vec<FileInfo> = Vec::new();
-        for (n, d) in self.fs {
-            let Some(rest) = n.strip_prefix(&prefix) else { continue };
+        for file in self.fs {
+            let Some(rest) = file.name.strip_prefix(&prefix) else { continue };
             let (first, is_dir) = match rest.split_once('/') {
                 Some((first, _)) => (first, true),
                 None => (rest, false),
@@ -130,14 +159,19 @@ impl File for EmbedFile {
             if entries.iter().any(|e| e.name == first) {
                 continue;
             }
-            entries.push(FileInfo { name: first.to_string(), size: if is_dir { 0 } else { d.len() as i64 }, is_dir, mod_time: None });
+            entries.push(FileInfo { name: first.to_string(), size: if is_dir { 0 } else { file.size() }, is_dir, mod_time: None });
         }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(entries)
     }
 
     fn read_all(&mut self) -> Result<Vec<u8>, FsError> {
-        self.data.map(|d| d.to_vec()).ok_or_else(|| FsError::Other("is a directory".into()))
+        let file = self.file.ok_or_else(|| FsError::Other("is a directory".into()))?;
+        file.content().map_err(|err| FsError::Other(err.to_string()))
+    }
+
+    fn gzipped(&self) -> Option<&'static [u8]> {
+        self.file.filter(|file| file.gzip_of.is_some()).map(|file| file.data)
     }
 }
 
@@ -363,12 +397,12 @@ enum Cond {
 }
 
 /// Go `scanETag`.
-fn scan_etag(s: &str) -> (String, String) {
+fn scan_etag(s: &str) -> (&str, &str) {
     let s = trim_string(s);
     let b = s.as_bytes();
     let start = if s.starts_with("W/") { 2 } else { 0 };
     if b.len() - start < 2 || b[start] != b'"' {
-        return (String::new(), String::new());
+        return ("", "");
     }
     for i in start + 1..b.len() {
         let c = b[i];
@@ -376,11 +410,11 @@ fn scan_etag(s: &str) -> (String, String) {
             continue;
         }
         if c == b'"' {
-            return (s[..i + 1].to_string(), s[i + 1..].to_string());
+            return (&s[..i + 1], &s[i + 1..]);
         }
-        return (String::new(), String::new());
+        return ("", "");
     }
-    (String::new(), String::new())
+    ("", "")
 }
 
 fn etag_strong_match(a: &str, b: &str) -> bool {
@@ -392,27 +426,27 @@ fn etag_weak_match(a: &str, b: &str) -> bool {
 }
 
 fn check_if_match(w: &mut ResponseWriter, r: &Request) -> Cond {
-    let mut im = r.header.get("If-Match").to_string();
+    let mut im = r.header.get("If-Match");
     if im.is_empty() {
         return Cond::None;
     }
     loop {
-        im = trim_string(&im).to_string();
+        im = trim_string(im);
         if im.is_empty() {
             break;
         }
         if let Some(rest) = im.strip_prefix(',') {
-            im = rest.to_string();
+            im = rest;
             continue;
         }
         if im.starts_with('*') {
             return Cond::True;
         }
-        let (etag, remain) = scan_etag(&im);
+        let (etag, remain) = scan_etag(im);
         if etag.is_empty() {
             break;
         }
-        if etag_strong_match(&etag, w.header().get("Etag")) {
+        if etag_strong_match(etag, w.header().get("Etag")) {
             return Cond::True;
         }
         im = remain;
@@ -435,28 +469,27 @@ fn check_if_unmodified_since(r: &Request, modtime: &Option<GoTime>) -> Cond {
 }
 
 fn check_if_none_match(w: &mut ResponseWriter, r: &Request) -> Cond {
-    let inm = r.header.get("If-None-Match").to_string();
-    if inm.is_empty() {
+    let mut buf = r.header.get("If-None-Match");
+    if buf.is_empty() {
         return Cond::None;
     }
-    let mut buf = inm;
     loop {
-        buf = trim_string(&buf).to_string();
+        buf = trim_string(buf);
         if buf.is_empty() {
             break;
         }
         if let Some(rest) = buf.strip_prefix(',') {
-            buf = rest.to_string();
+            buf = rest;
             continue;
         }
         if buf.starts_with('*') {
             return Cond::False;
         }
-        let (etag, remain) = scan_etag(&buf);
+        let (etag, remain) = scan_etag(buf);
         if etag.is_empty() {
             break;
         }
-        if etag_weak_match(&etag, w.header().get("Etag")) {
+        if etag_weak_match(etag, w.header().get("Etag")) {
             return Cond::False;
         }
         buf = remain;
@@ -491,7 +524,7 @@ fn check_if_range(w: &mut ResponseWriter, r: &Request, modtime: &Option<GoTime>)
     }
     let (etag, _) = scan_etag(ir);
     if !etag.is_empty() {
-        return if etag_strong_match(&etag, w.header().get("Etag")) { Cond::True } else { Cond::False };
+        return if etag_strong_match(etag, w.header().get("Etag")) { Cond::True } else { Cond::False };
     }
     let Some(m) = modtime else { return Cond::False };
     if m.is_zero() {
@@ -810,6 +843,19 @@ pub fn serve_file(w: &mut ResponseWriter, r: &Request, fs: &dyn FileSystem, name
         dir_list(w, f.as_mut());
         return;
     }
+    // Already compressed: sent as it is to a client that takes it. A range
+    // is of the plain content, and a file with a date may be unchanged.
+    if let Some(gzip) = f.gzipped().filter(|_| accepts_gzip(r) && !r.header.has("Range") && is_zero_time(&d.mod_time)) {
+        let ctype = type_by_extension(veer_gocompat::filepath::ext(&d.name));
+        if !ctype.is_empty() {
+            w.header().set("Content-Type", &ctype);
+            w.header().set("Content-Encoding", "gzip");
+            w.header().set("Vary", "Accept-Encoding");
+            w.header().set("Content-Length", &gzip.len().to_string());
+            let _ = w.write(gzip);
+            return;
+        }
+    }
     match f.read_all() {
         Ok(content) => serve_content(w, r, &d.name, &d.mod_time, &content),
         Err(err) => {
@@ -823,12 +869,12 @@ pub fn serve_file(w: &mut ResponseWriter, r: &Request, fs: &dyn FileSystem, name
 mod tests {
     use super::*;
 
-    static FILES: &[(&str, &[u8])] = &[
-        ("index.html", b"<!doctype html><p>panel</p>"),
-        ("css/a.css", b"body{}"),
-        ("js/b.js", b"let x = 1;\n"),
-        ("fonts/f.woff2", b"wOF2\x00\x01"),
-    ];
+    const fn plain(name: &'static str, data: &'static [u8]) -> EmbeddedFile {
+        EmbeddedFile { name, data, gzip_of: None }
+    }
+
+    static FILES: &[EmbeddedFile] =
+        &[plain("index.html", b"<!doctype html><p>panel</p>"), plain("css/a.css", b"body{}"), plain("js/b.js", b"let x = 1;\n"), plain("fonts/f.woff2", b"wOF2\x00\x01")];
 
     fn get(target: &str, headers: &[(&str, &str)]) -> ResponseWriter {
         let server = FileServer { root: EmbedFs::new(FILES) };
@@ -869,7 +915,7 @@ mod tests {
         assert_eq!(w.code(), 200);
         assert_eq!(w.result_header().get("Content-Type"), "text/html; charset=utf-8");
         assert_eq!(w.result_header().get("Accept-Ranges"), "bytes");
-        assert_eq!(w.body(), FILES[0].1);
+        assert_eq!(w.body(), FILES[0].data);
         let w = get("/index.html?x=1", &[]);
         assert_eq!((w.code(), w.result_header().get("Location")), (301, "./?x=1"));
         let w = get("/css", &[]);
@@ -890,7 +936,41 @@ mod tests {
         assert_eq!(w.code(), 200);
         let w = get("/js/b.js", &[("If-Modified-Since", "Mon, 02 Jan 2006 15:04:05 GMT")]);
         assert_eq!(w.code(), 200);
+        // Long lists are read once, not once for each entry.
+        let begin = std::time::Instant::now();
+        for list in [",".repeat(1 << 20), "\"a\",".repeat(1 << 18), "W/\"a\" , ".repeat(1 << 17)] {
+            assert_eq!(get("/js/b.js", &[("If-None-Match", list.as_str())]).code(), 200);
+            assert_eq!(get("/js/b.js", &[("If-Match", list.as_str())]).code(), 412);
+        }
+        assert!(begin.elapsed() < std::time::Duration::from_secs(20), "{:?}", begin.elapsed());
         let w = get("/js/b.js", &[("If-None-Match", "*")]);
         assert_eq!(w.code(), 304);
+    }
+
+    /// Whatever the conditions and ranges ask for, the answer is one of
+    /// those there are and no larger than the file and a head for each part.
+    #[test]
+    fn random_conditions_and_ranges() {
+        let valid = [
+            ("Range", "bytes=1-3,5-,-2"),
+            ("If-Range", "\"abc\""),
+            ("If-None-Match", "\"a\", W/\"b\" ,*"),
+            ("If-Match", "\"a\",\"b\""),
+            ("If-Modified-Since", "Tue, 14 Nov 2023 22:13:20 GMT"),
+            ("If-Unmodified-Since", "Tuesday, 14-Nov-23 22:13:20 GMT"),
+        ];
+        let tokens = ["bytes=", "-", ",", "0-0", "9223372036854775807", "-1", "\"", "W/", "*", "Nov", " ", "\u{e9}", ":"];
+        veer_plugin::testing::fuzz::run("http_conditions", 20_000, |fuzz| {
+            let mut headers: Vec<(&str, String)> = Vec::new();
+            for (name, value) in valid {
+                if fuzz.one_in(3) {
+                    headers.push((name, if fuzz.one_in(4) { value.to_string() } else { fuzz.damaged_text(value, &tokens) }));
+                }
+            }
+            let headers: Vec<(&str, &str)> = headers.iter().map(|(name, value)| (*name, value.as_str())).collect();
+            let w = get("/js/b.js", &headers);
+            assert!(matches!(w.code(), 200 | 206 | 304 | 412 | 416), "{} for {headers:?}", w.code());
+            assert!(w.body().len() <= 11 + 200 * 200, "{} bytes for {headers:?}", w.body().len());
+        });
     }
 }

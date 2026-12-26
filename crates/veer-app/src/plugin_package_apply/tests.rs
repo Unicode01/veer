@@ -1354,13 +1354,17 @@ fn recovery_completes_uninstall_data_purge() {
     assert!(std::fs::metadata(&blob_dir).is_err(), "recovered purge retained plugin blob directory");
 }
 
-/// Go TestRemotePluginPackageCannotAcquireExec (api_plugin_install_policy_test.go).
+/// Go TestRemotePluginPackageCannotAcquireExec (api_plugin_install_policy_test.go)
+/// refused exec to packages installed over the network. Packages come from
+/// root on the host only now, who may install a plugin that runs programs;
+/// the retired switch changes nothing.
 #[test]
-fn remote_plugin_package_cannot_acquire_exec() {
+fn host_installed_plugin_package_may_request_exec() {
     let mut manager = new_plugin_package_manager_for_test();
     manager.cfg_mut().plugins_remote_install_enabled = true;
     let archive = build_plugin_package_for_test(&with_control(spec("exec_package", "1.0.0"), &["exec"], ON_RECONCILE));
-    assert_contains(&manager.stage(&mut &archive[..]), "cannot request exec", "remote exec package admission");
+    let stage = manager.stage(&mut &archive[..]).expect("stage a package that asks for exec");
+    assert!(stage.permissions.iter().any(|p| p == "exec"), "{:?}", stage.permissions);
 }
 
 /// The history id layout (`20060102T150405.000000000Z-<8 hex>`).

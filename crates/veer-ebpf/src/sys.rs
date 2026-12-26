@@ -24,6 +24,7 @@ pub const BPF_PROG_GET_FD_BY_ID: i32 = 13;
 pub const BPF_MAP_GET_FD_BY_ID: i32 = 14;
 pub const BPF_OBJ_GET_INFO_BY_FD: i32 = 15;
 pub const BPF_PROG_QUERY: i32 = 16;
+pub const BPF_RAW_TRACEPOINT_OPEN: i32 = 17;
 pub const BPF_BTF_LOAD: i32 = 18;
 pub const BPF_BTF_GET_FD_BY_ID: i32 = 19;
 pub const BPF_MAP_LOOKUP_AND_DELETE_ELEM: i32 = 21;
@@ -581,6 +582,22 @@ struct LinkCreateAttr {
     /// tcx: expected_revision (u64); netfilter: priority (i32) and flags.
     c: u64,
     _rest: [u64; 2],
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct RawTracepointOpenAttr {
+    name: u64,
+    prog_fd: u32,
+    _pad: u32,
+}
+
+/// BPF_RAW_TRACEPOINT_OPEN: runs the program on the tracepoint until the
+/// returned fd is closed. EINVAL when the program reads an argument the
+/// tracepoint does not have.
+pub fn raw_tracepoint_open(name: &std::ffi::CStr, prog_fd: RawFd) -> Result<OwnedFd> {
+    let mut attr = RawTracepointOpenAttr { name: name.as_ptr() as u64, prog_fd: prog_fd as u32, _pad: 0 };
+    bpf_fd(BPF_RAW_TRACEPOINT_OPEN, &mut attr)
 }
 
 /// LINK_CREATE of a tcx link; `relative` is (flags, id) for an anchor.

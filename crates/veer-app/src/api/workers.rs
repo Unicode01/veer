@@ -26,6 +26,7 @@ use crate::egress_nat::WORKER_KIND_EGRESS_NAT;
 use crate::gohttp::{Request, ResponseWriter};
 use crate::interface_visibility::user_interface_infos;
 use crate::kernel_runtime_log::normalize_kernel_runtime_note_key;
+use crate::web_auth::{request_web_identity, WebAccess};
 use crate::model::{DataplaneReconcileStatus, KernelRuntimeResponse, PluginReconcileStatus, PortRange, Rule, WorkerListResponse, WorkerView};
 
 const WORKER_KIND_SHARED: &str = "shared";
@@ -124,7 +125,7 @@ pub fn handle_list_workers(w: &mut ResponseWriter, r: &mut Request, db: Option<&
     let mut kernel_range_ids: BTreeSet<i64> = BTreeSet::new();
     let mut kernel_binary_hash = String::new();
     let mut needs_shared_site_count = false;
-    let (dataplane_status, plugin_status) = match pm {
+    let (dataplane_status, mut plugin_status) = match pm {
         None => (
             DataplaneReconcileStatus { status: "unavailable".into(), ..Default::default() },
             PluginReconcileStatus { status: "unavailable".into(), ..Default::default() },
@@ -422,6 +423,11 @@ pub fn handle_list_workers(w: &mut ResponseWriter, r: &mut Request, db: Option<&
         page_size = total;
         workers
     };
+    // A plugin's error is its own words: a web address with a token in it
+    // may be among them. The state is enough for a read-only key.
+    if request_web_identity(r).is_some_and(|identity| identity.access != WebAccess::Full) {
+        plugin_status.last_error.clear();
+    }
     let resp = WorkerListResponse {
         page,
         page_size,

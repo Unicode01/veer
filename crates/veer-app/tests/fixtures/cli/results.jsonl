@@ -31,7 +31,7 @@
 {"code":1,"name":"range-worker without sock","stderr":"<ts> range-worker mode requires --sock\n","stdout":""}
 {"code":1,"name":"shared-proxy without sock","stderr":"<ts> shared-proxy mode requires --sock\n","stdout":""}
 {"code":1,"name":"worker with empty sock","stderr":"<ts> worker mode requires --sock\n","stdout":""}
-{"code":1,"name":"daemon config without token","stderr":"<ts> load config: web_token must not be empty\n","stdout":""}
+{"code":1,"name":"daemon config without token","stderr":"<ts> load config: api_key must not be empty\n","stdout":""}
 {"code":1,"name":"daemon config placeholder token","stderr":"<ts> load config: web_token must not use the example placeholder value\n","stdout":""}
 {"code":1,"name":"daemon config bad JSON","stderr":"<ts> load config: unexpected end of JSON input\n","stdout":""}
 {"code":1,"name":"daemon missing default config","stderr":"<ts> load config: lstat config.json: no such file or directory\n","stdout":""}

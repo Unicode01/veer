@@ -4,8 +4,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context, Result};
-use rusqlite::types::{ToSql, Value};
+#[cfg(feature = "store-sqlite")]
+use anyhow::Context;
+use anyhow::Result;
+use crate::sql::{ToSql, Value};
 
 use crate::goshim;
 use crate::sql::{
@@ -13,6 +15,7 @@ use crate::sql::{
 };
 
 pub(crate) const DB_BUSY_TIMEOUT_MILLIS: i64 = 5000;
+#[cfg(feature = "store-sqlite")]
 pub(crate) const DB_TX_LOCK_MODE: &str = "immediate";
 pub(crate) const DB_BY_ID_QUERY_CHUNK_SIZE: usize = 500;
 
@@ -316,7 +319,7 @@ pub static SCHEMA: &[(&str, TableColumns)] = &[
         ],
     ),
     // Panel sessions are signed cookies; a logout records the session here
-    // until it would have expired anyway, so it stays revoked across
+    // for as long as any session can last, so it stays revoked across
     // restarts and hot restarts.
     (
         "web_session_revocations",
@@ -352,6 +355,15 @@ pub static SCHEMA: &[(&str, TableColumns)] = &[
         &[
             ("name", "TEXT PRIMARY KEY"),
             ("value", "INTEGER NOT NULL DEFAULT 0"),
+        ],
+    ),
+    // The names given to devices (docs/DEVICES.md 10), apart from `devices`:
+    // a device needs no record to have one, and keeps it when its record goes.
+    (
+        "device_names",
+        &[
+            ("mac", "TEXT PRIMARY KEY"),
+            ("name", "TEXT NOT NULL DEFAULT ''"),
         ],
     ),
     // The DHCPv4 leases (docs/DEVICES.md 6.6): written when the daemon
@@ -566,10 +578,18 @@ pub static SCHEMA_CONSTRAINT_INDEXES: &[ConstraintIndexDefinition] = &[
     },
 ];
 
+/// Opens the store at `path`, which is made when it is not there. The
+/// tables are the ones this build declares; the file has only their rows.
+#[cfg(not(feature = "store-sqlite"))]
+pub fn init_db(path: &str) -> Result<Db> {
+    crate::fs::init(path)
+}
+
 /// Go `InitDB`: secures the files, opens the pool with
 /// `?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate`
 /// and reconciles the schema (tables/columns, plain indexes, unique
 /// indexes), then secures the files again (the WAL/SHM now exist).
+#[cfg(feature = "store-sqlite")]
 pub fn init_db(path: &str) -> Result<Db> {
     secure_sqlite_database_files(path, true)?;
     let db = Db::open(&format!(
@@ -598,7 +618,14 @@ pub fn init_db(path: &str) -> Result<Db> {
 }
 
 /// Go `secureSQLiteDatabaseFiles`.
+#[cfg(feature = "store-sqlite")]
 pub(crate) fn secure_sqlite_database_files(path: &str, create_main: bool) -> Result<()> {
+    secure_database_files(path, &["-wal", "-shm"], create_main)
+}
+
+/// Keeps a database's files to their owner: the main one (made with
+/// `create_main`) and those with `suffixes` next to it.
+pub(crate) fn secure_database_files(path: &str, suffixes: &[&str], create_main: bool) -> Result<()> {
     let path = path.trim();
     if path.is_empty() {
         anyhow::bail!("database path must not be empty");
@@ -610,8 +637,9 @@ pub(crate) fn secure_sqlite_database_files(path: &str, create_main: bool) -> Res
         anyhow::bail!("database URI paths are not supported");
     }
 
-    let paths = [path.to_string(), format!("{path}-wal"), format!("{path}-shm")];
-    for (index, current) in paths.iter().enumerate() {
+    let beside = suffixes.iter().map(|suffix| format!("{path}{suffix}"));
+    for (index, current) in std::iter::once(path.to_string()).chain(beside).enumerate() {
+        let current = &current;
         let info = match std::fs::symlink_metadata(current) {
             Ok(info) => info,
             Err(err) => {
@@ -680,6 +708,7 @@ fn chmod_private(path: &str, info: &std::fs::Metadata) -> std::io::Result<()> {
 
 /// Go `EnsureTable`: `CREATE TABLE IF NOT EXISTS` with every column, then
 /// `ALTER TABLE ADD COLUMN` for each column missing by name.
+#[cfg(feature = "store-sqlite")]
 pub fn ensure_table(db: &Db, table: &str, columns: &[(&str, &str)]) -> Result<()> {
     let col_defs: Vec<String> = columns.iter().map(|(name, def)| format!("{name} {def}")).collect();
     let create_sql = format!("CREATE TABLE IF NOT EXISTS {table} ({})", col_defs.join(", "));
@@ -700,6 +729,7 @@ pub fn ensure_table(db: &Db, table: &str, columns: &[(&str, &str)]) -> Result<()
 }
 
 /// Go `getTableColumns` (`PRAGMA table_info`).
+#[cfg(feature = "store-sqlite")]
 fn get_table_columns(db: &Db, table: &str) -> Result<BTreeSet<String>> {
     let mut cols = BTreeSet::new();
     db.query(&format!("PRAGMA table_info({table})"), &[], &mut |row| {
@@ -716,6 +746,7 @@ fn get_table_columns(db: &Db, table: &str) -> Result<BTreeSet<String>> {
 }
 
 /// Go `EnsureIndexes`.
+#[cfg(feature = "store-sqlite")]
 pub fn ensure_indexes(db: &Db, indexes: &[IndexDefinition]) -> Result<()> {
     for index in indexes {
         ensure_index(db, index)?;
@@ -724,6 +755,7 @@ pub fn ensure_indexes(db: &Db, indexes: &[IndexDefinition]) -> Result<()> {
 }
 
 /// Go `EnsureIndex`: creates the index unless one with that name exists.
+#[cfg(feature = "store-sqlite")]
 pub fn ensure_index(db: &Db, index: &IndexDefinition) -> Result<()> {
     match query_row(
         db,
@@ -747,6 +779,7 @@ pub fn ensure_index(db: &Db, index: &IndexDefinition) -> Result<()> {
 }
 
 /// Go `EnsureConstraintIndexes`.
+#[cfg(feature = "store-sqlite")]
 pub fn ensure_constraint_indexes(db: &Db, indexes: &[ConstraintIndexDefinition]) -> Result<()> {
     for index in indexes {
         ensure_constraint_index(db, index)?;
@@ -756,6 +789,7 @@ pub fn ensure_constraint_indexes(db: &Db, indexes: &[ConstraintIndexDefinition])
 
 /// Go `EnsureConstraintIndex`: skips (with a log line) when existing rows
 /// already violate the index.
+#[cfg(feature = "store-sqlite")]
 pub fn ensure_constraint_index(db: &Db, index: &ConstraintIndexDefinition) -> Result<()> {
     if db_index_exists(db, index.name)? {
         return Ok(());
@@ -968,7 +1002,7 @@ mod tests {
                 index.name
             );
         }
-        assert_eq!(SCHEMA.len(), 22);
+        assert_eq!(SCHEMA.len(), 23);
         assert_eq!(SCHEMA_INDEXES.len(), 31);
         assert_eq!(SCHEMA_CONSTRAINT_INDEXES.len(), 14);
     }

@@ -11,7 +11,9 @@ use veer_store::PluginRecord;
 
 use crate::config::go_trim_space;
 use crate::db::SqlRuleStore;
-use crate::model::{LoadedPlugin, PluginCatalog, PluginHookBindingRecordData};
+use crate::device_table::HookOutput;
+use crate::kernel_runtime::KERNEL_ENGINE_TC;
+use crate::model::{LoadedPlugin, PluginCatalog, PluginHook, PluginHookBindingRecordData};
 use crate::plugin_manifest::pending::{plugin_id_matches, PLUGIN_ENGINE_NETFILTER, PLUGIN_STATUS_ACTIVE};
 use crate::plugin_manifest::{normalize_plugin_interface_names, trim_lower};
 
@@ -23,6 +25,10 @@ pub struct PluginHookBindingSet {
     pub interfaces: BTreeMap<String, Vec<String>>,
     pub disabled: BTreeSet<String>,
     pub no_tc_egress: BTreeSet<String>,
+    /// By hook: the maps of its object it does not need yet.
+    pub idle_maps: BTreeMap<String, Vec<String>>,
+    /// By hook: the interface it sends the frames it takes by.
+    pub output_interfaces: BTreeMap<String, String>,
 }
 
 /// Go `applyPluginHookBindingsFromDB`: active plugins that declare the
@@ -73,12 +79,46 @@ pub fn apply_plugin_hook_bindings_from_db(mut catalog: PluginCatalog, db: Option
                 if bindings.no_tc_egress.contains(&hook_id) {
                     hook.tc_egress = String::new();
                 }
+                hook.idle_maps = bindings.idle_maps.get(&hook_id).cloned().unwrap_or_default();
+                hook.output_interface = bindings.output_interfaces.get(&hook_id).cloned().unwrap_or_default();
             }
             hooks.push(hook);
         }
+        settle_idle_maps(&mut hooks);
         plugin.hooks = hooks.into();
     }
     catalog
+}
+
+/// The hooks of an object share its maps, so a map is idle only when every
+/// one of them says so.
+fn settle_idle_maps(hooks: &mut [PluginHook]) {
+    let object = |hook: &PluginHook| hook.program.split(':').next().unwrap_or_default().to_string();
+    let mut idle: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for hook in hooks.iter() {
+        idle.entry(object(hook)).and_modify(|maps| maps.retain(|name| hook.idle_maps.contains(name))).or_insert_with(|| hook.idle_maps.clone());
+    }
+    for hook in hooks.iter_mut() {
+        hook.idle_maps = idle.get(&object(hook)).cloned().unwrap_or_default();
+    }
+}
+
+/// Where the TC hooks of `catalog` that say so (`output_interface` of their
+/// binding records) send the frames they take, one entry per interface.
+pub fn plugin_hook_outputs(catalog: &PluginCatalog) -> Vec<HookOutput> {
+    let mut out = Vec::new();
+    for plugin in catalog.plugins.iter().filter(|plugin| !plugin.builtin && plugin.status == PLUGIN_STATUS_ACTIVE) {
+        for hook in plugin.hooks.iter().filter(|hook| hook.engine == KERNEL_ENGINE_TC && !hook.output_interface.is_empty()) {
+            out.extend(hook.interfaces.iter().map(|interface| HookOutput {
+                interface: interface.clone(),
+                output: hook.output_interface.clone(),
+                egress: hook.attach == "egress",
+            }));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Go `pluginHasResource`.
@@ -132,9 +172,20 @@ pub fn plugin_hook_bindings_from_records(plugin_id: &str, records: &[PluginRecor
         }
         out.interfaces.insert(hook_id.clone(), interfaces.into_vec());
         if data.tc_egress.as_deref() == Some(&false) {
-            out.no_tc_egress.insert(hook_id);
+            out.no_tc_egress.insert(hook_id.clone());
         } else {
             out.no_tc_egress.remove(&hook_id);
+        }
+        let idle: BTreeSet<String> = data.idle_maps.iter().map(|name| go_trim_space(name).to_string()).filter(|name| !name.is_empty()).collect();
+        out.idle_maps.insert(hook_id.clone(), idle.into_iter().collect());
+        out.output_interfaces.remove(&hook_id);
+        match normalize_plugin_interface_names(&[data.output_interface.clone()]) {
+            Ok(names) => {
+                if let Some(name) = names.iter().next() {
+                    out.output_interfaces.insert(hook_id, name.clone());
+                }
+            }
+            Err(err) => log::printf!("plugin hook bindings: {plugin_id}/{} ignore invalid output_interface: {err:#}", record.record_key),
         }
     }
     out
@@ -144,8 +195,8 @@ pub fn plugin_hook_bindings_from_records(plugin_id: &str, records: &[PluginRecor
 mod tests {
     use super::*;
     use crate::db::test_support::open_test_db;
-    use crate::kernel_runtime::{KERNEL_ENGINE_TC, KERNEL_ENGINE_XDP};
-    use crate::model::{PluginHook, PluginManifest, PluginResource};
+    use crate::kernel_runtime::KERNEL_ENGINE_XDP;
+    use crate::model::{PluginManifest, PluginResource};
     use crate::plugin_manifest::normalize_plugin_hook;
 
     fn hook_ids(hooks: &[PluginHook]) -> Vec<(String, Vec<String>)> {
@@ -275,7 +326,61 @@ mod tests {
         assert_eq!(set.interfaces.get("a").unwrap(), &["eth0", "eth1", "eth2"]);
         assert_eq!(set.interfaces.get("b").unwrap(), &["vpn0"]);
         assert!(set.no_tc_egress.contains("b"));
+        assert!(set.idle_maps.values().all(Vec::is_empty));
         assert!(set.disabled.contains("c") && !set.interfaces.contains_key("c"));
         assert_eq!(set.interfaces.len(), 2);
+    }
+
+    #[test]
+    fn a_binding_says_where_its_hook_sends_what_it_takes() {
+        let set = plugin_hook_bindings_from_records(
+            "p",
+            &[
+                binding_record("out", r#"{"interfaces":["ppp-p"],"output_interface":" eth0 "}"#, true),
+                binding_record("local", r#"{"interfaces":["ppp0"],"output_interface":"eth0"}"#, true),
+                binding_record("in", r#"{"interfaces":["eth0"]}"#, true),
+                binding_record("bad", r#"{"interfaces":["eth1"],"output_interface":"a/b"}"#, true),
+            ],
+        );
+        assert_eq!(set.interfaces.len(), 4);
+        assert_eq!(set.output_interfaces, BTreeMap::from([("local".to_string(), "eth0".to_string()), ("out".to_string(), "eth0".to_string())]));
+
+        let hook = |id: &str, engine: &str, attach: &str, interface: &str| PluginHook {
+            id: id.into(),
+            engine: engine.into(),
+            attach: attach.into(),
+            interfaces: vec![interface.to_string()].into(),
+            output_interface: set.output_interfaces.get(id).cloned().unwrap_or_default(),
+            ..Default::default()
+        };
+        let hooks = vec![
+            hook("out", KERNEL_ENGINE_TC, "ingress", "ppp-p"),
+            hook("local", KERNEL_ENGINE_TC, "egress", "ppp0"),
+            hook("in", KERNEL_ENGINE_TC, "ingress", "eth0"),
+            hook("local", KERNEL_ENGINE_XDP, "ingress", "x0"),
+        ];
+        let plugin = |status: &str| LoadedPlugin { plugin_manifest_id: "p".into(), status: status.into(), hooks: hooks.clone().into(), ..Default::default() };
+        let catalog = |status: &str| PluginCatalog { plugins: vec![plugin(status)].into(), ..Default::default() };
+        let output = |interface: &str, egress: bool| HookOutput { interface: interface.into(), output: "eth0".into(), egress };
+        assert_eq!(plugin_hook_outputs(&catalog(PLUGIN_STATUS_ACTIVE)), [output("ppp-p", false), output("ppp0", true)]);
+        assert!(plugin_hook_outputs(&catalog("disabled")).is_empty());
+    }
+
+    #[test]
+    fn a_map_is_idle_when_every_hook_of_its_object_says_so() {
+        let set = plugin_hook_bindings_from_records(
+            "p",
+            &[binding_record("a", r#"{"interfaces":["eth0"],"idle_maps":["rates"," bans ","","rates"]}"#, true), binding_record("b", r#"{"interfaces":["eth0"]}"#, true)],
+        );
+        assert_eq!(set.idle_maps["a"], ["bans", "rates"]);
+        assert!(set.idle_maps["b"].is_empty());
+        let hook = |program: &str, idle: &[&str]| PluginHook { program: program.into(), idle_maps: idle.iter().map(|name| name.to_string()).collect(), ..Default::default() };
+        let mut hooks = [hook("fw:in", &["bans", "rates"]), hook("fw:out", &["rates"]), hook("other:in", &["bans"]), hook("busy:in", &["x"]), hook("busy:out", &[])];
+        settle_idle_maps(&mut hooks);
+        assert_eq!(hooks.map(|hook| hook.idle_maps), [vec!["rates"], vec!["rates"], vec!["bans"], vec![], vec![]]);
+        // The record's, never the manifest's.
+        let mut hook = PluginHook::default();
+        json::unmarshal(br#"{"id":"a","idle_maps":["rates"]}"#, &mut hook).unwrap();
+        assert!(hook.idle_maps.is_empty());
     }
 }

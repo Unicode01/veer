@@ -19,7 +19,7 @@ use crate::dataplane::{
     RuleDataplanePlan, RULE_ENGINE_AUTO, RULE_ENGINE_KERNEL, RULE_ENGINE_USERSPACE,
 };
 use crate::host_network::InterfaceInfo;
-use crate::kernel_rule_id::{kernel_rule_stable_owner_matches, snapshot_kernel_candidate_rules, stabilize_kernel_candidate_rule_ids};
+use crate::kernel_rule_id::{kernel_rule_id_reserved_for_egress_targets, kernel_rule_stable_owner_matches, snapshot_kernel_candidate_rules, stabilize_kernel_candidate_rule_ids};
 use crate::kernel_runtime::{KernelHandoffRetentionRuntime, KernelRuleApplyResults, KernelRuleRuntime, KernelRuleStatsSnapshot};
 use crate::kernel_runtime_log::{kernel_rule_log_kind, kernel_rule_log_owner_id};
 use crate::kernel_runtime_pressure::snapshot_kernel_runtime_pressure;
@@ -112,13 +112,15 @@ pub fn retain_kernel_range_stats_reports(prev: &BTreeMap<i64, RangeStatsReport>,
         .collect()
 }
 
-/// Go `retainKernelEgressNATStatsReports`.
+/// Go `retainKernelEgressNATStatsReports`; the egress targets in `prev` stay
+/// too, since only a full reconcile replaces them.
 pub fn retain_kernel_egress_nat_stats_reports(
     prev: &BTreeMap<i64, EgressNATStatsReport>,
     active: &BTreeMap<i64, bool>,
 ) -> BTreeMap<i64, EgressNATStatsReport> {
     active
         .keys()
+        .chain(prev.keys().filter(|&&id| kernel_rule_id_reserved_for_egress_targets(id)))
         .map(|&id| {
             let mut item = prev.get(&id).cloned().unwrap_or_default();
             item.egress_natid = id;
@@ -128,21 +130,17 @@ pub fn retain_kernel_egress_nat_stats_reports(
 }
 
 /// Go `retainKernelStatsSnapshot`: the counters of kernel rule IDs that
-/// still belong to the same owner.
+/// still belong to the same owner, and those of the egress targets, which
+/// only a full reconcile replaces.
 pub fn retain_kernel_stats_snapshot(
     prev: &KernelRuleStatsSnapshot,
     previous_owners: &BTreeMap<u32, Owner>,
     next_owners: &BTreeMap<u32, Owner>,
 ) -> KernelRuleStatsSnapshot {
     let mut snapshot = KernelRuleStatsSnapshot::default();
-    if prev.by_rule_id.is_empty() || previous_owners.is_empty() || next_owners.is_empty() {
-        return snapshot;
-    }
     for (rule_id, counts) in &prev.by_rule_id {
-        let (Some(prev_owner), Some(next_owner)) = (previous_owners.get(rule_id), next_owners.get(rule_id)) else {
-            continue;
-        };
-        if next_owner == prev_owner {
+        let same_owner = previous_owners.get(rule_id).is_some_and(|owner| next_owners.get(rule_id) == Some(owner));
+        if same_owner || kernel_rule_id_reserved_for_egress_targets(i64::from(*rule_id)) {
             snapshot.by_rule_id.insert(*rule_id, *counts);
         }
     }
@@ -303,9 +301,8 @@ impl ProcessManager {
         let mut matched_egress_nat_owners: BTreeSet<i64> = BTreeSet::new();
         let mut cooldown_egress_nat_owners: BTreeSet<i64> = BTreeSet::new();
         let mut retry_owners: BTreeSet<Owner> = BTreeSet::new();
-        let mut unmatched_rule_fallback_plans: Plans = BTreeMap::new();
-        let mut unmatched_range_fallback_plans: Plans = BTreeMap::new();
-        let mut unmatched_egress_nat_fallback_plans: Plans = BTreeMap::new();
+        let mut fallback_rule_plans: Plans = BTreeMap::new();
+        let mut fallback_range_plans: Plans = BTreeMap::new();
         let mut previous_egress_nat_plans: Plans = BTreeMap::new();
         let mut cooldown = OwnerTally::default();
         let mut backoff = OwnerTally::default();
@@ -325,19 +322,19 @@ impl ProcessManager {
             ] {
                 current.extend(map.iter().filter(|(_, ok)| **ok).map(|(id, _)| (*id, true)));
             }
-            for (kind, plans, current, matched, unmatched, tally_rule) in [
-                (WORKER_KIND_RULE, &st.plans.rule_plans, &current_kernel_rules, &mut matched_rule_owners, &mut unmatched_rule_fallback_plans, true),
-                (WORKER_KIND_RANGE, &st.plans.range_plans, &current_kernel_ranges, &mut matched_range_owners, &mut unmatched_range_fallback_plans, false),
+            for (kind, plans, current, matched, fallbacks, tally_rule) in [
+                (WORKER_KIND_RULE, &st.plans.rule_plans, &current_kernel_rules, &mut matched_rule_owners, &mut fallback_rule_plans, true),
+                (WORKER_KIND_RANGE, &st.plans.range_plans, &current_kernel_ranges, &mut matched_range_owners, &mut fallback_range_plans, false),
             ] {
                 for (&id, plan) in plans {
                     let owner = Owner { kind: kind.to_string(), id };
+                    if plan.effective_engine != RULE_ENGINE_KERNEL {
+                        fallbacks.insert(id, plan.clone());
+                    }
                     let is_matched = trigger.matches_plan(plan)
                         || (trigger_matches_addr_refresh_plan(&trigger, plan)
                             && (current.get(&id).copied().unwrap_or(false) || is_addr_triggered_kernel_fallback_plan(plan)));
                     if !is_matched {
-                        if is_netlink_triggered_kernel_fallback_plan(plan) {
-                            unmatched.insert(id, plan.clone());
-                        }
                         continue;
                     }
                     if matched.insert(id) {
@@ -375,9 +372,6 @@ impl ProcessManager {
                         && trigger_matches_addr_refresh_plan(&trigger, plan)
                         && (current_kernel_egress_nats.get(&id).copied().unwrap_or(false) || is_addr_triggered_kernel_fallback_plan(plan)));
                 if !is_matched {
-                    if is_netlink_triggered_kernel_fallback_plan(plan) {
-                        unmatched_egress_nat_fallback_plans.insert(id, plan.clone());
-                    }
                     continue;
                 }
                 if matched_egress_nat_owners.insert(id) {
@@ -468,9 +462,13 @@ impl ProcessManager {
             Ok(records) => records,
             Err(err) => return fail(result, format!("load plugin egress nat plans: {err:#}")),
         };
-        let managed_networks = match crate::db::db_get_managed_networks(&db) {
-            Ok(items) => items,
-            Err(err) => return fail(result, format!("load managed networks: {err:#}")),
+        let managed_networks = if !crate::edition::MANAGED_NET {
+            Vec::new()
+        } else {
+            match crate::db::db_get_managed_networks(&db) {
+                Ok(items) => items,
+                Err(err) => return fail(result, format!("load managed networks: {err:#}")),
+            }
         };
 
         let (default_engine, max_workers, configured_kernel_rules_map_limit) = match cfg.as_deref() {
@@ -563,7 +561,8 @@ impl ProcessManager {
             build_kernel_candidate_rules_with_reserved_entries(&rules, &ranges, &planner, configured_kernel_rules_map_limit, deferred_kernel_entry_count);
         apply_kernel_owner_constraints(&candidates, &mut rule_plans, &mut range_plans);
         apply_kernel_pressure_policy(&kernel_pressure, &candidates, &current_kernel_rules, &current_kernel_ranges, &mut rule_plans, &mut range_plans);
-        preserve_unmatched_netlink_fallback_plans(&unmatched_rule_fallback_plans, &unmatched_range_fallback_plans, &mut rule_plans, &mut range_plans);
+        keep_untried_fallback_plans(WORKER_KIND_RULE, &fallback_rule_plans, &retry_owners, &mut rule_plans);
+        keep_untried_fallback_plans(WORKER_KIND_RANGE, &fallback_range_plans, &retry_owners, &mut range_plans);
 
         let active_rule_range_kernel_candidate_count = count_active_kernel_candidates(&candidates, &rule_plans, &range_plans, None);
         let max_candidate_rule_id = rules.iter().map(|rule| rule.id).chain(candidates.iter().map(|c| c.rule.id)).fold(0, i64::max);
@@ -577,7 +576,7 @@ impl ProcessManager {
             &mut next_synthetic_id,
             &egress_nat_snapshot,
         );
-        preserve_unmatched_netlink_fallback_egress_plans(&unmatched_egress_nat_fallback_plans, &mut egress_nat_plans);
+        keep_untried_fallback_plans(WORKER_KIND_EGRESS_NAT, &previous_egress_nat_plans, &retry_owners, &mut egress_nat_plans);
         restore_retained_egress_nat_plans(&mut egress_nat_plans, &previous_egress_nat_plans, &deferred_owners);
 
         let mut all_kernel_candidates: Vec<KernelCandidateRule> = Vec::with_capacity(candidates.len() + egress_nat_candidates.len());
@@ -1154,22 +1153,19 @@ pub fn filter_link_triggered_active_kernel_candidates(
         .collect()
 }
 
-/// Go `preserveUnmatchedNetlinkFallbackPlans`: owners the event did not
-/// concern keep their fallback even if the new plan would pick the kernel.
-pub fn preserve_unmatched_netlink_fallback_plans(prev_rule_plans: &Plans, prev_range_plans: &Plans, rule_plans: &mut Plans, range_plans: &mut Plans) {
-    for (prev_plans, plans) in [(prev_rule_plans, rule_plans), (prev_range_plans, range_plans)] {
-        preserve_unmatched_netlink_fallback_egress_plans(prev_plans, plans);
-    }
-}
-
-/// Go `preserveUnmatchedNetlinkFallbackEgressPlans`.
-pub fn preserve_unmatched_netlink_fallback_egress_plans(prev_plans: &Plans, plans: &mut Plans) {
-    for (id, prev) in prev_plans {
-        let Some(current) = plans.get(id) else { continue };
-        if current.effective_engine != RULE_ENGINE_KERNEL || !current.kernel_eligible {
+/// The owners that were not in the kernel and that this retry does not put
+/// there (`retry_owners` leaves them out: another event, a cooldown) keep
+/// their fallback, whatever its reason, even if the new plan would pick the
+/// kernel. With the new plan neither the kernel nor a worker would carry
+/// them. (Go kept only those that wait for a neighbour or an FDB entry.)
+pub fn keep_untried_fallback_plans(kind: &str, prev_plans: &Plans, retry_owners: &BTreeSet<Owner>, plans: &mut Plans) {
+    for (&id, prev) in prev_plans {
+        if prev.effective_engine == RULE_ENGINE_KERNEL || retry_owners.contains(&Owner { kind: kind.to_string(), id }) {
             continue;
         }
-        plans.insert(*id, prev.clone());
+        if let Some(plan) = plans.get_mut(&id).filter(|plan| plan.effective_engine == RULE_ENGINE_KERNEL) {
+            *plan = prev.clone();
+        }
     }
 }
 

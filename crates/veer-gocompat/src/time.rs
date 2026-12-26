@@ -1487,7 +1487,7 @@ fn parse_nanoseconds(value: &str, nbytes: usize) -> Result<i64, Option<&'static 
         return Err(None);
     }
     let nbytes = nbytes.min(10);
-    let ns = time_atoi(&value[1..nbytes]).ok_or(None)?;
+    let ns = value.get(1..nbytes).and_then(time_atoi).ok_or(None)?;
     if ns < 0 {
         return Err(Some("fractional second"));
     }
@@ -1579,7 +1579,9 @@ fn parse_rfc3339(s: &[u8]) -> Option<GoTime> {
     Some(t)
 }
 
-/// Go `parse(layout, value, UTC, Local)` for the supported elements.
+/// Go `parse(layout, value, UTC, Local)` for the supported elements. Go cuts
+/// the value by bytes; where that would be inside a character here, the part
+/// is no number either.
 fn parse_layout(layout0: &str, value0: &str) -> Result<GoTime, ParseError> {
     let perr = |layout_elem: &str, value_elem: &str, message: &str| ParseError {
         layout: layout0.to_string(),
@@ -1612,32 +1614,20 @@ fn parse_layout(layout0: &str, value0: &str) -> Result<GoTime, ParseError> {
         let mut range_err: Option<&'static str> = None;
         let mut bad = false;
         match std {
-            Std::Year => {
-                if value.len() < 2 {
-                    bad = true;
-                } else {
-                    match time_atoi(&value[..2]) {
-                        Some(y) => {
-                            year = if y >= 69 { y + 1900 } else { y + 2000 };
-                            value = &value[2..];
-                        }
-                        None => bad = true,
-                    }
+            Std::Year => match value.get(..2).and_then(time_atoi) {
+                Some(y) => {
+                    year = if y >= 69 { y + 1900 } else { y + 2000 };
+                    value = &value[2..];
                 }
-            }
-            Std::LongYear => {
-                if value.len() < 4 || !is_digit(value.as_bytes(), 0) {
-                    bad = true;
-                } else {
-                    match time_atoi(&value[..4]) {
-                        Some(y) => {
-                            year = y;
-                            value = &value[4..];
-                        }
-                        None => bad = true,
-                    }
+                None => bad = true,
+            },
+            Std::LongYear => match value.get(..4).filter(|_| is_digit(value.as_bytes(), 0)).and_then(time_atoi) {
+                Some(y) => {
+                    year = y;
+                    value = &value[4..];
                 }
-            }
+                None => bad = true,
+            },
             Std::NumMonth | Std::ZeroMonth => match getnum(value, std == Std::ZeroMonth) {
                 Some((m, rest)) => {
                     month = m;
@@ -1717,37 +1707,28 @@ fn parse_layout(layout0: &str, value0: &str) -> Result<GoTime, ParseError> {
                     value = &value[1..];
                     utc_z = true;
                 } else {
-                    let vb = value.as_bytes();
-                    let parts: Option<(&str, &str, &str, &str, &str)> = if colon && !seconds {
-                        if vb.len() < 6 || vb[3] != b':' {
-                            None
+                    let parts = || {
+                        let part = |from: usize, to: usize| value.get(from..to);
+                        let colon_at = |at: usize| value.as_bytes().get(at) == Some(&b':');
+                        Some(if colon && !seconds {
+                            if !colon_at(3) {
+                                return None;
+                            }
+                            (part(0, 1)?, part(1, 3)?, part(4, 6)?, "00", value.get(6..)?)
+                        } else if short {
+                            (part(0, 1)?, part(1, 3)?, "00", "00", value.get(3..)?)
+                        } else if colon && seconds {
+                            if !colon_at(3) || !colon_at(6) {
+                                return None;
+                            }
+                            (part(0, 1)?, part(1, 3)?, part(4, 6)?, part(7, 9)?, value.get(9..)?)
+                        } else if seconds {
+                            (part(0, 1)?, part(1, 3)?, part(3, 5)?, part(5, 7)?, value.get(7..)?)
                         } else {
-                            Some((&value[0..1], &value[1..3], &value[4..6], "00", &value[6..]))
-                        }
-                    } else if short {
-                        if vb.len() < 3 {
-                            None
-                        } else {
-                            Some((&value[0..1], &value[1..3], "00", "00", &value[3..]))
-                        }
-                    } else if colon && seconds {
-                        if vb.len() < 9 || vb[3] != b':' || vb[6] != b':' {
-                            None
-                        } else {
-                            Some((&value[0..1], &value[1..3], &value[4..6], &value[7..9], &value[9..]))
-                        }
-                    } else if seconds {
-                        if vb.len() < 7 {
-                            None
-                        } else {
-                            Some((&value[0..1], &value[1..3], &value[3..5], &value[5..7], &value[7..]))
-                        }
-                    } else if vb.len() < 5 {
-                        None
-                    } else {
-                        Some((&value[0..1], &value[1..3], &value[3..5], "00", &value[5..]))
+                            (part(0, 1)?, part(1, 3)?, part(3, 5)?, "00", value.get(5..)?)
+                        })
                     };
-                    match parts {
+                    match parts() {
                         None => bad = true,
                         Some((sign, h, m, s, rest)) => {
                             value = rest;
@@ -1781,15 +1762,16 @@ fn parse_layout(layout0: &str, value0: &str) -> Result<GoTime, ParseError> {
             Std::Frac { digits, trim, .. } => {
                 if !trim {
                     let ndigit = 1 + digits;
-                    if value.len() < ndigit {
-                        bad = true;
-                    } else {
-                        match parse_nanoseconds(value, ndigit) {
-                            Ok(ns) => nsec = ns,
-                            Err(Some(r)) => range_err = Some(r),
-                            Err(None) => bad = true,
+                    match value.get(ndigit..) {
+                        None => bad = true,
+                        Some(rest) => {
+                            match parse_nanoseconds(value, ndigit) {
+                                Ok(ns) => nsec = ns,
+                                Err(Some(r)) => range_err = Some(r),
+                                Err(None) => bad = true,
+                            }
+                            value = rest;
                         }
-                        value = &value[ndigit..];
                     }
                 } else {
                     let vb = value.as_bytes();
@@ -1971,5 +1953,19 @@ mod tests {
         assert_eq!(t.format_rfc3339(), "2024-01-01T01:02:03Z");
         let t = GoTime::parse(RFC3339, "2024-01-01T01:02:03,5Z").unwrap();
         assert_eq!(t.nanosecond(), 500_000_000);
+    }
+
+    /// Go cuts the value by bytes, also inside a character.
+    #[test]
+    fn letters_in_a_time_are_an_error() {
+        let of = |layout: &str, value: &str| GoTime::parse(layout, value).unwrap_err().to_string();
+        assert_eq!(of(RFC3339, "1éé"), "parsing time \"1\\xc3\\xa9\\xc3\\xa9\" as \"2006-01-02T15:04:05Z07:00\": cannot parse \"1\\xc3\\xa9\\xc3\\xa9\" as \"2006\"");
+        for zone in ["€:00", "+0é:00", "+00:0é", "+é:00", "é+0:00"] {
+            let value = format!("2026-01-01T00:00:00{zone}");
+            assert!(of(RFC3339, &value).ends_with(" as \"Z07:00\""), "{value}: {}", of(RFC3339, &value));
+        }
+        for (layout, value) in [("06", "é9"), ("06", "1é"), ("-0700", "+0é00"), ("-07", "+€"), ("-070000", "+0000é1"), ("-07:00:00", "+00:00:€"), (".000", ".0€"), (".000000000000", ".00000000é00")] {
+            assert!(of(layout, value).contains("cannot parse"), "{layout} {value}: {}", of(layout, value));
+        }
     }
 }

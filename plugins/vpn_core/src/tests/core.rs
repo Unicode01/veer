@@ -585,3 +585,80 @@ fn the_manifest_declares_the_control_api_and_listener_roles() {
     assert_eq!(profiles["max_records"], 16);
     assert_eq!(profiles["schema"]["properties"]["role"]["enum"], json!(["exit", "service", "server"]));
 }
+
+/// A host that hands the TCP of egress targets to a local listener.
+fn tcp_vpn(driver: &str, raw: Value) -> Env {
+    vpn_with(driver, raw, Opts { features: Some(vec!["dataplane.egress_targets.tcp_listener.v1"]), ..Opts::default() })
+}
+
+#[test]
+fn kernel_tcp_adds_a_listener_next_to_the_tun_and_names_it_in_the_target() {
+    let slot = json!({"kernel_tcp": true, "slot": 3});
+    let sing = json!({"type": "tproxy", "tag": "veer-tcp", "listen": "127.0.0.1", "listen_port": 39124, "network": "tcp"});
+    let mihomo = json!({"name": "veer-tcp", "type": "tproxy", "listen": "127.0.0.1", "port": 39124, "udp": false});
+
+    let mut h = tcp_vpn("sing_box", slot.clone());
+    import(&mut h, "sing_box", json!({"inbounds": [{"type": "socks", "port": 1080, "listen": "127.0.0.1"}]}));
+    h.apply();
+    let config = spec_config(h.specs().last().unwrap());
+    let ins = js::array(&config["inbounds"]);
+    assert_eq!((&ins[0]["tag"], &ins[1]), (&json!("veer-vpn"), &sing));
+    assert!(ins.iter().any(|i| i["type"] == "socks"));
+    let target = h.fake().data("egress_target_plans", "default");
+    assert_eq!((&target["egress_id"], &target["tcp_listener_port"]), (&json!(64003), &json!(39124)));
+    // A recovery starts the stored configuration for the same port.
+    h.proc_mut("default", |p| p["state"] = json!("exited"));
+    h.repair();
+    assert_eq!(h.fake().data("egress_target_plans", "default")["tcp_listener_port"], 39124);
+
+    let mut h = tcp_vpn("mihomo", slot.clone());
+    import(&mut h, "mihomo", json!({"inbounds": [{"type": "socks", "port": 1080, "listen": "127.0.0.1"}]}));
+    h.apply();
+    let config = spec_config(h.specs().last().unwrap());
+    assert_eq!(config["listeners"][0], mihomo);
+    assert_eq!(config["listeners"][1]["port"], 1080);
+    assert_eq!(config["tun"]["enable"], true);
+    assert_eq!(h.fake().data("egress_target_plans", "default")["tcp_listener_port"], 39124);
+
+    // A native document gets the listener, unless it has listeners itself.
+    let yaml = "mode: rule\nproxies:\n  - {name: a, type: ss, server: 192.0.2.1, port: 8388}\nrules:\n  - MATCH,a\n";
+    let mut h = tcp_vpn("mihomo", slot.clone());
+    h.act("set_core_config", json!({"value": yaml}));
+    h.apply();
+    let text = js::string(&h.specs().last().unwrap()["config"]);
+    let line = text.lines().find(|l| l.starts_with("listeners: ")).unwrap_or_else(|| panic!("no listeners in {text}"));
+    assert_eq!(serde_json::from_str::<Value>(&line["listeners: ".len()..]).unwrap(), json!([mihomo]));
+    h.act("set_core_config", json!({"value": format!("{yaml}listeners:\n  - {{name: mine, type: socks, port: 1080}}\n")}));
+    assert!(h.apply_err().contains("[kernel_tcp_listeners]"));
+}
+
+#[test]
+fn without_kernel_tcp_or_a_host_that_has_it_everything_uses_the_tun() {
+    let plain = |mut h: Env, driver: &str| {
+        import(&mut h, driver, json!({}));
+        h.apply();
+        let config = spec_config(h.specs().last().unwrap()).to_string();
+        assert!(!config.contains("veer-tcp") && !config.contains("tproxy"), "{config}");
+        assert!(h.fake().data("egress_target_plans", "default").get("tcp_listener_port").is_none());
+        h
+    };
+    for driver in ["mihomo", "sing_box"] {
+        plain(tcp_vpn(driver, json!({})), driver);
+        plain(tcp_vpn(driver, json!({"kernel_tcp": false})), driver);
+        // The choice stays in the settings for the day the host has it.
+        let h = plain(vpn_with(driver, json!({"kernel_tcp": true}), Opts::default()), driver);
+        assert_eq!(h.lease()["settings"]["kernel_tcp"], true);
+    }
+    let mut h = tcp_vpn("xray", json!({"kernel_tcp": true}));
+    assert!(h.apply_err().contains("[kernel_tcp_driver]"));
+}
+
+#[test]
+fn listeners_cannot_take_the_ports_of_kernel_tcp() {
+    assert_eq!((1..=8).map(inbounds::tcp_port).collect::<Vec<_>>(), inbounds::TCP_PORTS.collect::<Vec<_>>());
+    assert!(inbounds::TCP_PORTS.start() > inbounds::CONTROLLER_PORTS.end());
+    for port in [39122, 39129] {
+        let refused = norm(json!([{"type": "http", "port": port, "listen": "127.0.0.1"}]), Value::Null, "mihomo").unwrap_err();
+        assert!(refused.contains("39090-39129"), "{refused}");
+    }
+}

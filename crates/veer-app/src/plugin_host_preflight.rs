@@ -53,12 +53,16 @@ const LINUX_ONLY_FEATURES: &[&str] = &[
     "control.http_client.v1",
     "control.dns_client.v1",
     "control.dns_resolvers.v1",
+    "control.http_proxy.v1",
+    "control.http_keep_alive.v1",
     "control.net_events.v1",
     "control.net_policy_events.v1",
     "control.net_leases.v1",
     "control.netns_provider.v1",
     "control.netns_scoped.v1",
     "control.net_policy.v1",
+    "control.net_qdisc.veer_nat.v1",
+    "control.net_qdisc.fq.v1",
     "control.net_transactions.v1",
     "control.raw_l2",
     "control.socket_events.v1",
@@ -69,14 +73,19 @@ const LINUX_ONLY_FEATURES: &[&str] = &[
     "dataplane.egress_targets.v1",
     "dataplane.egress_targets.ipv6_route.v1",
     "dataplane.egress_targets.ipv6_nptv6.v1",
+    "dataplane.egress_targets.tcp_listener.v1",
     "dataplane.flow_evict.v1",
+    "dataplane.flow_evict.interfaces.v1",
     "dataplane.accounting.v1",
+    "dataplane.tcp_latency.v1",
     "dataplane.kfuncs.handoff.v1",
     "dataplane.kfuncs.handoff_ingress.v1",
     "dataplane.kfuncs.wan.v1",
     "dataplane.xdp_pipeline.v1",
     "dataplane.xdp_tc_fallback.v1",
     "dataplane.xdp_tc_egress.v1",
+    "dataplane.idle_maps.v1",
+    "dataplane.hook_output.v1",
     "dataplane.netfilter_pipeline.v1",
     "dataplane.netfilter_skb_dynptr.v1",
     "ebpf.bounded_reads.v1",
@@ -118,6 +127,7 @@ pub fn current_plugin_host_feature_availability() -> PluginHostFeatureAvailabili
         ("dataplane.policy.v1", "TC policy record"),
         ("dataplane.egress_targets.v1", "TC egress targets"),
         ("dataplane.accounting.v1", "TC policy accounting"),
+        ("dataplane.tcp_latency.v1", "TC handshake times"),
     ] {
         status.insert(feature.into(), plugin_host_feature_status_from_checks(name, &[&caps.tc, &caps.bpf_map_per_cpu_array]));
     }
@@ -144,6 +154,11 @@ pub fn current_plugin_host_feature_availability() -> PluginHostFeatureAvailabili
         "dataplane.xdp_tc_egress.v1".into(),
         plugin_host_feature_status_from_checks("XDP plugin TC egress programs", &[&caps.bpfxdp, &caps.bpf_map_prog_array, &nl.link_list, &caps.tc]),
     );
+    if !crate::edition::XDP {
+        for feature in XDP_PLUGIN_FEATURES {
+            status.insert(feature.to_string(), PluginHostFeatureStatus { available: false, reason: crate::edition::NO_XDP.to_string() });
+        }
+    }
     status.insert(
         "dataplane.netfilter_pipeline.v1".into(),
         plugin_host_feature_status_from_checks("Netfilter plugin pipeline", &[&caps.bpf_netfilter, &caps.netfilter_attach]),
@@ -343,10 +358,21 @@ pub fn plugin_required_host_features(plugin: &LoadedPlugin) -> Vec<String> {
     out.into_iter().collect()
 }
 
-/// Go `checkPluginHostPrerequisites`.
+/// The features of the XDP plugin pipeline, which a build without the `xdp`
+/// feature lacks.
+const XDP_PLUGIN_FEATURES: &[&str] = &["dataplane.xdp_pipeline.v1", "dataplane.xdp_tc_fallback.v1", "dataplane.xdp_tc_egress.v1"];
+
+/// Go `checkPluginHostPrerequisites`. A plugin with DHCPv4 or IPv6
+/// assignment plans also needs the managed networks of this build.
 pub fn check_plugin_host_prerequisites(plugin: &LoadedPlugin) -> Result<()> {
     let availability = current_plugin_host_feature_availability();
     let mut failures = Vec::new();
+    if !crate::edition::MANAGED_NET {
+        let plans = [crate::plugin_dhcpv4_plan::PLUGIN_DHCPV4_PLANS_RESOURCE_ID, crate::plugin_ipv6_assignment_plan::PLUGIN_IPV6_ASSIGNMENT_PLANS_RESOURCE_ID];
+        for resource in plugin.resources.iter().filter(|resource| plans.contains(&resource.id.as_str())) {
+            failures.push(format!("{}: {}", resource.id, crate::edition::NO_MANAGED_NET));
+        }
+    }
     for feature in plugin_required_host_features(plugin) {
         let Some(state) = availability.status.get(&feature) else { continue };
         if state.available {

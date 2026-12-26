@@ -2,7 +2,7 @@
 //!
 //!   veer-ebpf-spike inspect OBJ...
 //!   veer-ebpf-spike load [--tc OBJ] [--xdp OBJ] [--dispatcher OBJ] [--probe OBJ]... [--object OBJ]...
-//!                        [--stats 0|1|both] [--profile smoke|small|default]
+//!                        [--drop-watch OBJ] [--stats 0|1|both] [--profile smoke|small|default]
 //!   veer-ebpf-spike attach --tc OBJ --xdp OBJ --ifname DEV --mode clsbpf|tcx|xdp
 //!                        [--set legacy|pipeline] [--exec CMD]
 //!   veer-ebpf-spike takeover --tc OBJ [--stats 0|1] [--profile small] [--hold SECONDS] [--no-attach]
@@ -191,7 +191,7 @@ mod linux {
     fn print_features() {
         let f = features::features();
         println!(
-            "FEATURES kernel={} btf_func={} func_global={} datasec={} float={} decl_tag={} type_tag={} enum64={} mmapable={} ktime_coarse={}",
+            "FEATURES kernel={} btf_func={} func_global={} datasec={} float={} decl_tag={} type_tag={} enum64={} mmapable={} ktime_coarse={} skb_set_tstamp={}",
             kernel_release(),
             f.btf_func,
             f.btf_func_global,
@@ -201,7 +201,8 @@ mod linux {
             f.btf_type_tag,
             f.btf_enum64,
             f.mmapable_maps,
-            f.ktime_get_coarse_ns
+            f.ktime_get_coarse_ns,
+            features::have_skb_set_tstamp().is_ok()
         );
     }
 
@@ -214,6 +215,8 @@ mod linux {
             folded = spec.set_kernel_load_settings(settings)?;
             if capacities.is_some() {
                 capacity::apply_terminal_capacities(&mut spec, settings.terminals)?;
+                capacity::apply_tcp_latency_capacity(&mut spec, settings.tcp_latency)?;
+                capacity::apply_reply_l2_cache_capacity(&mut spec, false)?;
             }
         }
         let mut switched = 0;
@@ -281,10 +284,13 @@ mod linux {
         // The terminal table is one of the loader's own settings, which
         // also sizes its maps.
         let terminals = settings.iter().any(|(name, value)| name == fold::TERMINALS_VARIABLE && *value != 0);
+        let terminal_pacing = settings.iter().any(|(name, value)| name == fold::TERMINAL_PACING_VARIABLE && *value != 0);
+        let tcp_latency = settings.iter().any(|(name, value)| name == fold::TCP_LATENCY_VARIABLE && *value != 0);
         // So is the bridge path kfunc, whose call the loader poisons while
         // it is off.
         let bridge_kfunc = settings.iter().any(|(name, value)| name == fold::BRIDGE_KFUNC_VARIABLE && *value != 0);
-        settings.retain(|(name, _)| name != fold::TERMINALS_VARIABLE && name != fold::BRIDGE_KFUNC_VARIABLE);
+        let own = [fold::TERMINALS_VARIABLE, fold::TERMINAL_PACING_VARIABLE, fold::TCP_LATENCY_VARIABLE, fold::BRIDGE_KFUNC_VARIABLE];
+        settings.retain(|(name, _)| !own.contains(&name.as_str()));
         let mut ok = true;
         if let Some(path) = args.one("tc") {
             let bytes = read(path)?;
@@ -292,7 +298,7 @@ mod linux {
                 let case = format!("tc-s{}{suffix}", stats as u8);
                 ok &= run_case(&case, || {
                     let started = Instant::now();
-                    let load_settings = LoadSettings { traffic_stats: stats, terminals, bridge_kfunc };
+                    let load_settings = LoadSettings { traffic_stats: stats, terminals, terminal_pacing, tcp_latency, bridge_kfunc };
                     let (mut spec, folded, switched) = prepare(&bytes, Some(load_settings), true, Some(capacities))?;
                     let folded = folded + apply_settings(&mut spec, &settings)?;
                     let coll = Collection::new_with_options(&spec, &stats_opts())?;
@@ -341,6 +347,29 @@ mod linux {
                 println!("KFUNC_PROBE {case} result={result}");
                 Ok(())
             });
+        }
+        // drop-watch-bpf.c, as crate veer-app's drop_watch_linux loads it: a
+        // kernel whose kfree_skb has no reason refuses to attach the first.
+        if let Some(path) = args.one("drop-watch") {
+            let bytes = read(path)?;
+            for with_reason in [1u32, 0] {
+                let case = format!("drop-watch/reason={with_reason}");
+                ok &= run_case(&case, || {
+                    let started = Instant::now();
+                    let (mut spec, _, _) = prepare(&bytes, None, false, None)?;
+                    spec.set_variable("drop_watch_reason", &with_reason.to_ne_bytes())?;
+                    spec.set_variable("drop_watch_fields", &1u32.to_ne_bytes())?;
+                    spec.fold_variable("drop_watch_reason", with_reason.into())?;
+                    let coll = Collection::new_with_options(&spec, &stats_opts())?;
+                    report(&case, &spec, &coll, 0, 0, started)?;
+                    let attached = veer_ebpf::link::attach_raw_tracepoint("kfree_skb", coll.require_program("veer_drop_watch")?);
+                    println!("ATTACH {case} {}", attached.as_ref().map_or_else(|err| err.to_string(), |_| "ok".into()));
+                    match attached {
+                        Err(err) if with_reason == 0 || err.raw_os_error() != Some(libc::EINVAL) => Err(err),
+                        _ => Ok(()),
+                    }
+                });
+            }
         }
         for path in args.all("object") {
             let bytes = read(&path)?;

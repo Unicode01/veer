@@ -2,11 +2,9 @@
 # The guest side of scripts/verify-qemu-platform.py, run from the unpacked
 # payload in a disposable QEMU guest: deploy.sh with the Rust veer
 # (veer-linux-amd64, static x86_64 musl), the service platform checks with
-# the veer-app library test binary (veer-platform.test), and the native
-# dataplane: the Rust port of TestLoadEmbeddedKernelCollectionsSmoke from
-# veer-platform.test and the Go tests that start a daemon from the Go
-# black-box driver (veer-driver.test, crates/veer-app/tests/gocompat/
-# go_driver_build.sh) against the Rust veer.
+# the veer-app library test binary (veer-platform.test), and from the same
+# binary the native dataplane: the kernel load smoke test and traffic through
+# both engines.
 #
 # usage: verify-vm-guest.sh alpine|rocky [verify|reboot|dataplane]
 #   verify     (default) the whole check in an alpine or rocky guest
@@ -27,49 +25,36 @@ esac
 ROOT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT_DIR"
 
-# The Rust port of TestLoadEmbeddedKernelCollectionsSmoke, then the Go
-# originals that drive a daemon against the Rust veer. Each must pass; a
-# skip fails the check.
+# The core programs load, and forwards and egress NAT carry real traffic on
+# both engines. Each test must pass; a skip fails the check.
 dataplane() {
     mkdir -p /sys/fs/bpf
     mountpoint -q /sys/fs/bpf || mount -t bpf bpf /sys/fs/bpf
-    smoke=kernel_runtime_linux::tests::root_load_embedded_kernel_collections_smoke
+    traffic=core_dataplane_traffic_root_tests
+    set -- kernel_runtime_linux::tests::root_load_embedded_kernel_collections_smoke \
+        "$traffic::root_xdp_full_nat_and_transparent_forwards_side_by_side" \
+        "$traffic::root_ipv6_forwards_carry_tcp_and_udp_on_both_engines" \
+        "$traffic::root_egress_nat_tc_translates_tcp_udp_and_icmp" \
+        "$traffic::root_egress_nat_xdp_translates_tcp_and_udp"
     # An --exact filter that matches nothing passes with "0 passed".
-    [ "$(./veer-platform.test --list --include-ignored --exact "$smoke" | grep -c ': test$')" = 1 ] ||
-        { echo "the test binary has no $smoke" >&2; exit 1; }
+    [ "$(./veer-platform.test --list --include-ignored --exact "$@" | grep -c ': test$')" = $# ] ||
+        { echo "the test binary lacks one of: $*" >&2; exit 1; }
+    log=/var/tmp/veer-vm-dataplane.log
     status=0
-    ./veer-platform.test --include-ignored --exact --test-threads=1 --show-output "$smoke" > /var/tmp/veer-vm-smoke.log 2>&1 || status=$?
-    cat /var/tmp/veer-vm-smoke.log
+    ./veer-platform.test --include-ignored --exact --test-threads=1 --show-output "$@" > "$log" 2>&1 || status=$?
+    cat "$log"
     [ "$status" = 0 ]
-    if grep -E '^skip(ped)?([: ]|$)' /var/tmp/veer-vm-smoke.log; then
-        echo 'VM kernel load smoke test was skipped' >&2
-        exit 1
-    fi
-    grep '^test result: ' /var/tmp/veer-vm-smoke.log | tail -n 1 | grep -q '^test result: ok. 1 passed; 0 failed;' ||
-        { echo 'VM kernel load smoke test did not pass' >&2; exit 1; }
-
-    export FORWARD_PERF_BINARY="$ROOT_DIR/veer-linux-amd64"
-    export FORWARD_RUN_TC_IPV6_TEST=1
-    export FORWARD_RUN_XDP_FULLNAT_TEST=1 FORWARD_RUN_XDP_IPV6_TEST=1
-    export FORWARD_RUN_EGRESS_NAT_TEST=1 FORWARD_RUN_EGRESS_NAT_XDP_TEST=1
-    tests='TestTCKernelIPv6Integration TestXDPKernelIPv4FullNATIntegration TestXDPKernelIPv6Integration TestEgressNATTCIntegration TestEgressNATXDPIntegration'
-    pattern="^($(printf '%s' "$tests" | tr ' ' '|'))\$"
-    status=0
-    ./veer-driver.test -test.v -test.run="$pattern" -test.count=1 -test.timeout=15m > /var/tmp/veer-vm-dataplane.log 2>&1 || status=$?
-    cat /var/tmp/veer-vm-dataplane.log
-    [ "$status" = 0 ]
-    if grep -F -- '--- SKIP:' /var/tmp/veer-vm-dataplane.log; then
+    if grep -E '^skip(ped)?([: ]|$)' "$log"; then
         echo 'VM dataplane test was skipped' >&2
         exit 1
     fi
-    for name in $tests; do
-        grep -F -- "--- PASS: $name " /var/tmp/veer-vm-dataplane.log
-    done
+    grep '^test result: ' "$log" | tail -n 1 | grep -q "^test result: ok. $# passed; 0 failed;" ||
+        { echo 'VM dataplane tests did not all pass' >&2; exit 1; }
 }
 
 if [ "$phase" = dataplane ]; then
     uname -a
-    chmod 755 veer-linux-amd64 veer-platform.test veer-driver.test
+    chmod 755 veer-linux-amd64 veer-platform.test
     dataplane
     printf '%s native dataplane: passed\n' "$profile"
     exit 0
@@ -117,7 +102,7 @@ fallocate -l 256M /var/tmp/veer-vm.swap
 chmod 600 /var/tmp/veer-vm.swap
 mkswap /var/tmp/veer-vm.swap >/dev/null
 swapon /var/tmp/veer-vm.swap
-chmod 755 veer-linux-amd64 veer-platform.test veer-driver.test
+chmod 755 veer-linux-amd64 veer-platform.test
 export WEB_BIND=127.0.0.1 WEB_PORT=8080 WEB_TOKEN=veer-vm-test-0123456789abcdef01234567
 export VEER_SERVICE_MANAGER="$manager"
 bash deploy.sh

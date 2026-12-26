@@ -57,6 +57,9 @@ struct mwan_config_v1 {
 };
 
 /* Bridge member port filter: only steer frames addressed to the router MAC. */
+/* PORT_CAPACITY in src/compile.rs: the ports a bridge can have at most. */
+#define MWAN_PORT_CAPACITY 1024
+
 struct mwan_port_v1 {
 	__u8 router_mac[6];
 	__u16 pad;
@@ -101,7 +104,7 @@ struct bpf_map_def SEC("maps") mwan_ports = {
 	.type = BPF_MAP_TYPE_HASH,
 	.key_size = sizeof(__u32),
 	.value_size = sizeof(struct mwan_port_v1),
-	.max_entries = 64,
+	.max_entries = MWAN_PORT_CAPACITY,
 };
 
 struct bpf_map_def SEC("maps") mwan_rings = {
@@ -154,7 +157,7 @@ struct bpf_map_def SEC("maps") mwan_ifaces = {
 	.type = BPF_MAP_TYPE_HASH,
 	.key_size = sizeof(__u32),
 	.value_size = sizeof(struct mwan_choice_v1),
-	.max_entries = 64,
+	.max_entries = MWAN_PORT_CAPACITY,
 };
 
 static __always_inline int mwan_mac_eq(const __u8 a[6], const __u8 b[6])
@@ -373,6 +376,9 @@ int tc_mwan_steer(struct __sk_buff *skb)
 	if (!cfg || (cfg->flags & MWAN_FLAG_ENABLED) == 0)
 		goto out;
 
+	/* A VLAN's frames pass its parent first; rules are for its interface. */
+	if (skb->vlan_present && (skb->vlan_tci & 0x0fff) != 0)
+		goto out;
 	if (!veer_packet_from_skb(skb, &pkt) || !veer_parse_l2(&pkt, &l2))
 		goto out;
 

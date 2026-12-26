@@ -433,3 +433,196 @@ fn http_net_access_covers_the_usual_uplinks_and_keeps_loopback_to_the_core_ports
     assert!(!open_http("lo"), "loopback stays bound to the core controller ports");
     assert!(!rules.iter().any(|r| r["operations"].as_array().unwrap().iter().any(|o| o == "http") && r["interfaces"].as_array().unwrap().iter().any(|p| p == "*")));
 }
+
+/// Serves what the returned text says to every download.
+fn served(h: &Env, body: String) -> Arc<Mutex<String>> {
+    let list = Arc::new(Mutex::new(body));
+    let sent = list.clone();
+    h.fake().adapter("net.http.request", move |_| Ok(json!({"status_code": 200, "headers": {}, "body_text": *sent.lock().unwrap()})));
+    list
+}
+
+const GOOD_YAML: &str = "proxies:\n  - {name: good, type: ss, server: 192.0.2.20, port: 8388, cipher: aes-128-gcm, password: secret}\n";
+
+#[test]
+fn a_node_of_thousands_of_nested_maps_is_skipped() {
+    for line in [format!("- {}x{}", "{a:".repeat(20_000), "}".repeat(20_000)), format!("- name: b\n    opts: {}x{}", "{a:".repeat(20_000), "}".repeat(20_000))] {
+        let (_, entries, _) = subs::parse_subscription_body("s", &format!("{GOOD_YAML}  {line}\n")).unwrap();
+        assert_eq!(entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["good"]);
+    }
+}
+
+#[test]
+fn one_node_holds_no_more_values_than_a_node_has() {
+    let many = (0..5000).map(|n| format!("k{n}: 1")).collect::<Vec<_>>();
+    let flow = format!("proxies:\n  - {{{}}}\n", many.join(", "));
+    let block = format!("proxies:\n  - {}\n    opts:\n        {}\n", many.join("\n    "), many.join("\n        "));
+    for text in [flow, block] {
+        let items = subs::parse_clash_yaml_proxies(&text);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].to_string().matches(':').count() <= 256, "{}", items[0].to_string().len());
+    }
+}
+
+#[test]
+fn a_json_list_that_would_fill_the_memory_is_refused() {
+    let good = json!({"type": "trojan", "tag": "good", "server": "192.0.2.30", "server_port": 443, "password": "pw"}).to_string();
+    let list = |filler: &str, count: usize| format!("{{\"outbounds\":[{good}{}]}}", format!(",{filler}").repeat(count));
+    assert_eq!(subs::parse_subscription_body("s", &list("{\"\":0}", 1000)).unwrap().1.len(), 1);
+    assert!(subs::parse_subscription_body("s", &list("{\"\":0}", 250_000)).unwrap_err().to_string().contains("sub_parse_failed"));
+    // A long list of real nodes is taken.
+    assert_eq!(subs::parse_subscription_body("s", &list(&good, 20_000)).unwrap().1.len(), 128);
+}
+
+#[test]
+fn a_structured_node_becomes_one_link_or_none() {
+    let node = |server: &str| {
+        let body = json!({"outbounds": [
+            {"type": "trojan", "tag": "good", "server": "192.0.2.30", "server_port": 443, "password": "pw"},
+            {"type": "trojan", "tag": "x", "server": server, "server_port": 443, "password": "pw"},
+        ]});
+        subs::parse_subscription_body("s", &body.to_string()).unwrap().1
+    };
+    for server in ["a.example:1\ntrojan://pw@b.example", "pw@b.example", "a.example:8443#", "a.example/?sni=b", "[::1", "a b", "[a.example]:1"] {
+        assert_eq!(node(server).len(), 1, "{server:?}");
+    }
+    for (server, link) in [("b.example", "trojan://pw@b.example:443#x"), ("2001:db8::1", "trojan://pw@[2001:db8::1]:443#x"), ("[2001:db8::1]", "trojan://pw@[2001:db8::1]:443#x")] {
+        assert_eq!(node(server)[1].uri, link);
+    }
+}
+
+#[test]
+fn a_link_is_stored_as_one_line() {
+    let body = format!("{}\u{b}\r\nss://{}@192.0.2.11:8388#a\rb\n", sample_ss("HK 01", "192.0.2.10", 8388), b64url(b"aes-128-gcm:pw"));
+    let (_, entries, _) = subs::parse_subscription_body("s", &body).unwrap();
+    assert_eq!(entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["HK 01", "ab"]);
+    assert!(entries.iter().all(|e| !e.uri.contains(char::is_control)), "{entries:?}");
+}
+
+#[test]
+fn a_long_list_with_long_names_is_stored_and_not_fetched_again_and_again() {
+    let mut h = vpn_with_eth0("mihomo");
+    // 6 bytes each once they are escaped.
+    for name in ["&".repeat(120), "超长节点名称".repeat(20)] {
+        let list: Vec<String> = (0..128).map(|n| sample_ss(&format!("{n:03}{name}"), "192.0.2.10", 1000 + n)).collect();
+        let _body = served(&h, list.join("\n"));
+        h.act("sub_save", json!({"key": "corp", "url": "https://sub.example.com/corp", "interval_hours": 1}));
+        let answer = h.act("sub_refresh", json!({"key": "corp"}));
+        assert_eq!(answer["node_count"], 128);
+        let record = h.fake().data("subscriptions", "corp");
+        assert_eq!((record["state"].clone(), record["node_count"].clone()), (json!("ready"), json!(128)));
+        assert!(js::number(&record["next_update_at"]) > crate::now());
+        let shown = js::array(&record["nodes"]);
+        assert!((20..=50).contains(&shown.len()), "{}", shown.len());
+        assert!(js::string(&shown[0]["name"]).starts_with("000"));
+        // As the host counts it, with what HTML could read escaped.
+        let text = record.to_string();
+        assert!(text.len() + 5 * text.matches('&').count() <= 32_768, "{}", text.len());
+        // An edit keeps them.
+        h.act("sub_save", json!({"key": "corp", "name": "Corp", "interval_hours": 1}));
+        assert_eq!(js::array(&h.fake().data("subscriptions", "corp")["nodes"]).len(), shown.len());
+    }
+}
+
+#[test]
+fn a_refresh_that_cannot_be_stored_waits_like_a_failed_one() {
+    let mut h = vpn_with_eth0("mihomo");
+    let _body = served(&h, sample_ss("HK 01", "192.0.2.10", 8388));
+    h.act("sub_save", json!({"key": "corp", "url": "https://sub.example.com/corp"}));
+    let fake = h.h.fake.clone();
+    h.fake().adapter("resources.set", move |args| {
+        if args[0] == "subscriptions" && args[2]["state"] == "ready" {
+            return Err("data exceeds resource max_record_bytes".into());
+        }
+        fake.call_builtin("resources.set", args)
+    });
+    for failures in 1..=3 {
+        assert!(h.act_err("sub_refresh", json!({"key": "corp"})).contains("max_record_bytes"));
+        let record = h.fake().data("subscriptions", "corp");
+        assert_eq!((record["state"].clone(), record["consecutive_failures"].clone()), (json!("error"), json!(failures)));
+        assert!(js::string(&record["last_error"]).contains("max_record_bytes"));
+        assert!(js::number(&record["next_update_at"]) >= crate::now() + 50_000.0);
+    }
+}
+
+#[test]
+fn a_long_error_is_cut_before_it_is_stored() {
+    let mut h = vpn_with_eth0("mihomo");
+    h.act("sub_save", json!({"key": "corp", "url": "https://sub.example.com/corp"}));
+    h.fake().adapter("net.http.request", |_| Err(format!("Get \"https://other.example/{}\": cross-origin HTTP redirects are not allowed", "a?b=1&c/".repeat(8000))));
+    h.act_err("sub_refresh", json!({"key": "corp"}));
+    let record = h.fake().data("subscriptions", "corp");
+    assert_eq!((record["state"].clone(), record["consecutive_failures"].clone()), (json!("error"), json!(1)));
+    assert!(js::string(&record["last_error"]).len() < 1000);
+}
+
+#[test]
+fn a_refresh_is_noted_before_it_can_end_the_worker() {
+    let mut h = vpn_with_eth0("mihomo");
+    let _body = served(&h, sample_ss("HK 01", "192.0.2.10", 8388));
+    h.act("sub_save", json!({"key": "corp", "url": "https://sub.example.com/corp", "interval_hours": 1}));
+    h.act("sub_refresh", json!({"key": "corp"}));
+    // The timer comes again and again, and each time the worker is gone
+    // before the answer is read.
+    let fake = h.h.fake.clone();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let records = seen.clone();
+    h.fake().adapter("net.http.request", move |_| {
+        records.lock().unwrap().push(fake.data("subscriptions", "corp"));
+        fake.cut_after(0);
+        Err("cut off".into())
+    });
+    for failures in 1..=3u32 {
+        let due = js::number(&h.fake().data("subscriptions", "corp")["next_update_at"]);
+        shift_clock(due - crate::now() + 1.0);
+        let _ = h.h.fire_timer("vpn_sub");
+        h.h.restart().unwrap();
+        let record = h.fake().data("subscriptions", "corp");
+        assert_eq!(seen.lock().unwrap().last(), Some(&record));
+        // The first may just be running; after two the page says it.
+        let state = if failures == 1 { "ready" } else { "error" };
+        assert_eq!((record["state"].clone(), record["consecutive_failures"].clone(), record["node_count"].clone()), (json!(state), json!(failures), json!(1)));
+        assert_eq!(js::string(&record["last_error"]).contains("did not finish"), failures > 1);
+        assert!(js::number(&record["next_update_at"]) >= crate::now() + 50_000.0 * f64::from(1 << (failures - 1)));
+        assert!(js::number(&h.timers()["vpn_sub"]["delay_ms"]) >= 50_000.0);
+    }
+    assert_eq!(seen.lock().unwrap().len(), 3);
+}
+
+/// Only the DIRECT the user wrote means "past the exit": a node of the
+/// provider that is called so is a node.
+#[test]
+fn a_node_called_direct_does_not_lead_past_the_exit() {
+    let names = ["Direct", "dIRECT", "direct", "DIRECT", "REJECT", "GLOBAL", "PASS", "COMPATIBLE", "REJECT-DROP"];
+    let links = names.iter().enumerate().map(|(n, name)| sample_ss(name, "192.0.2.10", 1000 + n as u16)).collect::<Vec<_>>().join("\n");
+    for driver in ["mihomo", "sing_box"] {
+        let config = |members: Value| {
+            let groups = json!([{"name": "Proxy", "type": "select", "nodes": ["Auto", "*"]}, {"name": "Auto", "type": "url-test", "nodes": members}]);
+            coreconf::generate(&json!({"veer_proxy": 1, "driver": driver, "links": links, "selected": 0, "options": {}, "groups": groups})).unwrap()
+        };
+        let list = |config: &Value, group: &str| -> Vec<String> {
+            let (groups, name, members) = if driver == "mihomo" { ("proxy-groups", "name", "proxies") } else { ("outbounds", "tag", "outbounds") };
+            let found = js::array(&config[groups]).into_iter().find(|item| item[name] == group).unwrap();
+            js::array(&found[members]).iter().map(js::string).collect()
+        };
+        let nodes: Vec<String> = {
+            let config = config(json!(["*"]));
+            let (key, name) = if driver == "mihomo" { ("proxies", "name") } else { ("outbounds", "tag") };
+            js::array(&config[key]).iter().filter(|item| item["type"] == "ss" || item["type"] == "shadowsocks").map(|item| js::string(&item[name])).collect()
+        };
+        assert_eq!(nodes.len(), names.len());
+        let special: &[&str] = if driver == "mihomo" { &["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL"] } else { &["direct"] };
+        assert!(nodes.iter().all(|name| !special.contains(&name.as_str())), "{driver}: {nodes:?}");
+        // All nodes, and nothing else.
+        let all = config(json!(["*"]));
+        assert_eq!(list(&all, "Auto"), nodes, "{driver}");
+        assert_eq!(list(&all, "Proxy"), [vec!["Auto".to_string()], nodes.clone()].concat(), "{driver}");
+        // A node by its name, the user's own DIRECT, and a name nothing has.
+        let direct = special[0].to_string();
+        assert_eq!(list(&config(json!(["Direct", "dIRECT"])), "Auto"), ["Direct", "dIRECT"], "{driver}");
+        assert_eq!(list(&config(json!(["DIRECT", "Direct", "gone"])), "Auto"), [direct.clone(), "Direct".to_string()], "{driver}");
+        assert_eq!(list(&config(json!(["direct"])), "Auto"), [direct], "{driver}");
+        // One that is gone, whatever the provider had called it, is dropped.
+        assert_eq!(list(&config(json!(["DiReCt", "Direct"])), "Auto"), ["Direct"], "{driver}");
+    }
+}

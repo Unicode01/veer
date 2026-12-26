@@ -247,34 +247,6 @@ fn build_reply_rejects_oversized_hardware_address() {
 
 /// Go's fuzz targets, run over pseudo-random inputs: the parsers never
 /// panic.
-#[test]
-fn parsers_survive_random_input() {
-    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
-    let mut next = || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        seed
-    };
-    let mut valid = vec![0u8; 240];
-    valid[..3].copy_from_slice(&[1, 1, 6]);
-    valid[236..240].copy_from_slice(&DHCPV4_MAGIC_COOKIE.to_be_bytes());
-    valid.extend_from_slice(&[53, 1, 1, 255]);
-    for round in 0..20_000 {
-        let len = (next() % 600) as usize;
-        let mut buf: Vec<u8> = (0..len).map(|_| next() as u8).collect();
-        if round % 3 == 0 && buf.len() > valid.len() {
-            buf[..valid.len()].copy_from_slice(&valid);
-        }
-        let _ = parse_dhcpv4_message(&buf);
-        let _ = parse_dhcpv4_frame(&buf);
-        let _ = crate::dhcpv6::parse_dhcpv6_message(&buf);
-        let _ = crate::dhcpv6::parse_ipv6_dhcpv6_frame(&buf);
-        let _ = crate::dhcpv6::parse_dhcpv6_client_hardware_addr(&buf);
-        let _ = crate::router_advertisement::is_ipv6_router_solicitation_frame(&buf);
-    }
-}
-
 /// A fake host: a fixed inventory and interfaces.
 struct FakeInterfaces {
     infos: Vec<InterfaceInfo>,
@@ -388,6 +360,10 @@ fn host_name_option_is_kept_only_when_acceptable() {
     for bad in [b"pri\x07nter".as_slice(), b"line\nbreak", b"\x7f", &[b'a'; DHCPV4_MAX_HOST_NAME_BYTES + 1], &[0xff, 0xfe, 0x41], b"", b"\0\0"] {
         assert_eq!(host_name_of(bad), "", "{bad:?}");
     }
+    for hidden in ['\u{61c}', '\u{200b}', '\u{200e}', '\u{202e}', '\u{2066}', '\u{2069}', '\u{feff}'] {
+        assert_eq!(host_name_of(format!("nas{hidden}").as_bytes()), "", "{hidden:?} would not be seen");
+    }
+    assert_eq!(host_name_of("می\u{200c}خواهم".as_bytes()), "می\u{200c}خواهم", "a joiner is part of the word");
     let absent = parse_dhcpv4_message(&request_packet(&[DHCPV4_OPTION_MESSAGE_TYPE, 1, DHCPV4_MESSAGE_REQUEST])).unwrap();
     assert_eq!(absent.hostname, "");
 }

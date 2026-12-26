@@ -13,7 +13,7 @@
 //! Not in Go: the records of automatic builds after a kernel upgrade
 //! (`<dir>/kernel/dkms.json`, `<dir>/kernel/<release>/auto-build.json`) and
 //! `veer kfuncs build --dkms-output`, which DKMS runs on kernel installs
-//! (docs/KERNEL.md "内核升级后自动重编").
+//! (docs/KERNEL.md "Rebuilding automatically after a kernel upgrade").
 
 use std::fmt;
 use std::io::{self, Read, Write};

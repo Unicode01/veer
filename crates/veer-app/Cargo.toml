@@ -6,8 +6,11 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[lints]
-workspace = true
+# The generated model keeps Go's field names where two Go fields map to one
+# snake-case name (`plugin_manifest__control`): 107 warnings, part of the Go
+# contract.
+[lints.rust]
+non_snake_case = "allow"
 
 [dependencies]
 veer-gocompat = { path = "../veer-gocompat" }
@@ -15,7 +18,10 @@ veer-model = { path = "../veer-model" }
 anyhow = { workspace = true }
 veer-sys = { path = "../veer-sys" }
 # internal/store (db.go wraps it; the ProcessManager holds the pool).
-veer-store = { path = "../veer-store" }
+veer-store = { path = "../veer-store", default-features = false }
+# The plugins linked into this binary (the plugin-<id> features); without
+# one of those an empty list.
+veer-builtin-plugins = { path = "../veer-builtin-plugins" }
 # internal/managednet (runtime_support.go's addr-reload check, the managed
 # network runtime and its support files).
 veer-managednet = { path = "../veer-managednet" }
@@ -69,14 +75,14 @@ bytes = "1"
 # protected with AES-128-GCM and AES-ECB header protection; Go used
 # crypto/aes and crypto/cipher. RustCrypto, pure Rust, on the cipher 0.4
 # the lock file already has (blowfish); HKDF-SHA256 is built on hmac.
-aes = "0.8"
+aes = { version = "0.8", optional = true }
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 hmac = "0.12"
 # shared_site_domain.rs: Go's golang.org/x/net/idna Lookup.ToASCII (UTS 46
 # mapping, punycode). idna_adapter ~1.1 picks the unicode-rs tables instead
 # of ICU4X (much smaller; the result is then limited to LDH labels anyway).
-idna = "1"
-idna_adapter = "~1.1"
+idna = { version = "1", optional = true }
+idna_adapter = { version = "~1.1", optional = true }
 # plugin_compatibility/semver.rs: Masterminds/semver v3 parses constraints
 # with its regular expressions; RE2 and the regex crate share the
 # leftmost-first semantics it relies on.
@@ -146,10 +152,18 @@ command-fds = "0.3"
 # through command-fds ("net" adds memoffset).
 nix = { version = "0.31", default-features = false, features = ["net"] }
 
+# Is its own process keeper, as a build without a plugin host is.
+[[test]]
+name = "linked_keeper"
+harness = false
+
+# build.rs: the panel files are embedded compressed.
+[build-dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
 [dev-dependencies]
-# Names rusqlite's ToSql for a counting RuleStore in the db.rs tests (the
-# same crate and features veer-store builds, so nothing extra compiles).
-rusqlite = { workspace = true }
+# Random and damaged input, the same on every run (testing::fuzz).
+veer-plugin = { path = "../../sdk/native/rust/veer-plugin", features = ["testing"] }
 # Test-only JavaScript engine (plugin_control_script/test_engine.rs): the
 # host's tests drive the plugin host API with small JavaScript plugins, as
 # the Go tests did with goja. Pure Rust; no default features (Temporal,
@@ -157,6 +171,52 @@ rusqlite = { workspace = true }
 boa_engine = { version = "0.22", default-features = false }
 
 [features]
+# What the binary contains (docs/EDITIONS.md; src/edition.rs).
+default = ["webui", "net-api", "plugin-host", "store-sqlite", "userspace-forward", "sites", "xdp", "managed-net"]
+# The panel's files, and the plugins' pages of the linked plugins. The
+# panel is served by the network API.
+webui = ["net-api", "veer-builtin-plugins/webui"]
+# The management API over TCP (web_bind, web_port): HTTPS with the panel's
+# certificate, sign-in and sessions, the API key. Without it the daemon is
+# managed through the local socket api.sock only (the veer commands).
+net-api = []
+# Plugins installed and loaded at run time, in worker processes.
+plugin-host = []
+# Forwarding in user space (the worker processes) for the rules and ranges
+# the kernel dataplane does not carry. Without it those are refused or
+# reported as errors.
+userspace-forward = []
+# The sites: one HTTP, TLS and QUIC entry shared by many domains (the shared
+# proxy process).
+sites = ["dep:aes", "dep:idna", "dep:idna_adapter"]
+# The XDP engine of the kernel dataplane (kernel_engine_order "xdp") and the
+# plugin hooks at XDP. Without it the dataplane runs at TC only, and plugins
+# with XDP hooks are refused.
+xdp = []
+# Managed networks with their DHCPv4 reservations, and the IPv6 assignments:
+# the DHCPv4, DHCPv6 and router advertisement servers of the LANs
+# (veer-managednet, veer-netservice). lan_core's plans are carried out by
+# them.
+managed-net = []
+# The database: SQLite, or one file kept by veer-store itself. With both,
+# SQLite.
+store-sqlite = ["veer-store/store-sqlite"]
+store-fs = ["veer-store/store-fs"]
+# Plugins linked into the binary. Any of them sets linked-plugins.
+linked-plugins = []
+plugin-ddns = ["linked-plugins", "veer-builtin-plugins/plugin-ddns"]
+plugin-dns-core = ["linked-plugins", "veer-builtin-plugins/plugin-dns-core"]
+plugin-firewall = ["linked-plugins", "xdp", "veer-builtin-plugins/plugin-firewall"]
+plugin-lan-core = ["linked-plugins", "managed-net", "veer-builtin-plugins/plugin-lan-core"]
+plugin-multiwan = ["linked-plugins", "veer-builtin-plugins/plugin-multiwan"]
+plugin-packet-observer = ["linked-plugins", "veer-builtin-plugins/plugin-packet-observer"]
+plugin-pppoe-client = ["linked-plugins", "veer-builtin-plugins/plugin-pppoe-client"]
+plugin-qos = ["linked-plugins", "veer-builtin-plugins/plugin-qos"]
+plugin-router-wizard = ["linked-plugins", "veer-builtin-plugins/plugin-router-wizard"]
+plugin-upnp = ["linked-plugins", "veer-builtin-plugins/plugin-upnp"]
+plugin-vpn-core = ["linked-plugins", "veer-builtin-plugins/plugin-vpn-core"]
+plugin-vtolocal = ["linked-plugins", "veer-builtin-plugins/plugin-vtolocal"]
+plugin-wan-core = ["linked-plugins", "veer-builtin-plugins/plugin-wan-core"]
 # Go build tag `veer_kfuncs`: embed the optional veer_kfuncs kernel module's
 # ABI probes and source (kernel_module_linux.rs instead of
 # kernel_module_disabled.rs on Linux).

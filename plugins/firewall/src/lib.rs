@@ -39,13 +39,26 @@ const HOOK: &str = "wan-filter";
 const CONFIRM_TIMER: &str = "confirm_deadline";
 const SYNC_TIMER: &str = "sync_retry";
 const PRUNE_TIMER: &str = "set_prune";
+const LINK_TIMER: &str = "link_sync";
 const STATE_KEY: &str = "state";
+/// In `pending` while an apply or a rollback is not complete: it is stored
+/// before either changes anything. Whoever finds it later (Veer went down in
+/// between, or a step failed) goes back to the confirmed rule set.
+const INSTALLING: &str = "installing";
+/// In `pending` once the rule set was in the maps, also when it no longer is.
+const PLACED: &str = "placed";
 const GEN_ARRAYS_KEY: &str = "gen_arrays";
-const IFACES_KEY: &str = "ifaces";
 const DYN_KEY: &str = "dyn_sets";
 const DEFAULT_CONFIRM_SECONDS: f64 = 120.0;
 const SYNC_RETRY_MS: u64 = 3000;
 const SYNC_RETRY_LIMIT: i64 = 20;
+/// The wait before a rollback that failed is tried again.
+const UNDO_RETRY_MS: u64 = 10000;
+/// The wait between tries once SYNC_RETRY_LIMIT is used up: nothing filters
+/// until one works.
+const SLOW_RETRY_MS: u64 = 60000;
+/// How long the events of an interface may gather before it is looked at.
+const LINK_DEBOUNCE_MS: u64 = 200;
 /// The shortest gap between prunes.
 const PRUNE_MS: f64 = 60000.0;
 /// The longest timer the host takes.
@@ -55,15 +68,18 @@ const CFG_HAS_L3: u64 = 1;
 const CFG_ACTIVE: u64 = 2;
 const CFG_LOADED: u64 = 4; // written by this plugin only, tells fresh maps apart
 const IFACE_L3: u64 = 1;
+const IFACE_TUNNEL: u64 = 2;
 const COUNTER_NAMES: [&str; 3] = ["pass", "drop", "trusted"];
 const EVASIVE_COUNTER: usize = 3;
 const DEFAULT_LOG_PER_SECOND: f64 = 10.0;
 const LOG_KEEP: usize = 500;
 const MAX_API_ELEMENTS: usize = 1024; // set_add elements kept in KV across cold starts
+const SET_ROOM: usize = 1024; // places made in a full fw_sets beyond those needed
 const MAX_SET_TIMEOUT: f64 = 30.0 * 86400.0;
 const BOGON_MODES: [&str; 3] = ["off", "reserved", "all"];
 const URPF_MODES: [&str; 3] = ["off", "loose", "strict"];
 const TC_EGRESS_FEATURE: &str = "dataplane.xdp_tc_egress.v1";
+const IDLE_MAPS_FEATURE: &str = "dataplane.idle_maps.v1";
 
 fn array_zero(map: &str) -> String {
     match map {
@@ -73,6 +89,22 @@ fn array_zero(map: &str) -> String {
         "fw_pext" => compile::pext_value_zero(),
         _ => compile::gcfg_value_zero(),
     }
+}
+
+/// Why a pending apply is taken back: what an undo that failed was for, or
+/// `otherwise`.
+fn undo_reason(pending: &Value, otherwise: &str) -> String {
+    match g(pending, "reason").as_str() {
+        Some(reason) if !reason.is_empty() => reason.to_string(),
+        _ if js::is_true(g(pending, INSTALLING)) => "interrupted".to_string(),
+        _ => otherwise.to_string(),
+    }
+}
+
+/// The confirmation time of an applied snapshot in milliseconds.
+fn confirm_ms_of(applied: &Value) -> f64 {
+    let settings = normalize_settings(js::or(g(applied, "settings"), &json!({})));
+    settings.map(|settings| settings.confirm_seconds as f64).unwrap_or(DEFAULT_CONFIRM_SECONDS) * 1000.0
 }
 
 fn array_size(map: &str) -> u32 {
@@ -90,23 +122,40 @@ pub struct Firewall {
     /// It depends only on what the kernel supports, so it holds for the
     /// life of the instance, like the objects the host registered for it.
     tc_egress: Option<bool>,
+    /// Whether the host leaves out the maps a binding calls idle.
+    idle_maps: bool,
     /// The latest sampled drops, oldest first.
     drop_log: VecDeque<Value>,
     /// When the prune timer this instance set is due (wall ms).
     prune_due: Cell<Option<f64>>,
+    /// The generation this instance last had in the maps. Empty maps are then
+    /// those of an object the host loaded again, not of a new Veer process.
+    placed: Cell<Option<f64>>,
+    /// Whether LINK_TIMER stands for a later try, not for events that gather.
+    link_retry: Cell<bool>,
 }
 
 impl Plugin for Firewall {
     fn create(_host: &Host, _config: &Value) -> Result<Self> {
-        Ok(Firewall { tc_egress: None, drop_log: VecDeque::new(), prune_due: Cell::new(None) })
+        Ok(Firewall { tc_egress: None, idle_maps: false, drop_log: VecDeque::new(), prune_due: Cell::new(None), placed: Cell::new(None), link_retry: Cell::new(false) })
     }
 
     fn handle(&mut self, host: &Host, msg: &Message) -> Result<Outcome> {
         if self.tc_egress.is_none() {
             let info = host.call("plugin.host", json!([])).unwrap_or(Value::Null);
-            self.tc_egress = Some(js::array(g(&info, "available_features")).iter().any(|feature| feature.as_str() == Some(TC_EGRESS_FEATURE)));
+            let features = js::array(g(&info, "available_features"));
+            let has = |name: &str| features.iter().any(|feature| feature.as_str() == Some(name));
+            self.tc_egress = Some(has(TC_EGRESS_FEATURE));
+            self.idle_maps = has(IDLE_MAPS_FEATURE);
         }
-        let fw = Fw { host, tc_egress: self.tc_egress.unwrap_or(false), prune_due: &self.prune_due };
+        let fw = Fw {
+            host,
+            tc_egress: self.tc_egress.unwrap_or(false),
+            idle_maps: self.idle_maps,
+            prune_due: &self.prune_due,
+            placed: &self.placed,
+            link_retry: &self.link_retry,
+        };
         let ctx = &msg.ctx;
         match msg.handler.as_str() {
             "onReconcile" => {
@@ -115,14 +164,20 @@ impl Plugin for Firewall {
             }
             "onTimer" => {
                 match js::text(g(g(ctx, "timer"), "name")).as_str() {
-                    CONFIRM_TIMER => fw.rollback("deadline")?,
-                    SYNC_TIMER => fw.sync()?,
+                    CONFIRM_TIMER => fw.deadline()?,
+                    SYNC_TIMER => fw.sync_again()?,
+                    LINK_TIMER => fw.sync_links()?,
                     PRUNE_TIMER => {
                         self.prune_due.set(None);
                         fw.prune()?;
                     }
                     _ => {}
                 }
+                Ok(Outcome::Done)
+            }
+            "onLinkEvent" => {
+                let events = js::array(g(ctx, "events"));
+                fw.link_events(&events.iter().map(|event| js::text(g(g(event, "payload"), "name"))).collect::<Vec<_>>())?;
                 Ok(Outcome::Done)
             }
             "onDropEvents" => {
@@ -209,7 +264,10 @@ impl From<RulesetErrors> for Error {
 struct Fw<'a> {
     host: &'a Host,
     tc_egress: bool,
+    idle_maps: bool,
     prune_due: &'a Cell<Option<f64>>,
+    placed: &'a Cell<Option<f64>>,
+    link_retry: &'a Cell<bool>,
 }
 
 fn now() -> f64 {
@@ -262,8 +320,21 @@ fn page_limit(value: &Value, fallback: u64, max: u64) -> u64 {
     }
 }
 
-fn is_l3_mac(mac: &str) -> bool {
-    mac.is_empty() || mac == "00:00:00:00:00:00"
+/// The fw_ifaces mark of an interface with this link-layer address; none for
+/// one with Ethernet frames. PPP, WireGuard and tun have no address and hand
+/// over bare IP packets. So does an IP tunnel (sit, GRE, IPIP, ip6tnl), which
+/// shows its local IP address instead, of 4 or 16 bytes. A vti shows one too,
+/// but IPsec leaves the Ethernet header of the packet around it in front.
+fn l3_mark(link: &Value) -> Option<u64> {
+    if matches!(js::string(g(link, "kind")).as_str(), "vti" | "vti6") {
+        return None;
+    }
+    let mac = js::string(js::or(g(link, "mac"), &json!("")));
+    match mac.split(':').count() {
+        6 if mac != "00:00:00:00:00:00" => None,
+        4 | 16 => Some(IFACE_TUNNEL),
+        _ => Some(IFACE_L3),
+    }
 }
 
 fn iface_name_valid(name: &str) -> bool {
@@ -641,6 +712,13 @@ impl<'a> Fw<'a> {
             tracked = json!({});
         }
         let previous = tracked.get(generation.to_string()).cloned().unwrap_or(Value::Null);
+        // Until all is written this record is not true any more. A write cut
+        // off here must not hide its entries from the next one, which would
+        // then make packets read them.
+        if !previous.is_null() {
+            tracked.as_object_mut().unwrap().remove(&generation.to_string());
+            self.host.kv_set(GEN_ARRAYS_KEY, &tracked)?;
+        }
         let mut written = Map::new();
         for map in compile::ARRAY_MAPS {
             let desired = &compiled.arrays[map];
@@ -667,43 +745,71 @@ impl<'a> Fw<'a> {
         self.host.kv_set(GEN_ARRAYS_KEY, &tracked)
     }
 
-    /// Marks the bound interfaces that carry no Ethernet header; true if any.
-    fn sync_interfaces(&self, names: &[String]) -> Result<bool> {
-        let mut l3: Vec<u64> = Vec::new();
+    /// The marks fw_ifaces needs for the bound interfaces that exist and
+    /// carry no Ethernet header: without one their packets are taken for
+    /// Ethernet frames of an unknown protocol and pass.
+    fn wanted_marks(&self, names: &[String]) -> Result<BTreeMap<String, String>> {
+        let mut marks = BTreeMap::new();
         for name in names {
-            let Ok(link) = self.host.call("net.link.get", json!([name])) else {
-                continue;
+            let link = match self.host.call("net.link.get", json!([name])) {
+                Ok(link) => link,
+                Err(err) if err.to_string().contains("link not found") => continue,
+                Err(err) => return Err(err),
             };
             let ifindex = js::number(g(&link, "ifindex"));
             if !truthy(&link) || !ifindex.is_finite() || ifindex <= 0.0 {
                 continue;
             }
-            if is_l3_mac(&js::string(js::or(g(&link, "mac"), &json!("")))) {
-                l3.push(ifindex as u64);
+            if let Some(mark) = l3_mark(&link) {
+                marks.insert(compile::u32le(ifindex as u64), compile::u32le(mark));
             }
         }
-        let previous: Vec<u64> = js::array(&self.kv_data(IFACES_KEY, json!([]))?).iter().filter_map(Value::as_u64).collect();
-        let mut ops = Vec::new();
-        for ifindex in &previous {
-            if !l3.contains(ifindex) {
-                ops.push(json!({"op": "delete", "object": OBJECT, "map": "fw_ifaces", "key": compile::u32le(*ifindex)}));
-            }
+        Ok(marks)
+    }
+
+    /// Writes the marks that are missing; true if any interface has one.
+    /// They must be there before fw_cfg says so (CFG_HAS_L3).
+    fn write_marks(&self, wanted: &BTreeMap<String, String>, present: &BTreeMap<String, String>) -> Result<bool> {
+        let missing = wanted.iter().filter(|(key, value)| present.get(*key) != Some(value));
+        self.transact(&missing.map(|(key, value)| json!({"op": "put", "object": OBJECT, "map": "fw_ifaces", "key": key, "value": value})).collect::<Vec<_>>())?;
+        Ok(!wanted.is_empty())
+    }
+
+    /// Removes the marks of interfaces that are gone or no longer bound.
+    fn remove_marks(&self, wanted: &BTreeMap<String, String>, present: &BTreeMap<String, String>) -> Result<()> {
+        self.remove_stale("fw_ifaces", &present.keys().filter(|key| !wanted.contains_key(*key)).cloned().collect::<Vec<_>>())
+    }
+
+    fn present_marks(&self) -> Result<BTreeMap<String, String>> {
+        let mut present = BTreeMap::new();
+        self.scan_all("fw_ifaces", |entry| {
+            present.insert(js::string(g(entry, "key")), js::string(g(entry, "value")));
+        })?;
+        Ok(present)
+    }
+
+    /// Brings the marks of an installed rule set in line with the interfaces
+    /// there are now: a PPP, WireGuard or tun interface that was made again
+    /// has another ifindex. Packets keep reading the same generation.
+    fn sync_marks(&self, applied: &Value, generation: u64, flags: u64) -> Result<()> {
+        let settings = normalize_settings(js::or(g(applied, "settings"), &json!({})))?;
+        let (wanted, present) = (self.wanted_marks(&settings.interfaces)?, self.present_marks()?);
+        let has_l3 = if self.write_marks(&wanted, &present)? { CFG_HAS_L3 } else { 0 };
+        if flags & CFG_HAS_L3 != has_l3 {
+            self.write_config(generation, flags & !CFG_HAS_L3 | has_l3)?;
         }
-        for ifindex in &l3 {
-            ops.push(json!({"op": "put", "object": OBJECT, "map": "fw_ifaces", "key": compile::u32le(*ifindex), "value": compile::u32le(IFACE_L3)}));
-        }
-        if !ops.is_empty() {
-            self.transact(&ops)?;
-        }
-        self.host.kv_set(IFACES_KEY, &json!(l3))?;
-        Ok(!l3.is_empty())
+        self.remove_marks(&wanted, &present)
     }
 
     /// Points the XDP hook at the interfaces; only a change touches the
-    /// record. tc_egress turns the egress program on with connection tracking.
-    fn bind_interfaces(&self, names: &[String], tracking: bool) -> Result<bool> {
+    /// record. tc_egress turns the egress program on with connection tracking;
+    /// idle names the maps nothing uses (see [`Fw::idle_maps`]).
+    fn bind_interfaces(&self, names: &[String], tracking: bool, idle: Option<Value>) -> Result<bool> {
         let current = self.host.resources_get("hook_bindings", HOOK)?;
-        let data = json!({"hook_id": HOOK, "interfaces": names, "tc_egress": tracking && self.tc_egress});
+        let mut data = json!({"hook_id": HOOK, "interfaces": names, "tc_egress": tracking && self.tc_egress});
+        if let Some(idle) = idle {
+            data["idle_maps"] = idle;
+        }
         let enabled = !names.is_empty();
         if let Some(current) = &current {
             if js::strict_eq(g(current, "enabled"), &json!(enabled)) && same_json(g(current, "data"), &data) {
@@ -714,6 +820,27 @@ impl<'a> Fw<'a> {
         Ok(true)
     }
 
+    /// The large maps neither this rule set nor the confirmed one, which a
+    /// rollback returns to, has a use for: fw_ct without connection tracking,
+    /// fw_rate and fw_ban without a SYN limit. The host loads them empty and
+    /// small (about 28 MB less). None on a host that cannot.
+    fn idle_maps(&self, snapshot: &Value) -> Result<Option<Value>> {
+        if !self.idle_maps {
+            return Ok(None);
+        }
+        let confirmed = self.read_snapshot("confirmed")?;
+        let in_use = |used: &dyn Fn(&Value) -> bool| used(snapshot) || confirmed.as_ref().is_some_and(used);
+        let mut idle = Vec::new();
+        if !in_use(&|snapshot| js::is_true(g(g(snapshot, "settings"), "connection_tracking"))) {
+            idle.push("fw_ct");
+        }
+        let limited = |policy: &Value| truthy(g(policy, "enabled")) && truthy(g(g(policy, "data"), "syn_limit"));
+        if !in_use(&|snapshot| js::array(g(snapshot, "policies")).iter().any(limited)) {
+            idle.extend(["fw_ban", "fw_rate"]);
+        }
+        Ok(Some(json!(idle)))
+    }
+
     fn read_config(&self) -> Result<(u64, u64)> {
         let hex = js::string(&self.ebpf("mapGet", json!([OBJECT, "fw_cfg", compile::u32le(0)]))?);
         if hex.len() < 16 {
@@ -722,35 +849,104 @@ impl<'a> Fw<'a> {
         Ok((compile::hex_u32le(&hex, 0), compile::hex_u32le(&hex, 8)))
     }
 
+    fn write_config(&self, generation: u64, flags: u64) -> Result<()> {
+        self.ebpf("mapPut", json!([OBJECT, "fw_cfg", compile::u32le(0), compile::u32le(generation) + &compile::u32le(flags)]))?;
+        Ok(())
+    }
+
+    /// The generation packets do not read. fw_cfg says so: an apply may have
+    /// been cut off between its flip and the state that records it.
+    fn free_generation(&self, st: &Value) -> i64 {
+        match self.read_config() {
+            Ok((generation, flags)) if flags & CFG_LOADED != 0 => 1 - generation.min(1) as i64,
+            _ => 1 - js::number(g(st, "generation")) as i64,
+        }
+    }
+
     /// fw_sets holds both what apply writes (static elements, the bogon
     /// prefixes) and what arrives at runtime (set_add, add_to_set); it is not
     /// per generation. Before the flip, the static elements of the new rule
     /// set go in, and set_add elements that a cold start lost come back from
     /// KV. Returns the keys to remove after the flip.
+    ///
+    /// Strangers decide how many elements add_to_set makes, and a full map
+    /// takes nothing more (older kernels do not even overwrite), so only what
+    /// changes is written, and what policies listed gives way to it, first of
+    /// all in sets that the new rule set does without.
     fn sync_sets_before(&self, ruleset: &Ruleset) -> Result<Vec<String>> {
         let desired = compile::compile_sets(&ruleset.sets, &ruleset.settings.baseline)?;
-        let mut known: HashSet<u64> = ruleset.sets.iter().map(|set| set.id as u64).collect();
-        known.insert(compile::SET_BOGON as u64);
+        let known = Self::known_set_ids(ruleset);
         let mut present = HashSet::new();
-        let mut stale = Vec::new();
+        let mut unchanged = HashSet::new();
+        let mut listed = Vec::new();
+        let mut stale = HashSet::new();
         self.scan_all("fw_sets", |entry| {
             let key_hex = js::string(g(entry, "key"));
+            let value_hex = js::string(g(entry, "value"));
             present.insert(key_hex.clone());
+            let wanted = desired.get(&key_hex);
+            if wanted == Some(&value_hex) {
+                unchanged.insert(key_hex);
+                return;
+            }
             let key = compile::decode_set_key(&key_hex);
-            let value = compile::decode_set_value(&js::string(g(entry, "value")));
-            match key {
-                Some(key) if known.contains(&key.id) => {
-                    if value.map(|value| value.kind == "static").unwrap_or(false) && !desired.contains_key(&key_hex) {
-                        stale.push(key_hex);
-                    }
-                }
-                _ => stale.push(key_hex),
+            let known = key.is_some_and(|key| known.contains(&key.id));
+            let kind = compile::decode_set_value(&value_hex);
+            if let Some(value) = kind.as_ref().filter(|value| value.kind == "policy" && wanted.is_none()) {
+                listed.push((if known { value.expires_ms } else { -1.0 }, key_hex.clone()));
+            }
+            if !known || kind.is_some_and(|value| value.kind == "static" && wanted.is_none()) {
+                stale.insert(key_hex);
             }
         })?;
-        let mut ops: Vec<Value> = desired.iter().map(|(key, value)| json!({"op": "put", "object": OBJECT, "map": "fw_sets", "key": key, "value": value})).collect();
-        ops.extend(self.restore_dynamic(ruleset, &desired, &present)?);
+        // An element that set_add made and an apply took over as a static one
+        // goes back to what it was when that apply is undone.
+        let restored = self.restore_dynamic(ruleset, |key| desired.contains_key(key) || present.contains(key) && !stale.contains(key))?;
+        for (key, _) in &restored {
+            stale.remove(key);
+        }
+        let mut puts: Vec<(String, String)> = desired.into_iter().filter(|(key, _)| !unchanged.contains(key)).collect();
+        puts.extend(restored);
+        let fresh = puts.iter().filter(|(key, _)| !present.contains(key)).count();
+        let mut ops = if puts.is_empty() { Vec::new() } else { Self::crowded_out(present.len(), listed, fresh) };
+        ops.extend(puts.iter().map(|(key, value)| json!({"op": "put", "object": OBJECT, "map": "fw_sets", "key": key, "value": value})));
         self.transact(&ops)?;
-        Ok(stale)
+        Ok(stale.into_iter().collect())
+    }
+
+    fn known_set_ids(ruleset: &Ruleset) -> HashSet<u64> {
+        ruleset.sets.iter().map(|set| set.id as u64).chain([compile::SET_BOGON as u64]).collect()
+    }
+
+    /// Until the flip the policies of the former rule set go on listing
+    /// sources, also in sets that the new one does without and after
+    /// sync_sets_before has read the map. The next new set would get such an
+    /// id, and those sources with it.
+    fn clear_dropped_sets(&self, ruleset: &Ruleset) -> Result<()> {
+        let known = Self::known_set_ids(ruleset);
+        let mut dropped = Vec::new();
+        self.scan_all("fw_sets", |entry| {
+            let key = js::string(g(entry, "key"));
+            if !compile::decode_set_key(&key).is_some_and(|key| known.contains(&key.id)) {
+                dropped.push(key);
+            }
+        })?;
+        self.remove_stale("fw_sets", &dropped)
+    }
+
+    /// Deletes for the elements that policies listed (end, key) and that have
+    /// to leave a map of `count` elements before `fresh` more fit in, those
+    /// that end soonest first. One place stays free, which older kernels need
+    /// to overwrite an element, and some more, since strangers go on filling
+    /// the map meanwhile.
+    fn crowded_out(count: usize, mut listed: Vec<(f64, String)>, fresh: usize) -> Vec<Value> {
+        if count + fresh < compile::SET_CAPACITY {
+            return Vec::new();
+        }
+        let over = count + fresh + SET_ROOM - compile::SET_CAPACITY;
+        // 0: until removed.
+        listed.sort_by(|a, b| (a.0 == 0.0).cmp(&(b.0 == 0.0)).then(a.0.total_cmp(&b.0)));
+        listed.into_iter().take(over).map(|(_, key)| json!({"op": "delete", "object": OBJECT, "map": "fw_sets", "key": key})).collect()
     }
 
     fn remove_stale(&self, map: &str, keys: &[String]) -> Result<()> {
@@ -763,10 +959,13 @@ impl<'a> Fw<'a> {
         let compiled = compile::compile_generation(&ruleset.policies, &ruleset.settings.trusted, generation, &ruleset.set_ids, &ruleset.settings)?;
         self.write_generation(generation, &compiled)?;
         let stale_sets = self.sync_sets_before(ruleset)?;
-        let flags = CFG_LOADED | if compiled.active { CFG_ACTIVE } else { 0 } | if self.sync_interfaces(&ruleset.settings.interfaces)? { CFG_HAS_L3 } else { 0 };
+        let (wanted, present) = (self.wanted_marks(&ruleset.settings.interfaces)?, self.present_marks()?);
+        let flags = CFG_LOADED | if compiled.active { CFG_ACTIVE } else { 0 } | if self.write_marks(&wanted, &present)? { CFG_HAS_L3 } else { 0 };
         self.ebpf("mapPut", json!([OBJECT, "fw_log_cfg", compile::u32le(0), log_config_hex(ruleset.settings.log_per_second)]))?;
-        self.ebpf("mapPut", json!([OBJECT, "fw_cfg", compile::u32le(0), compile::u32le(generation as u64) + &compile::u32le(flags)]))?;
+        self.write_config(generation as u64, flags)?;
+        self.remove_marks(&wanted, &present)?;
         self.remove_stale("fw_sets", &stale_sets)?;
+        self.clear_dropped_sets(ruleset)?;
         // The prune that follows works out when the next one is due.
         if ruleset.policies.iter().any(|policy| policy.add_to_set.as_ref().is_some_and(|add| add.seconds > 0)) || timed_elements(&self.dynamic_elements()?) {
             self.schedule_prune(PRUNE_MS)?;
@@ -835,9 +1034,71 @@ impl<'a> Fw<'a> {
         st["sync_attempts"] = json!(attempts);
         st["last_error"] = json!(error.to_string());
         if attempts <= SYNC_RETRY_LIMIT {
-            self.host.timer_set_timeout(SYNC_TIMER, SYNC_RETRY_MS, &json!({}))?;
+            return self.host.timer_set_timeout(SYNC_TIMER, SYNC_RETRY_MS, &json!({}));
         }
+        // Without a loaded object there is mostly nothing to wait for: the
+        // interface that brings it back also starts a new round (sync_links).
+        // While packets go by another rule set, as after a rollback that
+        // could not write the maps, there is.
+        let loaded = self.read_config().ok().filter(|(_, flags)| flags & CFG_LOADED != 0);
+        let other = loaded.is_some_and(|(generation, _)| generation as f64 != js::number(g(st, "generation")));
+        self.host.timer_set_timeout(SYNC_TIMER, if other { UNDO_RETRY_MS } else { SLOW_RETRY_MS }, &json!({}))
+    }
+
+    /// Links came, went or changed. Only the bound ones matter; an event
+    /// without a name says that some may have been missed.
+    fn link_events(&self, names: &[String]) -> Result<()> {
+        // Events do not put the look off, but a later try need not wait.
+        if !self.link_retry.get() && self.host.timer_pending(LINK_TIMER)? {
+            return Ok(());
+        }
+        let Some(applied) = self.read_snapshot("applied")? else {
+            return Ok(());
+        };
+        let bound = js::array(g(g(&applied, "settings"), "interfaces"));
+        if bound.is_empty() || !names.iter().any(|name| name.is_empty() || bound.iter().any(|b| b.as_str() == Some(name.as_str()))) {
+            return Ok(());
+        }
+        self.host.timer_set_timeout(LINK_TIMER, LINK_DEBOUNCE_MS, &json!({}))?;
+        self.link_retry.set(false);
         Ok(())
+    }
+
+    /// A bound interface changed: the marks go by ifindex, and maps that were
+    /// waiting for it get a new round of tries.
+    fn sync_links(&self) -> Result<()> {
+        self.link_retry.set(false);
+        let synced = (|| {
+            let mut st = self.load_state()?;
+            if truthy(g(&st, "dirty")) {
+                st["sync_attempts"] = json!(0);
+                self.save_state(&st)?;
+            } else {
+                // sync() takes maps it cannot read for those of a new Veer
+                // process and gives up an apply that waits for confirmation.
+                // Here the host may just be at work on the interface.
+                self.read_config()?;
+            }
+            self.sync()
+        })();
+        // Once more a little later: the host may hold the records back, or
+        // still be at work. While an apply waits for its confirmation, or
+        // its deadline, it goes the same way.
+        if synced.is_err() {
+            let waits = self.load_state().is_ok_and(|st| truthy(g(&st, "pending")) && !truthy(g(&st, "dirty")));
+            self.host.timer_set_timeout(if waits { LINK_TIMER } else { SYNC_TIMER }, SYNC_RETRY_MS, &json!({}))?;
+            self.link_retry.set(waits);
+        }
+        synced
+    }
+
+    /// The timer of a sync is used up when it runs.
+    fn sync_again(&self) -> Result<()> {
+        let synced = self.sync();
+        if synced.is_err() {
+            self.host.timer_set_timeout(SYNC_TIMER, SLOW_RETRY_MS, &json!({}))?;
+        }
+        synced
     }
 
     /// Writes the rule set into st.generation and switches packets to it. A
@@ -847,6 +1108,10 @@ impl<'a> Fw<'a> {
         let generation = js::number(g(st, "generation")) as u32;
         match self.activate(ruleset, generation) {
             Ok(summary) => {
+                self.placed.set(Some(generation as f64));
+                if st["pending"].is_object() {
+                    st["pending"][PLACED] = json!(true);
+                }
                 st["summary"] = summary;
                 st["dirty"] = json!(false);
                 st["sync_attempts"] = json!(0);
@@ -873,7 +1138,7 @@ impl<'a> Fw<'a> {
     fn install(&self, snapshot: &Value, change: impl FnOnce(&mut Value) -> Result<()>) -> Result<()> {
         let st = self.load_state()?;
         let check = self.build_ruleset(snapshot, &u32_map(&st["slots"]), &u32_map(&st["set_ids"]))?;
-        self.bind_interfaces(&check.settings.interfaces, check.settings.connection_tracking)?;
+        self.bind_interfaces(&check.settings.interfaces, check.settings.connection_tracking, self.idle_maps(snapshot)?)?;
         let mut st = self.load_state()?;
         change(&mut st)?;
         let ruleset = self.build_ruleset(snapshot, &u32_map(&st["slots"]), &u32_map(&st["set_ids"]))?;
@@ -908,7 +1173,7 @@ impl<'a> Fw<'a> {
         let host = self.host;
         let applied = confirmed.clone();
         self.install(&confirmed, |st| {
-            st["generation"] = json!(1 - js::number(g(st, "generation")) as i64);
+            st["generation"] = json!(self.free_generation(st));
             st["pending"] = Value::Null;
             st["rolled_back_at"] = js::num(now());
             st["rollback_reason"] = json!(reason);
@@ -932,6 +1197,7 @@ impl<'a> Fw<'a> {
                 id: "urpf_strict".to_string(),
                 policy: None,
                 message: "严格反向路径检查要求回到来源的路由从收包的接口出去：多出口、非对称路由，以及 VLAN、PPPoE 帧（路由在子接口上）会被误丢，这些情况请用宽松模式。".to_string(),
+                params: json!({}),
             });
         }
         let token = compile::warnings_token(&warnings);
@@ -954,14 +1220,26 @@ impl<'a> Fw<'a> {
         let settings = normalize_settings(js::or(g(&snapshot, "settings"), &json!({})))?;
         let host = self.host;
         let confirm_ms = settings.confirm_seconds as u64 * 1000;
+        // The way back comes first: `applied` is stored on its own and is what
+        // the next start installs, so without this mark a power cut before the
+        // state is saved would leave the unconfirmed rules in place for good.
+        let mut st = self.load_state()?;
+        st["pending"] = json!({"deadline_ms": js::num(now() + confirm_ms as f64), INSTALLING: true});
+        self.save_state(&st)?;
         let applied = snapshot.clone();
-        self.install(&snapshot, |st| {
-            st["generation"] = json!(1 - js::number(g(st, "generation")) as i64);
+        let installed = self.install(&snapshot, |st| {
+            st["generation"] = json!(self.free_generation(st));
             st["pending"] = json!({"deadline_ms": js::num(now() + confirm_ms as f64)});
             st["applied_at"] = js::num(now());
             host.call("resources.set", json!(["snapshots", "applied", applied, true, false]))?;
             host.timer_set_timeout(CONFIRM_TIMER, confirm_ms, &json!({}))
-        })?;
+        });
+        if let Err(err) = installed {
+            if let Err(undo) = self.undo("interrupted") {
+                bail!("应用没有完成：{err}；回到上一次确认的规则也失败，稍后会重试：{undo}");
+            }
+            bail!("应用没有完成，已回到上一次确认的规则：{err}");
+        }
         // The binding's dataplane reconcile has run by now. A hook the host
         // could not attach filters nothing, and the page would confirm it:
         // undo instead. With connection tracking the egress program must be
@@ -983,7 +1261,7 @@ impl<'a> Fw<'a> {
             Vec::new()
         };
         if !error.is_empty() || !missing.is_empty() {
-            self.restore_confirmed("attach_failed")?;
+            self.undo("attach_failed")?;
             let reason = if !error.is_empty() { error } else { format!("连接跟踪的出向程序没挂上 {}", missing.join("、")) };
             bail!("防火墙没能挂载到接口，已回到上一次确认的规则：{reason}");
         }
@@ -994,6 +1272,9 @@ impl<'a> Fw<'a> {
         let mut st = self.load_state()?;
         if !truthy(g(&st, "pending")) {
             return Ok(());
+        }
+        if js::is_true(g(g(&st, "pending"), INSTALLING)) {
+            bail!("上一次应用没有完成，不能确认：请回滚");
         }
         let applied = self.read_snapshot("applied")?.unwrap_or_else(|| snapshot_of(&[], &json!({}), &[]));
         let settings = normalize_settings(js::or(g(&applied, "settings"), &json!({})))?;
@@ -1009,53 +1290,149 @@ impl<'a> Fw<'a> {
         st["pending"] = Value::Null;
         st["confirmed_at"] = js::num(now());
         self.host.timer_clear(CONFIRM_TIMER)?;
-        self.save_state(&st)
+        self.save_state(&st)?;
+        // Nothing goes back to the rule set before this one: the maps only it
+        // used can go.
+        self.bind_interfaces(&settings.interfaces, settings.connection_tracking, self.idle_maps(&applied)?)?;
+        Ok(())
     }
 
     fn rollback(&self, reason: &str) -> Result<()> {
         if !truthy(g(&self.load_state()?, "pending")) {
             return Ok(());
         }
-        self.restore_confirmed(reason)
+        self.undo(reason)
+    }
+
+    /// The confirmation deadline, or the next try of a rollback that failed.
+    fn deadline(&self) -> Result<()> {
+        let reason = match self.load_state() {
+            Ok(st) if !truthy(g(&st, "pending")) => return Ok(()),
+            Ok(st) => undo_reason(g(&st, "pending"), "deadline"),
+            // The timer is used up: undo() sets it again if it fails as well.
+            Err(_) => "deadline".to_string(),
+        };
+        self.undo(&reason)
+    }
+
+    /// Goes back to the confirmed rule set. When that fails, the apply is
+    /// still pending and the timer tries again: unconfirmed rules must not
+    /// stay because one write went wrong. The mark comes first, as in
+    /// apply(): from here on neither rule set is known to be in place, so
+    /// the change cannot be confirmed any more, and a rollback that is cut
+    /// off is finished by the next sync.
+    fn undo(&self, reason: &str) -> Result<()> {
+        // Without the mark going back is still better than not going back.
+        let _ = self.mark_undo(reason);
+        let undone = self.restore_confirmed(reason);
+        if undone.is_err() {
+            self.host.timer_set_timeout(CONFIRM_TIMER, UNDO_RETRY_MS, &json!({}))?;
+        }
+        undone
+    }
+
+    fn mark_undo(&self, reason: &str) -> Result<()> {
+        let mut st = self.load_state()?;
+        let deadline = js::number(g(g(&st, "pending"), "deadline_ms"));
+        let marked = json!({"deadline_ms": js::num(if deadline.is_finite() { deadline } else { now() }), INSTALLING: true, "reason": reason});
+        if same_json(g(&st, "pending"), &marked) {
+            return Ok(());
+        }
+        st["pending"] = marked;
+        self.save_state(&st)
+    }
+
+    /// An undo inside a reconcile pass. The host takes back what this plugin
+    /// stored in the pass when another plugin fails in it, while the maps
+    /// keep the confirmed rules: another sync looks once more outside of the
+    /// pass, and finds nothing to undo when this one was kept. The timer of
+    /// the deadline is not for that: by then it may be needed for the next
+    /// apply, whose time it would cut short.
+    fn undo_in_pass(&self, reason: &str) -> Result<()> {
+        let before = self.load_state()?;
+        self.undo(reason)?;
+        // The state that comes back must not name the generation packets now
+        // read, or the change would seem to be in place and to wait. That is
+        // so when this undo had been taken back once already; the mark of an
+        // apply that was cut off tells by itself.
+        let marked = js::is_true(g(g(&before, "pending"), INSTALLING));
+        if !marked && js::number(g(&self.load_state()?, "generation")) == js::number(g(&before, "generation")) {
+            if let Some(applied) = self.read_snapshot("applied")? {
+                self.install(&applied, |st| {
+                    st["generation"] = json!(self.free_generation(st));
+                    Ok(())
+                })?;
+            }
+        }
+        // Maps that could not be written yet are tried again sooner. The
+        // host lists timers as they were before this handler, so whether
+        // the undo has set this one is read from the state.
+        let dirty = self.load_state().is_ok_and(|st| truthy(g(&st, "dirty")));
+        self.host.timer_set_timeout(SYNC_TIMER, if dirty { SYNC_RETRY_MS } else { UNDO_RETRY_MS }, &json!({}))
     }
 
     /// Brings the maps in line with the state: after a Veer restart (empty
     /// maps), after a write that failed, or when a deadline passed while Veer
     /// was down.
     fn sync(&self) -> Result<()> {
-        let st = self.load_state()?;
+        let mut st = self.load_state()?;
+        // Before `applied` is read: the first apply ever may have stopped
+        // before it stored one.
+        if js::is_true(g(g(&st, "pending"), INSTALLING)) {
+            return self.undo_in_pass(&undo_reason(g(&st, "pending"), "interrupted"));
+        }
         let Some(applied) = self.read_snapshot("applied")? else {
             return Ok(());
         };
-        let pending = g(&st, "pending");
-        if truthy(pending) && now() >= js::number(g(pending, "deadline_ms")) {
-            return self.restore_confirmed("deadline");
+        let pending = truthy(g(&st, "pending"));
+        let left = js::number(g(g(&st, "pending"), "deadline_ms")) - now();
+        if pending && left <= 0.0 {
+            return self.undo_in_pass("deadline");
         }
-        if truthy(pending) {
-            // Timers do not outlive the Veer process; a new one arms the
-            // deadline again for the time that is left.
-            let left = (js::number(g(pending, "deadline_ms")) - now()).max(1000.0);
-            self.host.timer_set_timeout(CONFIRM_TIMER, left as u64, &json!({}))?;
+        // Timers do not outlive the Veer process; a new one arms the deadline
+        // again for the time that is left.
+        if pending && !self.host.timer_pending(CONFIRM_TIMER)? {
+            // Never longer than a whole one: without a clock that runs on,
+            // the time after a power cut can be years before the deadline.
+            let whole = confirm_ms_of(&applied);
+            if left > whole {
+                st["pending"]["deadline_ms"] = js::num(now() + whole);
+                self.save_state(&st)?;
+            }
+            self.host.timer_set_timeout(CONFIRM_TIMER, left.clamp(1000.0, whole) as u64, &json!({}))?;
         }
         let config = self.read_config().ok();
         let fresh = config.map(|(_, flags)| flags & CFG_LOADED == 0).unwrap_or(true);
         let dirty = truthy(g(&st, "dirty"));
-        if fresh && truthy(pending) && !dirty {
+        let stored = js::number(g(&st, "generation"));
+        // The host loaded the object again, or is about to.
+        let emptied = fresh && self.placed.get() == Some(stored);
+        let in_place_once = !dirty || js::is_true(g(g(&st, "pending"), PLACED));
+        if pending && in_place_once && !emptied && config.is_none_or(|(generation, _)| fresh || generation as f64 != stored) {
             // Maps written once and now empty: a new Veer process that could
             // not keep them. The unconfirmed rule set is not restored, the
-            // confirmed one is.
-            return self.restore_confirmed("restart");
+            // confirmed one is. Or maps that went back to the other rule set
+            // while the state did not: this very undo, in a pass the host
+            // took back.
+            return self.undo_in_pass("restart");
         }
-        if let Some((generation, _)) = config {
-            if !fresh && !dirty && generation as f64 == js::number(g(&st, "generation")) {
+        if let Some((generation, flags)) = config {
+            if !fresh && !dirty && generation as f64 == stored {
+                self.placed.set(Some(stored));
+                self.sync_marks(&applied, generation, flags)?;
                 // A binding written by 1.0 has no tc_egress, which the host
-                // takes as on: add the field.
+                // takes as on, and one from before 1.2.6, or from a host
+                // without the feature, no idle_maps: add the fields.
+                let idle = self.idle_maps(&applied)?;
                 if let Some(binding) = self.host.resources_get("hook_bindings", HOOK)? {
                     let data = g(&binding, "data");
-                    if truthy(data) && data.get("tc_egress").is_none() {
+                    if truthy(data) && (data.get("tc_egress").is_none() || idle.as_ref().is_some_and(|idle| data.get("idle_maps") != Some(idle))) {
                         let settings = normalize_settings(js::or(g(&applied, "settings"), &json!({}))).ok();
                         let tracking = settings.map(|s| s.connection_tracking).unwrap_or(false) && self.tc_egress;
-                        let next = json!({"hook_id": HOOK, "interfaces": js::or(g(data, "interfaces"), &json!([])), "tc_egress": tracking});
+                        let mut next = json!({"hook_id": HOOK, "interfaces": js::or(g(data, "interfaces"), &json!([])), "tc_egress": tracking});
+                        if let Some(idle) = idle {
+                            next["idle_maps"] = idle;
+                        }
                         self.host.call("resources.set", json!(["hook_bindings", HOOK, next, binding["enabled"], true]))?;
                     }
                 }
@@ -1067,7 +1444,12 @@ impl<'a> Fw<'a> {
                 return Ok(());
             }
         }
-        self.install(&applied, |_| Ok(()))
+        self.install(&applied, |st| {
+            if !fresh {
+                st["generation"] = json!(self.free_generation(st));
+            }
+            Ok(())
+        })
     }
 
     fn status(&self) -> Result<Value> {
@@ -1156,8 +1538,13 @@ impl<'a> Fw<'a> {
             "generation": st["generation"],
             "loaded": loaded,
             "pending": if truthy(pending) {
-                let deadline = js::number(g(pending, "deadline_ms"));
-                json!({"deadline_ms": pending["deadline_ms"], "remaining_seconds": js::num(((deadline - now()) / 1000.0).round().max(0.0))})
+                // A clock set back while the timer runs makes no longer one.
+                let left = (js::number(g(pending, "deadline_ms")) - now()).min(applied.as_ref().map_or(f64::MAX, confirm_ms_of));
+                json!({
+                    "deadline_ms": pending["deadline_ms"],
+                    "remaining_seconds": js::num((left / 1000.0).round().max(0.0)),
+                    INSTALLING: js::is_true(g(pending, INSTALLING)),
+                })
             } else { Value::Null },
             "applied_at": js::or(g(&st, "applied_at"), &Value::Null),
             "confirmed_at": js::or(g(&st, "confirmed_at"), &Value::Null),
@@ -1416,7 +1803,22 @@ impl<'a> Fw<'a> {
             added += 1;
         }
         if added > 0 {
-            self.transact(&ops)?;
+            if let Err(err) = self.transact(&ops) {
+                // Perhaps full: what policies listed gives way.
+                let (mut count, mut listed) = (0, Vec::new());
+                self.scan_all("fw_sets", |entry| {
+                    count += 1;
+                    if let Some(value) = compile::decode_set_value(&js::string(g(entry, "value"))).filter(|value| value.kind == "policy") {
+                        listed.push((value.expires_ms, js::string(g(entry, "key"))));
+                    }
+                })?;
+                let crowded_out = Self::crowded_out(count, listed, ops.len());
+                if crowded_out.is_empty() {
+                    return Err(err);
+                }
+                self.transact(&crowded_out)?;
+                self.transact(&ops)?;
+            }
             dyn_sets.insert(name, Value::Object(own));
             self.host.kv_set(DYN_KEY, &Value::Object(dyn_sets))?;
             if seconds != 0.0 {
@@ -1512,13 +1914,13 @@ impl<'a> Fw<'a> {
         Ok(json!({"items": items, "cursor": js::or(g(&page, "cursor"), &json!("")), "done": truthy(g(&page, "done"))}))
     }
 
-    /// set_add elements a cold start lost: ops putting back the unexpired ones
-    /// that present lacks, timed from now.
-    fn restore_dynamic(&self, ruleset: &Ruleset, desired: &BTreeMap<String, String>, present: &HashSet<String>) -> Result<Vec<Value>> {
+    /// set_add elements a cold start lost: the unexpired ones that are not
+    /// there, as key and value, timed from now.
+    fn restore_dynamic(&self, ruleset: &Ruleset, is_there: impl Fn(&str) -> bool) -> Result<Vec<(String, String)>> {
         let dyn_sets = self.dynamic_elements()?;
         let mono = self.monotonic_ms();
         let wall = now();
-        let mut ops = Vec::new();
+        let mut restored = Vec::new();
         for set in &ruleset.sets {
             let Some(own) = dyn_sets.get(&set.key).and_then(Value::as_object) else {
                 continue;
@@ -1532,14 +1934,14 @@ impl<'a> Fw<'a> {
                     continue;
                 };
                 let key = compile::set_key(set.id, &cidr);
-                if present.contains(&key) || desired.contains_key(&key) {
+                if is_there(&key) {
                     continue;
                 }
                 let at = if expires != 0.0 { mono.unwrap() + (expires - wall) } else { 0.0 };
-                ops.push(json!({"op": "put", "object": OBJECT, "map": "fw_sets", "key": key, "value": compile::set_value(at, compile::SET_KIND_API)}));
+                restored.push((key, compile::set_value(at, compile::SET_KIND_API)));
             }
         }
-        Ok(ops)
+        Ok(restored)
     }
 
     /// Drops the KV elements of sets that no longer exist.
@@ -1672,13 +2074,12 @@ impl<'a> Fw<'a> {
                 .iter()
                 .filter(|l| truthy(g(l, "name")) && js::string(g(l, "name")) != "lo")
                 .map(|l| {
-                    let mac = js::string(js::or(g(l, "mac"), &json!("")));
                     json!({
                         "name": l["name"],
                         "kind": js::or(g(l, "kind"), &json!("")),
                         "up": truthy(g(l, "up")),
                         "master": js::or(g(l, "master_name"), &json!("")),
-                        "l3": is_l3_mac(&mac),
+                        "l3": l3_mark(l).is_some(),
                     })
                 })
                 .collect(),

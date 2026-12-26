@@ -56,7 +56,7 @@ fn strict_version(value: &str) -> Option<Version> {
 
 /// Go `semver.StrictNewVersion` comparisons on versions validated earlier
 /// (an invalid one compares as 0.0.0, where Go would dereference nil).
-fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
+pub(crate) fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
     let zero = || Version::strict_new("0.0.0").expect("valid version");
     strict_version(left).unwrap_or_else(zero).compare(&strict_version(right).unwrap_or_else(zero))
 }
@@ -405,6 +405,7 @@ impl PluginPackageManager<'_> {
         }
         let client = self.repository_http_client.clone().unwrap_or_default();
         let mut cfg = UpdaterConfig::new(&repository.metadata_url, root, Box::new(client))?;
+        cfg.known_root_version = repository.root_version;
         cfg.local_metadata_dir = filepath_join(&dir, "metadata");
         cfg.local_targets_dir = filepath_join(&dir, "targets");
         cfg.remote_targets_url = repository.targets_url.clone();

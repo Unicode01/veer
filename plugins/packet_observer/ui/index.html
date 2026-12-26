@@ -16,7 +16,9 @@
     .po-title-row, .po-stat-label { display: flex; align-items: center; gap: 2px; min-width: 0; }
     .po-title-row > :first-child { margin: 0; min-width: 0; overflow-wrap: anywhere; }
     .po-record-name { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
-    .veer-field > .veer-status { justify-self: start; }
+    /* As tall as the inputs beside it, so its label is on their line. */
+    .veer-field > .veer-status { justify-self: start; margin: 5px 0; }
+    .veer-card .veer-stack .veer-toolbar .veer-toolbar { align-items: center; }
   </style>
 </head>
 <body>
@@ -192,6 +194,7 @@
       function setStatus(key, params) {
         statusKey = key;
         status.textContent = T(key, params);
+        status.hidden = key === 'status.idle';
       }
 
       function setListStatus(mode, count) {
@@ -236,6 +239,7 @@
         ['contract.action', 'apply']
       ];
       const status = F.status(T('status.idle'));
+      status.hidden = true;
       const listStatus = F.status(T('status.loading'));
       const contractBody = F.h('div');
       const recordsBody = F.h('div', { className: F.classes.stack });
@@ -277,7 +281,7 @@
       function setBusy(button, busy, text) {
         if (!button) return;
         const locked = !busy && writeButtons.has(button) && readOnly();
-        F.setButtonState(button, { busy: !!busy, label: text || button.textContent, disabled: locked, title: locked ? T('hint.readOnly') : '' });
+        F.setButtonState(button, { busy: !!busy, label: text || button.textContent, disabled: locked, title: locked ? T('hint.readOnly') : '', tone: button.dataset.poRowWrite != null ? 'danger' : '' });
       }
 
       function i18nStat(labelKey, value, detailKey, valueIsKey) {
@@ -289,22 +293,32 @@
         ]);
       }
 
+      // Changes the list on the page in place (F.patch), the cards matched by
+      // record key: text selected in them and a click under way outlive a
+      // reload. Handlers take their button from the event, because the one
+      // built here is dropped when an equal one is on the page. An older host
+      // rebuilds the list.
+      function redraw(parent, nodes) {
+        if (F.patch) F.patch(parent, nodes);
+        else parent.replaceChildren.apply(parent, nodes);
+      }
+
       function renderRecords(records) {
         recordsCache = Array.isArray(records) ? records : [];
         rowWriteButtons.forEach(function (button) { writeButtons.delete(button); });
         rowWriteButtons = [];
-        recordsBody.replaceChildren();
         if (!recordsCache.length) {
-          recordsBody.appendChild(F.h('p', {
+          redraw(recordsBody, [F.h('p', {
             className: F.classes.description,
             text: T('records.empty')
-          }));
+          })]);
           F.requestResize();
           return;
         }
-        recordsCache.forEach(function (record) {
+        redraw(recordsBody, recordsCache.map(function (record) {
           const data = record.data || {};
-          const removeButton = writeButton(F.button(T('action.delete'), async function () {
+          const deleteButton = F.button(T('action.delete'), async function (event) {
+            const removeButton = event && event.currentTarget || deleteButton;
             if (readOnly()) return;
             try {
               const confirmed = await F.confirm({
@@ -329,9 +343,9 @@
             } finally {
               setBusy(removeButton, false, T('action.delete'));
             }
-          }, true));
-          rowWriteButtons.push(removeButton);
-          recordsBody.appendChild(F.card([
+          }, true);
+          deleteButton.dataset.poRowWrite = '1';
+          const card = F.card([
             F.h('div', { className: F.classes.toolbar }, [
               F.h('div', { className: 'po-record-name' }, [
                 F.h('strong', { text: data.name || record.key }),
@@ -342,10 +356,18 @@
               ]),
               F.h('div', { className: F.classes.toolbar }, [
                 F.badge(T('records.revision', { revision: record.revision })),
-                removeButton
+                deleteButton
               ])
             ])
-          ]));
+          ]);
+          card.patchKey = 'binding:' + record.key;
+          return card;
+        }));
+        // The buttons on the page, kept or new, follow read-only mode.
+        recordsBody.querySelectorAll('[data-po-row-write]').forEach(function (button) {
+          rowWriteButtons.push(button);
+          writeButtons.add(button);
+          if (button.dataset.state !== 'busy') setBusy(button, false);
         });
         F.requestResize();
       }
@@ -368,9 +390,8 @@
         setBusy(applyButton, true, T('status.applying'));
         setStatus('status.applying');
         try {
-          const response = await F.action('apply', { source: 'ui' });
+          await F.action('apply', { source: 'ui' });
           setStatus('status.applied');
-          if (response && response.status) status.textContent = response.status;
           notify(T('toast.applied'));
         } catch (e) {
           setStatus('status.applyFailed');

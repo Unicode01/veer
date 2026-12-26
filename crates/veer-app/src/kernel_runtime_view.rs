@@ -74,6 +74,8 @@ impl ProcessManager {
             resp.traffic_stats = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC);
             resp.kernel_tc_flow_cache = cfg.kernel_tc_flow_cache_enabled();
             resp.device_table = cfg!(target_os = "linux") && cfg.device_table;
+            resp.tcp_latency = cfg!(target_os = "linux") && cfg.tcp_latency;
+            resp.kernel_receive_steering = cfg!(target_os = "linux") && cfg.kernel_receive_steering;
             resp.tc_diagnostics_verbose = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TC_DIAG_VERBOSE);
             resp.tc_diagnostics = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TC_DIAG) || resp.tc_diagnostics_verbose;
             resp.kernel_rules_map_configured_limit = cfg.kernel_rules_map_limit;
@@ -89,10 +91,11 @@ impl ProcessManager {
         let profile = current_kernel_adaptive_map_profile();
         resp.kernel_map_profile = kernel_adaptive_map_profile_name(&profile).to_string();
         resp.kernel_map_total_memory_bytes = profile.total_memory_bytes;
-        resp.kernel_rules_map_base_limit = KERNEL_RULES_MAP_BASE_LIMIT;
-        resp.kernel_flows_map_base_limit = profile.flows_base_limit;
-        resp.kernel_nat_map_base_limit = profile.nat_base_limit;
-        resp.kernel_egress_nat_auto_floor = profile.egress_nat_auto_floor;
+        resp.kernel_rules_map_base_limit = if profile.rules_base_limit > 0 { profile.rules_base_limit } else { KERNEL_RULES_MAP_BASE_LIMIT };
+        (resp.kernel_flows_map_base_limit, resp.kernel_nat_map_base_limit, resp.kernel_egress_nat_auto_floor) =
+            veer_sys::kernelcap::capacity::adaptive_map_profile_starting_limits(&profile);
+        resp.kernel_maps_on_demand = profile.on_demand;
+        resp.kernel_receive_steering_ports = self.receive_steering_report();
         if resp.kernel_rules_map_capacity_mode.is_empty() {
             resp.kernel_rules_map_capacity_mode = kernel_rules_map_capacity_mode(0).to_string();
         }
@@ -195,11 +198,12 @@ pub fn count_rule_plan_fallbacks(plans: &BTreeMap<i64, RuleDataplanePlan>) -> (i
     let mut total = 0;
     let mut transient = 0;
     for plan in plans.values() {
-        if plan.effective_engine == RULE_ENGINE_KERNEL || !plan.kernel_eligible {
+        let waits = waits_for_the_host(plan);
+        if plan.effective_engine == RULE_ENGINE_KERNEL || !plan.kernel_eligible && !waits {
             continue;
         }
         total += 1;
-        if is_transient_kernel_fallback_reason(&plan.fallback_reason) {
+        if waits || is_transient_kernel_fallback_reason(&plan.fallback_reason) {
             transient += 1;
         }
     }
@@ -327,7 +331,7 @@ pub mod pending {
 
     /// procmgr.go `isTransientKernelFallbackReason` (procmgr_kernel_plan.rs;
     /// `PmState::summarize_transient_kernel_fallbacks_locked` is there too).
-    pub use crate::procmgr_kernel_plan::is_transient_kernel_fallback_reason;
+    pub use crate::procmgr_kernel_plan::{is_transient_kernel_fallback_reason, waits_for_the_host};
 
     pub use crate::procmgr_kernel_netlink::summarize_kernel_netlink_recovery_trigger;
     pub use crate::procmgr_kernel_retry_partial::{
@@ -346,6 +350,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "xdp"), ignore = "the order names xdp")]
     fn kernel_runtime_availability_from_views_follows_the_order() {
         assert_eq!(kernel_runtime_availability_from_views(&[], &[]), None);
         let order = vec!["xdp".to_string(), "tc".to_string()];

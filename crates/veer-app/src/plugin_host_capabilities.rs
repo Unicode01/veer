@@ -148,11 +148,12 @@ fn must_build_plugin_host_control_capabilities() -> Vec<PluginHostControlCapabil
         &["ebpf.mapGet", "ebpf.mapGetPerCPU", "ebpf.mapScan", "ebpf.ringRead", "ebpf.ringStats"],
         Options { permissions: &["ebpf.map_read"], phases: RUNTIME_AND_DATAPLANE_MIGRATION, ..o() },
     );
-    add(&["ebpf.mapOpen"], Options { permissions: &["ebpf.map_read"], ..o() });
+    add(&["ebpf.mapOpen"], Options { permissions: &["ebpf.map_read"], conditional_permissions: &["ebpf.map_write"], ..o() });
+    add(&["ebpf.mapShare"], Options { permissions: &["ebpf.map_read", "ebpf.map_write"], contexts: MAIN_ONLY, ..o() });
     add(&["ebpf.monotonicMs"], Options { phases: RUNTIME_AND_DATAPLANE_MIGRATION, ..o() });
     add(&["dataplane.flows.evict"], Options { permissions: &["dataplane.flow_evict"], ..o() });
     add(&["dataplane.accounting.read"], Options { permissions: &["dataplane.accounting_read"], ..o() });
-    add(&["dataplane.egressTargets.list"], Options { any_permissions: &["dataplane.flow_evict", "dataplane.accounting_read"], ..o() });
+    add(&["dataplane.egressTargets.list", "dataplane.latency.read"], Options { any_permissions: &["dataplane.flow_evict", "dataplane.accounting_read"], ..o() });
     add(&["devices.list"], Options { permissions: &["devices.read"], ..o() });
 
     add(
@@ -312,7 +313,7 @@ mod tests {
     #[test]
     fn table_has_every_method_once_and_sorted() {
         let table = plugin_host_control_capability_table();
-        assert_eq!(table.len(), 195);
+        assert_eq!(table.len(), 197);
         assert!(table.windows(2).all(|pair| pair[0].method < pair[1].method));
         let kv = table.iter().find(|c| c.method == "kv.get").unwrap();
         assert_eq!(kv.permissions.iter().map(String::as_str).collect::<Vec<_>>(), vec!["kv"]);

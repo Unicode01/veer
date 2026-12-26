@@ -6,10 +6,20 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["store-sqlite"]
+# SQLite, as Veer has always had it. With both engines `Db` is this one.
+store-sqlite = ["dep:rusqlite"]
+# Rows in memory and one append-only file, for small builds (src/fs/).
+store-fs = ["dep:crc32fast"]
+
 [dependencies]
 anyhow.workspace = true
-rusqlite.workspace = true
+crc32fast = { version = "1", optional = true }
+rusqlite = { workspace = true, optional = true }
 veer-gocompat = { path = "../veer-gocompat" }
 
 [dev-dependencies]
+# Random and damaged input, the same on every run (testing::fuzz).
+veer-plugin = { path = "../../sdk/native/rust/veer-plugin", features = ["testing"] }
 serde_json.workspace = true

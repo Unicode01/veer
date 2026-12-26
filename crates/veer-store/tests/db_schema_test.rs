@@ -3,6 +3,9 @@
 //! internal/app/db_constraints_test.go and rule_source_ip_test.go, plus
 //! Go behaviour measured against the baseline (modernc.org/sqlite).
 
+// The schema of an SQLite file; the file store has none.
+#![cfg(feature = "store-sqlite")]
+
 mod common;
 
 use std::io::Write;

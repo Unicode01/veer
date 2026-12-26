@@ -14,7 +14,8 @@ use crate::gohttp::mux::ServeMux;
 use crate::gohttp::{self, Request, ResponseWriter};
 use crate::model::{WebAuthMethodsView, WebIdentityView, WebLoginRequest, WebRealmView, WebSessionInfoView, WebSessionView, WebTransportView};
 use crate::system_accounts::{spend_system_login_decoy_hash, verify_system_password, SystemAccount};
-use crate::web_auth::{request_web_identity, sanitize_log_user, short_session_id, web_auth_state_from_request, write_web_auth_error, WebAuth, WebIdentity, WEB_SYSTEM_LOGIN_SLOT_WAIT};
+use crate::read_only_keys::{is_read_only_key, READ_ONLY_KEY_ERROR_CODE};
+use crate::web_auth::{request_web_identity, sanitize_log_user, short_session_id, web_auth_state_from_request, write_web_auth_error, WebAccess, WebAuth, WebIdentity, WEB_SYSTEM_LOGIN_SLOT_WAIT};
 
 pub const WEB_AUTH_SESSION_PATH: &str = "/api/auth/session";
 pub const WEB_AUTH_LOGIN_PATH: &str = "/api/auth/login";
@@ -75,7 +76,8 @@ impl WebAuth {
         }
         let Some(identity) = identity else { return view };
         view.authenticated = true;
-        view.read_only = crate::api_read_only::api_request_read_only(r);
+        view.read_only = identity.access != WebAccess::Full || crate::api_read_only::api_request_read_only(r);
+        view.missing_parts = crate::edition::missing_panel_parts().into();
         view.refused = String::new();
         view.identity = Some(Box::new(WebIdentityView {
             realm: identity.realm.clone(),
@@ -84,11 +86,10 @@ impl WebAuth {
             via: identity.via.clone(),
         }));
         if let Some(ticket) = &identity.ticket {
-            view.csrf_token = self.csrf_token(ticket);
             view.session = Some(Box::new(WebSessionInfoView {
                 issued_at: GoTime::unix(ticket.issued_at, 0).utc(),
                 expires_at: self.session_expiry(ticket).utc(),
-                idle_timeout_seconds: GoDuration::from_std(self.cfg.web_session_idle_timeout()).nanoseconds() / 1_000_000_000,
+                idle_timeout_seconds: GoDuration::from_std(self.live.session_idle_timeout()).nanoseconds() / 1_000_000_000,
             }));
         }
         view
@@ -102,7 +103,11 @@ impl WebAuth {
         }
         w.header().set("Cache-Control", "no-store");
         let identity = request_web_identity(r);
-        let view = self.session_view(r, identity.as_ref());
+        let mut view = self.session_view(r, identity.as_ref());
+        // Not to a request that has the cookie alone (see web_auth.rs).
+        if let Some(ticket) = identity.and_then(|identity| identity.ticket).filter(|ticket| self.csrf_token_matches(r, ticket)) {
+            view.csrf_token = self.csrf_token(&ticket);
+        }
         write_json(w, 200, &view);
     }
 
@@ -124,6 +129,12 @@ impl WebAuth {
         }
         if !self.same_origin_request(r) {
             write_web_auth_error(w, 403, "cross_origin", "request origin does not match this panel");
+            return;
+        }
+        // Not even read: whoever holds it back would hold a place among the
+        // uploads.
+        if r.content_length > WEB_LOGIN_BODY_MAX_BYTES {
+            write_web_auth_error(w, 400, "bad_request", "invalid login request");
             return;
         }
         let client = self.client_key(r);
@@ -168,10 +179,17 @@ impl WebAuth {
         let mut user = String::new();
         let fingerprint;
         if realm == WEB_AUTH_REALM_TOKEN {
+            let token = go_trim_space(&req.token);
+            let matches = self.bearer_matches(token);
+            // Whether that key is valid is not said.
+            if !matches && is_read_only_key(token) {
+                write_web_auth_error(w, 403, READ_ONLY_KEY_ERROR_CODE, "a read-only key does not sign in to the panel: use the API key");
+                return;
+            }
             if !reserve_attempt(w) {
                 return;
             }
-            if !self.bearer_matches(go_trim_space(&req.token)) {
+            if !matches {
                 self.login_failed(w, &client, &realm, "", "bad_token");
                 return;
             }
@@ -209,7 +227,7 @@ impl WebAuth {
         self.limiter.reset(&client);
         if let Some(previous) = request_web_identity(r) {
             if let Some(ticket) = &previous.ticket {
-                let _ = self.revoked.add(&ticket.id, &self.session_expiry(ticket));
+                let _ = self.revoke_session(ticket);
             }
         }
         let ticket = self.new_session(w, r, &realm, &user, &fingerprint);
@@ -218,8 +236,10 @@ impl WebAuth {
             sanitize_log_user(&user),
             short_session_id(&ticket.id)
         ));
-        let identity = WebIdentity { realm, user, via: "session".into(), ticket: Some(ticket) };
-        let view = self.session_view(r, Some(&identity));
+        let csrf_token = self.csrf_token(&ticket);
+        let identity = WebIdentity { realm, user, via: "session".into(), ticket: Some(ticket), access: WebAccess::Full };
+        let mut view = self.session_view(r, Some(&identity));
+        view.csrf_token = csrf_token;
         write_json(w, 200, &view);
     }
 
@@ -271,9 +291,15 @@ impl WebAuth {
             return;
         }
         w.header().set("Cache-Control", "no-store");
+        // The middleware checks this of a request with a session only. A form
+        // on another site comes without the cookie, and would still delete it.
+        if !self.same_origin_request(r) {
+            write_web_auth_error(w, 403, "cross_origin", "request origin does not match this panel");
+            return;
+        }
         if let Some(identity) = request_web_identity(r) {
             if let Some(ticket) = &identity.ticket {
-                if let Err(err) = self.revoked.add(&ticket.id, &self.session_expiry(ticket)) {
+                if let Err(err) = self.revoke_session(ticket) {
                     self.logf(&format!("auth: record logout: {err:#}"));
                 }
                 self.logf(&format!(

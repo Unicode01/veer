@@ -2,7 +2,7 @@
   const app = window.VeerApp;
   if (!app) return;
 
-  app.refreshRangeInterfaceSelectors = function refreshRangeInterfaceSelectors() {
+  app.refreshRangeInterfaceSelectors = function refreshRangeInterfaceSelectors(inIP) {
     const el = app.el;
     app.populateInterfacePicker(el.rangeInInterface, el.rangeInInterfacePicker, el.rangeInInterfaceOptions, {
       preserveSelected: true
@@ -10,7 +10,7 @@
     app.populateInterfacePicker(el.rangeOutInterface, el.rangeOutInterfacePicker, el.rangeOutInterfaceOptions, {
       preserveSelected: true
     });
-    app.populateIPSelect(el.rangeInInterface, el.rangeInIP, el.rangeInIP.value);
+    app.populateIPSelect(el.rangeInInterface, el.rangeInIP, inIP || el.rangeInIP.value);
     app.refreshRangeSourceIPOptions(el.rangeOutSourceIP.value);
   };
 
@@ -62,13 +62,12 @@
     app.$('rangeRemark').value = range.remark || '';
     app.populateTagSelect(app.$('rangeTag'), range.tag);
     el.rangeInInterface.value = range.in_interface || '';
-    el.rangeInIP.value = range.in_ip || '';
     app.$('rangeStartPort').value = range.start_port;
     app.$('rangeEndPort').value = range.end_port;
     el.rangeOutInterface.value = range.out_interface || '';
     el.rangeOutSourceIP.value = range.out_source_ip || '';
     app.$('rangeOutIP').value = range.out_ip;
-    app.refreshRangeInterfaceSelectors();
+    app.refreshRangeInterfaceSelectors(range.in_ip);
     app.$('rangeOutStartPort').value = range.out_start_port || '';
     app.$('rangeProtocol').value = range.protocol;
     app.$('rangeTransparent').checked = !!range.transparent;
@@ -85,13 +84,12 @@
     app.$('rangeRemark').value = range.remark || '';
     app.populateTagSelect(app.$('rangeTag'), range.tag);
     el.rangeInInterface.value = range.in_interface || '';
-    el.rangeInIP.value = range.in_ip || '';
     app.$('rangeStartPort').value = range.start_port;
     app.$('rangeEndPort').value = range.end_port;
     el.rangeOutInterface.value = range.out_interface || '';
     el.rangeOutSourceIP.value = range.out_source_ip || '';
     app.$('rangeOutIP').value = range.out_ip;
-    app.refreshRangeInterfaceSelectors();
+    app.refreshRangeInterfaceSelectors(range.in_ip);
     app.$('rangeOutStartPort').value = range.out_start_port || '';
     app.$('rangeProtocol').value = range.protocol;
     app.$('rangeTransparent').checked = !!range.transparent;
@@ -102,7 +100,10 @@
   app.exitRangeEditMode = function exitRangeEditMode() {
     app.setRangeFormAdd();
     app.el.rangeForm.reset();
-    app.refreshRangeInterfaceSelectors();
+    // A form reset leaves hidden inputs alone.
+    app.el.rangeInInterface.value = '';
+    app.el.rangeOutInterface.value = '';
+    app.refreshRangeInterfaceSelectors('0.0.0.0');
     app.updateRangeTransparentWarning();
   };
 
@@ -209,7 +210,6 @@
     filteredList = app.sortByState(filteredList, st, app.getRangeSortValue);
     const list = app.paginateList(st, filteredList).items;
 
-    app.clearNode(el.rangesBody);
     app.updateSortIndicators('rangesTable', st);
     app.renderFilterMeta('ranges', filteredList.length, st.data.length);
     app.renderPagination('ranges', filteredList.length);
@@ -221,6 +221,7 @@
         showAction: st.data.length === 0 && !app.hasActiveFilters(st),
         filtered: app.hasActiveFilters(st)
       });
+      app.renderRows('ranges', el.rangesBody, []);
       app.toggleTableVisibility('rangesTable', false);
       return;
     }
@@ -228,9 +229,9 @@
     app.hideEmptyState(el.noRanges);
     app.toggleTableVisibility('rangesTable', true);
 
-    const fragment = document.createDocumentFragment();
-    list.forEach((range) => {
+    const rows = list.map((range) => {
       const tr = document.createElement('tr');
+      tr.patchKey = range.id;
       const pending = app.isRowPending('range', range.id);
       const info = app.statusInfo(range.status, range.enabled);
       const engine = typeof app.getRuleEngineInfo === 'function'
@@ -242,7 +243,7 @@
           };
       const statusTitle = [
         app.t('common.status') + ': ' + info.text,
-        range.runtime_error ? app.t('workers.runtimeError') + ': ' + range.runtime_error : '',
+        range.runtime_error ? app.t('workers.runtimeError') + ': ' + app.translateRuntimeReason(range.runtime_error) : '',
         engine.title || ''
       ].filter(Boolean).join('\n');
       const outEndPort = range.out_start_port + (range.end_port - range.start_port);
@@ -298,15 +299,16 @@
         {
           className: 'btn-delete',
           text: app.t('common.delete'),
+          danger: true,
           dataset: { id: range.id, type: 'range' },
           disabled: pending
         }
       ], pending), 'cell-actions'));
 
-      fragment.appendChild(tr);
+      return tr;
     });
 
-    el.rangesBody.appendChild(fragment);
+    app.renderRows('ranges', el.rangesBody, rows);
 
     app.renderOverview();
   };
@@ -314,11 +316,13 @@
   app.loadRanges = async function loadRanges() {
     try {
       app.state.ranges.data = await app.apiCall('GET', '/api/ranges');
+      app.noteListLoad(app.el.noRanges);
       app.markDataFresh();
       app.renderRangesTable();
       if (typeof app.renderRangeStatsTable === 'function') app.renderRangeStatsTable();
     } catch (e) {
       if (e.message !== 'unauthorized') console.error('load ranges:', e);
+      if (app.noteListLoad(app.el.noRanges, e)) app.renderRangesTable();
     }
   };
 

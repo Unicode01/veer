@@ -14,6 +14,7 @@ use veer_gocompat::strings::to_lower;
 use veer_store::RuleStore;
 
 use crate::config::{go_trim_space, normalize_plugins_dir};
+use crate::edition;
 use crate::kernel_runtime::{KERNEL_ENGINE_TC, KERNEL_ENGINE_XDP};
 use crate::model::{
     Config, LoadedPlugin, PluginCatalog, PluginHook, PluginManifest, PluginNetfilterPipelineCapabilities, PluginObject,
@@ -203,7 +204,9 @@ pub fn load_plugin_catalog(cfg: Option<&Config>) -> PluginCatalog {
         plugins: vec![builtin_veer_plugin()].into(),
         ..Default::default()
     };
-    if !external_enabled {
+    // Without a plugin host only the daemon's copy of the linked plugins is
+    // read, never a directory of the user's.
+    if !external_enabled || !(edition::PLUGIN_HOST || crate::plugin_hot_reload::is_plugin_catalog_snapshot(&plugins_dir)) {
         return catalog;
     }
     let mut seen: BTreeSet<String> = [BUILTIN_PLUGIN_ID.to_string(), BUILTIN_PLUGIN_PIPELINE_ID.to_string()].into_iter().collect();
@@ -317,13 +320,14 @@ pub fn plugin_runtime_capabilities(cfg: Option<&Config>) -> PluginRuntimeCapabil
         available_features: GoSlice::appended(availability.available),
         feature_status: GoMap::from(availability.status),
         core_priority: PLUGIN_PIPELINE_CORE_PRIORITY,
-        manifest_discovery: true,
+        manifest_discovery: edition::PLUGIN_HOST,
         object_validation: true,
         protected_assets: true,
         minimum_sandbox_level: cfg.map(|cfg| cfg.plugin_minimum_sandbox_level()).unwrap_or_else(|| PLUGIN_SANDBOX_LEVEL_FULL.to_string()),
         require_signed_packages: cfg.map(|cfg| cfg.plugins_require_signed_packages()).unwrap_or(true),
-        remote_install_enabled: cfg.is_some_and(|cfg| cfg.plugin_remote_install_enabled()),
-        exec_enabled: cfg.is_some_and(|cfg| cfg.plugin_exec_enabled()),
+        // Kept for clients: nothing installs plugins over the network.
+        remote_install_enabled: false,
+        exec_enabled: cfg.is_some(),
         stability_levels: strings(&[PLUGIN_STABILITY_LAB, PLUGIN_STABILITY_PREVIEW, PLUGIN_STABILITY_STABLE, PLUGIN_STABILITY_DEPRECATED]),
         external_dataplane_attach,
         external_dataplane_engines: strings(&[KERNEL_ENGINE_TC, KERNEL_ENGINE_XDP, PLUGIN_ENGINE_NETFILTER]),

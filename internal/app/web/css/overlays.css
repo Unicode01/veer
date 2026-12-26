@@ -36,17 +36,19 @@
 .popover[role='tooltip']:not(.is-pinned) { pointer-events: none; }
 .popover.is-wide { width: min(440px, calc(100vw - 24px)); max-width: min(440px, calc(100vw - 24px)); }
 
-.popover-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+.popover-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
 .popover-header:last-child { padding-bottom: 0; border-bottom: 0; }
 .popover-heading { display: grid; gap: 2px; min-width: 0; }
 .popover-title { color: var(--ink); font-size: var(--fs-md); font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
 .popover-meta { color: var(--ink-2); font-size: var(--fs-xs); line-height: 1.5; }
 .popover-meta.mono { font-family: var(--font-mono); }
-.popover-header-actions { display: flex; flex: none; align-items: center; gap: 4px; margin: -4px -8px -4px 0; }
+/* The controls are taller than a title without a second line: they must not make the header grow. */
+.popover-header-actions { display: flex; flex: none; align-items: center; gap: 4px; margin: -5px -8px -5px 0; }
 .popover-header-actions .badge { display: inline-flex; align-items: center; gap: 6px; min-height: 0; margin-right: 6px; padding: 0; border: 0; background: transparent; font-size: var(--fs-sm); font-weight: 500; white-space: nowrap; }
 .popover-header-actions .badge::before { content: ''; width: 6px; height: 6px; flex: none; border-radius: var(--r-pill); background: currentColor; }
+.popover-header-actions .plugin-stability-badge { margin-right: 6px; }
 .popover-header-actions .plugin-stability-badge.is-stable { display: none; }
-.popover-figure { color: var(--ink); font-size: var(--fs-md); font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; padding: 4px 8px 0 0; }
+.popover-figure { color: var(--ink); font-size: var(--fs-md); font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; padding-right: 8px; }
 
 /* Ghost icon button: closes a popover, dismisses a note. */
 .popover-close {
@@ -130,6 +132,9 @@ details[open] > summary.popover-section-title::before { transform: rotate(45deg)
 .popover-rows dd.is-warn { color: var(--warn); }
 .popover-hint { color: var(--ink-2); font-family: var(--font-ui); font-size: var(--fs-xs); line-height: 1.45; }
 .popover-muted { color: var(--ink-3); }
+/* What a "?" says: a line or two, and a box no larger than that. */
+.popover:has(> .popover-tip) { min-width: 0; max-width: min(320px, calc(100vw - 24px)); padding: 8px 12px; }
+.popover-tip { margin: 0; color: var(--ink); line-height: 1.6; text-wrap: pretty; }
 .popover-empty { margin: 12px 0 0; color: var(--ink-2); }
 
 /* State: dot + word, never colour alone (DESIGN §5.3). */
@@ -141,9 +146,9 @@ details[open] > summary.popover-section-title::before { transform: rotate(45deg)
 .popover-state.is-unknown { color: var(--ink-2); }
 .popover-state.is-unknown::before { background: var(--off); }
 
-/* Device names and other short identifiers wrap as small mono tags. */
+/* Device names and other identifiers wrap as small mono tags; one longer than its line breaks inside. */
 .popover-chips { display: flex; flex-wrap: wrap; gap: 4px; }
-.popover-chip { padding: 0 6px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2); color: var(--ink); font-size: var(--fs-xs); line-height: 18px; white-space: nowrap; }
+.popover-chip { padding: 0 6px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2); color: var(--ink); font-size: var(--fs-xs); line-height: 18px; max-width: 100%; overflow-wrap: anywhere; }
 
 /* Alert list inside a popover (warnings, failed requests): a tone mark beside each message. */
 .popover-list { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
@@ -165,7 +170,7 @@ details[open] > summary.popover-section-title::before { transform: rotate(45deg)
 }
 
 /* Floating menus: row actions, theme and multi-select share the same item rhythm.
-   Items stay neutral; only destructive ones turn red. */
+   Items stay neutral; only what deletes or cuts something off turns red. */
 .action-dropdown-menu, .theme-menu, .multi-select-menu {
     padding: 4px;
     border: 1px solid var(--line-strong);
@@ -196,9 +201,8 @@ details[open] > summary.popover-section-title::before { transform: rotate(45deg)
 .action-dropdown-menu button:hover, .action-dropdown-menu button:focus-visible,
 .theme-menu button:hover, .theme-menu button:focus-visible { background: var(--accent-soft); color: var(--ink); outline-offset: -2px; }
 .action-dropdown-menu button:disabled { cursor: not-allowed; opacity: .45; background: transparent; }
-.action-dropdown-menu :is(.btn-delete, .btn-delete-site, .btn-delete-range, .btn-delete-egress-nat, .btn-delete-ipv6-assignment, .btn-delete-managed-network, .btn-delete-managed-network-reservation, .btn-device-remove),
-.patchbay .action-dropdown-menu :is(.btn-delete, .btn-delete-site, .btn-delete-range, .btn-delete-egress-nat, .btn-delete-ipv6-assignment, .btn-delete-managed-network, .btn-delete-managed-network-reservation, .btn-device-remove) { color: var(--danger); }
-.action-dropdown-menu :is(.btn-delete, .btn-delete-site, .btn-delete-range, .btn-delete-egress-nat, .btn-delete-ipv6-assignment, .btn-delete-managed-network, .btn-delete-managed-network-reservation, .btn-device-remove):hover { background: var(--danger-bg); color: var(--danger); }
+.action-dropdown-menu button.is-danger { color: var(--danger); }
+.action-dropdown-menu button.is-danger:is(:hover, :focus-visible) { background: var(--danger-bg); color: var(--danger); }
 .theme-menu button { color: var(--ink-2); }
 .theme-menu button[aria-checked='true'] { color: var(--ink); font-weight: 500; }
 

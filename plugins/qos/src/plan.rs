@@ -9,17 +9,6 @@ use veer_plugin::{json, Value};
 
 use crate::config::{AckFilter, Compensation, Line, Link, Settings};
 
-/// Added to the overhead of an upload shaper on a line whose PPPoE
-/// header Veer's dataplane writes itself (WAN Core driver `pppoe`).
-///
-/// Measured (DESIGN.md 3.7): on the physical interface the network header
-/// of these frames is the PPPoE header (`tc -s qdisc`: "average network
-/// hdr offset: 14", largest network layer size 1500 at an MTU of 1492), so
-/// the 8 bytes of it are already in the length cake measures, and the
-/// line types, which count from the IP packet, are 8 too many. With 0 a
-/// 19 Mbit/s setting passed 18.9 Mbit/s (19000 * 1538 / 1546).
-pub const PPPOE_UPLOAD_OVERHEAD_ADJUST: i64 = -8;
-
 /// The upload's ACK filter goes on (`auto`) when the download is at least
 /// this many times the upload.
 pub const ACK_FILTER_RATIO: u64 = 10;
@@ -107,6 +96,100 @@ pub struct Plan {
     pub watched: BTreeSet<String>,
 }
 
+/// A link as `net.link.list` shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Port {
+    pub name: String,
+    pub ifindex: i64,
+    pub kind: String,
+    pub parent: String,
+    pub master: String,
+}
+
+/// One row of the status's `interfaces` for the device limits: a line's
+/// interface or a LAN's bridge, and the ports fq goes on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pacer {
+    pub interface: String,
+    pub line: String,
+    pub lan: String,
+    pub ports: Vec<String>,
+    pub state: &'static str,
+    pub message: String,
+}
+
+impl Pacer {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "interface": self.interface, "role": "pace", "line": self.line, "lan": self.lan, "ports": self.ports,
+            "state": self.state, "message": self.message,
+        })
+    }
+}
+
+/// The fq a device limit needs. The kernel's defaults, but for the flows of
+/// forwarded packets: they are told apart by 16 bits of their hash instead
+/// of 10, since a packet that shares a flow with one that waits waits too;
+/// and one connection may have the 50 ms of a fast limit queued.
+pub fn fq_options() -> Value {
+    json!({"limit": 10_000, "flow_limit": 1_000, "orphan_mask": 65_535})
+}
+
+/// The port that queues what `name` sends: a VLAN's frames wait at its
+/// parent.
+fn queueing_port(name: &str, ports: &[Port]) -> String {
+    let mut name = name;
+    for _ in 0..4 {
+        match ports.iter().find(|port| port.name == name) {
+            Some(port) if port.kind == "vlan" && !port.parent.is_empty() => name = &port.parent,
+            _ => break,
+        }
+    }
+    name.to_string()
+}
+
+/// Where the device limits' packets leave: the interfaces of the usable
+/// lines (name and interface) and the ports of the LAN bridges. An interface
+/// with an upload shaper (`shaped`) keeps it: cake does not hold packets
+/// for later, so the limit goes on dropping there.
+pub fn pacers(lines: &[(String, String)], lans: &[Lan], ports: &[Port], shaped: &BTreeSet<String>) -> Vec<Pacer> {
+    let mut out: Vec<Pacer> = Vec::new();
+    let exists = |name: &str| ports.iter().any(|port| port.name == name);
+    for (line, interface) in lines {
+        if out.iter().any(|row| row.interface == *interface) {
+            continue;
+        }
+        let port = queueing_port(interface, ports);
+        let (state, message) = if !exists(&port) {
+            ("waiting", format!("interface {port} does not exist"))
+        } else if shaped.contains(&port) {
+            ("shaped", "the upload shaper is here: device limits drop".to_string())
+        } else {
+            ("active", String::new())
+        };
+        out.push(Pacer { interface: interface.clone(), line: line.clone(), lan: String::new(), ports: vec![port], state, message });
+    }
+    for lan in lans {
+        if out.iter().any(|row| row.interface == lan.bridge) {
+            continue;
+        }
+        let mut members: Vec<String> = ports.iter().filter(|port| port.master == lan.bridge).map(|port| queueing_port(&port.name, ports)).collect();
+        members.sort();
+        members.dedup();
+        let (state, message) = if !exists(&lan.bridge) {
+            ("waiting", format!("bridge {} does not exist", lan.bridge))
+        } else if members.is_empty() {
+            ("waiting", format!("bridge {} has no ports", lan.bridge))
+        } else if members.iter().any(|port| shaped.contains(port)) {
+            ("shaped", "a port has an upload shaper: device limits drop".to_string())
+        } else {
+            ("active", String::new())
+        };
+        out.push(Pacer { interface: lan.bridge.clone(), line: String::new(), lan: lan.id.clone(), ports: members, state, message });
+    }
+    out
+}
+
 /// The line type a line resolves to.
 pub fn resolve_link(line: &Line, view: &LineView) -> Link {
     match line.link {
@@ -116,12 +199,26 @@ pub fn resolve_link(line: &Line, view: &LineView) -> Link {
     }
 }
 
+/// What the host says that the plan depends on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostView {
+    /// The configured core engine order has the XDP engine.
+    pub xdp: bool,
+    /// Whether an uplink's cake can tell the LAN devices behind Veer's NAT
+    /// apart (the option `veer_nat`). None: the host does not know the
+    /// option. Some(false): it does, but the kernel did not take it.
+    pub veer_nat: Option<bool>,
+}
+
 /// The full option set of a cake shaper, every option `net.qdisc.list`
 /// reports, so the result compares with what it lists and replaces the
-/// whole state. `compensation` None is raw.
-pub fn cake_options(bandwidth_kbps: u64, diffserv: &str, flow_mode: &str, ingress: bool, ack_filter: bool, compensation: Option<Compensation>) -> Value {
+/// whole state. `compensation` None is raw; `veer_nat` None leaves the
+/// option out (see [`HostView`]).
+pub fn cake_options(
+    bandwidth_kbps: u64, diffserv: &str, flow_mode: &str, veer_nat: Option<bool>, ingress: bool, ack_filter: bool, compensation: Option<Compensation>,
+) -> Value {
     let (overhead, mpu, link_layer) = compensation.map(|c| (c.overhead.clamp(-64, 256), c.mpu, c.link_layer)).unwrap_or((0, 0, "none"));
-    json!({
+    let mut options = json!({
         "bandwidth_bps": bandwidth_kbps * 1000,
         "diffserv": diffserv,
         "flow_mode": flow_mode,
@@ -138,7 +235,11 @@ pub fn cake_options(bandwidth_kbps: u64, diffserv: &str, flow_mode: &str, ingres
         "split_gso": true,
         "autorate_ingress": false,
         "fwmark": 0,
-    })
+    });
+    if let Some(veer_nat) = veer_nat {
+        options["veer_nat"] = json!(veer_nat);
+    }
+    options
 }
 
 /// Whether the options a list item reports are the ones wanted.
@@ -172,11 +273,10 @@ pub fn lan_bandwidths(lans: &[Lan], shares: &BTreeMap<String, u64>, total: u64) 
         .collect()
 }
 
-/// The plan. `present` are the interfaces that exist; `xdp` says the
-/// configured core engine order has the XDP engine.
-pub fn build(settings: &Settings, views: &[LineView], lans: &[Lan], present: &BTreeSet<String>, xdp: bool) -> Plan {
+/// The plan. `present` are the interfaces that exist.
+pub fn build(settings: &Settings, views: &[LineView], lans: &[Lan], present: &BTreeSet<String>, host: HostView) -> Plan {
     let mut plan = Plan::default();
-    if xdp {
+    if host.xdp {
         plan.warnings.push(Warning {
             code: "xdp_engine",
             message: "the XDP forwarding engine is in kernel_engine_order: traffic it forwards bypasses the qdiscs and is not shaped".into(),
@@ -220,6 +320,10 @@ pub fn build(settings: &Settings, views: &[LineView], lans: &[Lan], present: &BT
             None => groups.push((view.interface.clone(), vec![index])),
         }
     }
+    // After the NAT every IPv4 packet has the line's address. With veer_nat
+    // cake still knows the devices: fair between them, then between each
+    // one's flows. Without it only flows can be told apart.
+    let upload_flow_mode = if host.veer_nat == Some(true) { "dual-srchost" } else { "triple-isolate" };
     for (interface, members) in groups {
         let first = &settings.lines[members[0]];
         let view = &views[members[0]];
@@ -231,15 +335,14 @@ pub fn build(settings: &Settings, views: &[LineView], lans: &[Lan], present: &BT
             AckFilter::Off => false,
             AckFilter::Auto => download > 0 && download >= upload * ACK_FILTER_RATIO,
         };
-        let mut compensation = first.compensation(link);
-        if let Some(c) = compensation.as_mut().filter(|_| view.driver == "pppoe") {
-            c.overhead += PPPOE_UPLOAD_OVERHEAD_ADJUST;
-        }
+        // Counted from the IP packet, on a PPPoE line too: there the network
+        // header of a frame is the one of the packet inside (DESIGN.md 3.2).
+        let compensation = first.compensation(link);
         let names: Vec<String> = members.iter().map(|&index| settings.lines[index].name().to_string()).collect();
         let message = if names.len() > 1 { format!("shared by lines {}", names.join(", ")) } else { String::new() };
         plan.shapers.push(Shaper {
             interface: interface.clone(),
-            options: cake_options(upload, "diffserv3", "triple-isolate", false, ack, compensation),
+            options: cake_options(upload, "diffserv3", upload_flow_mode, host.veer_nat, false, ack, compensation),
             entry: plan.entries.len(),
         });
         plan.entries.push(Entry { interface, role: "upload", lines: names, lan: String::new(), state: "active", bandwidth_kbps: upload, link: link.as_str(), message });
@@ -310,7 +413,7 @@ pub fn build(settings: &Settings, views: &[LineView], lans: &[Lan], present: &BT
             entry.state = "active";
             plan.shapers.push(Shaper {
                 interface: lan.bridge.clone(),
-                options: cake_options(bandwidth, "besteffort", "dual-dsthost", true, false, compensation),
+                options: cake_options(bandwidth, "besteffort", "dual-dsthost", host.veer_nat.map(|_| false), true, false, compensation),
                 entry: plan.entries.len(),
             });
         }

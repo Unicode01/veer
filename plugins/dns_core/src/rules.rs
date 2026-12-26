@@ -8,12 +8,12 @@
 //! pass; a lookup is one binary search per suffix. The hash is fixed (FNV-1a
 //! with a final mix), so a table can be stored as it is and read back.
 //!
-//! Lists come in as text, chunk by chunk ([`LineParser`]): hosts files,
-//! plain domain lists, AdBlock-style `||name^` lines and dnsmasq
-//! `address=/name/…` lines. The text is never kept.
+//! How subscribed lists become entries is in `formats`.
 //! Design: docs/plugins/dns_core/DESIGN.md §10.
 
 use std::sync::Arc;
+
+use crate::clients::{ClientSet, View};
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -24,8 +24,6 @@ const MAX_LABELS: usize = 128;
 /// The longest name in text form, without the trailing dot.
 pub const MAX_NAME_TEXT: usize = 253;
 const MAX_LABEL: usize = 63;
-/// A longer line is skipped without being kept.
-pub const MAX_LINE: usize = 4096;
 
 /// The hash state after one more label, to the left of those before it.
 fn add_label(mut state: u64, label: &[u8]) -> u64 {
@@ -116,6 +114,11 @@ pub fn name_entry(text: &[u8], suffix: bool) -> Option<u64> {
     Some(entry(state, suffix))
 }
 
+/// The entry for the name of `entry` alone.
+pub fn exact(entry: u64) -> u64 {
+    entry & !SUFFIX
+}
+
 /// One entry of the `domains` field of a rule set: `example.com` (the name
 /// and everything under it; `*.example.com` and `.example.com` say the
 /// same) or `=host.example.com` (that name only).
@@ -128,7 +131,8 @@ pub fn domain_entry(text: &str) -> Option<u64> {
     name_entry(suffix.as_bytes(), true)
 }
 
-/// A sorted array of entries without repeats.
+/// A sorted array of entries without repeats, and without the name alone
+/// where its suffix entry covers it.
 #[derive(Clone, Debug, Default)]
 pub struct Table {
     entries: Vec<u64>,
@@ -154,7 +158,14 @@ fn digest(entries: &[u64]) -> u64 {
 impl Table {
     pub fn from_unsorted(mut entries: Vec<u64>) -> Table {
         entries.sort_unstable();
-        entries.dedup();
+        // The two entries of a name are neighbours, the suffix entry last.
+        entries.dedup_by(|next, kept| {
+            let same = exact(*next) == exact(*kept);
+            if same {
+                *kept |= *next;
+            }
+            same
+        });
         entries.shrink_to_fit();
         Table { digest: digest(&entries), entries }
     }
@@ -245,9 +256,23 @@ pub struct RuleSet {
     pub inline: Table,
     /// The entries of its subscription, once fetched.
     pub list: Option<Arc<ListTable>>,
+    /// The clients it is limited to; None is for everyone.
+    pub clients: Option<ClientSet>,
+    /// It names no domains and has no list, so it is for every name of its
+    /// clients.
+    pub any: bool,
 }
 
 impl RuleSet {
+    /// Whether it says something about `name`: how many labels of it an
+    /// entry matches, 0 for one that is for every name.
+    fn applies(&self, name: Option<&Suffixes>) -> Option<usize> {
+        match name.map_or(0, |name| self.matches(name)) {
+            0 => self.any.then_some(0),
+            labels => Some(labels),
+        }
+    }
+
     pub fn matches(&self, name: &Suffixes) -> usize {
         let listed = self.list.as_ref().map_or(0, |list| list.longest(name));
         self.inline.longest(name).max(listed)
@@ -286,13 +311,14 @@ impl Rules {
     }
 
     /// Allow beats block; among `forward` sets the longest matching suffix
-    /// wins, and of two as long the one with the smaller key.
-    pub fn decide(&self, name: &[u8]) -> Decision {
+    /// wins, of two as long the one limited to clients, then the one with
+    /// the smaller key. A limited set counts only for clients whose `view`
+    /// has it.
+    pub fn decide(&self, name: &[u8], view: View) -> Decision {
         let mut decision = Decision { block: None, allow: None, forward: None };
-        let Some(suffixes) = Suffixes::of_wire(name) else {
-            return decision;
-        };
-        let matching = |action: Action| self.sets.iter().position(|set| set.action == action && set.matches(&suffixes) > 0);
+        let suffixes = Suffixes::of_wire(name);
+        let sets = |action: Action| self.sets.iter().enumerate().filter(move |(place, set)| set.action == action && (set.clients.is_none() || view.has(*place)));
+        let matching = |action: Action| sets(action).find(|(_, set)| set.applies(suffixes.as_ref()).is_some()).map(|(place, _)| place);
         if let Some(block) = matching(Action::Block) {
             match matching(Action::Allow) {
                 Some(allow) => decision.allow = Some(allow),
@@ -302,215 +328,15 @@ impl Rules {
                 }
             }
         }
-        let mut longest = 0;
-        for (index, set) in self.sets.iter().enumerate().filter(|(_, set)| set.action == Action::Forward) {
-            let labels = set.matches(&suffixes);
-            if labels > longest {
-                longest = labels;
-                decision.forward = Some(index);
+        let mut best = None;
+        for (place, set) in sets(Action::Forward) {
+            let rank = set.applies(suffixes.as_ref()).map(|labels| (labels, set.clients.is_some()));
+            if rank > best {
+                best = rank;
+                decision.forward = Some(place);
             }
         }
         decision
-    }
-}
-
-/// How a line of a list was read.
-#[derive(Debug, PartialEq, Eq)]
-enum Line {
-    /// Blank or a comment.
-    Nothing,
-    Entries,
-    Skipped,
-}
-
-/// Names a hosts file lists for the machine itself.
-const HOSTS_OWN_NAMES: [&[u8]; 11] = [
-    b"localhost",
-    b"localhost.localdomain",
-    b"local",
-    b"broadcasthost",
-    b"ip6-localhost",
-    b"ip6-loopback",
-    b"ip6-localnet",
-    b"ip6-mcastprefix",
-    b"ip6-allnodes",
-    b"ip6-allrouters",
-    b"ip6-allhosts",
-];
-
-/// Reads a list fed in chunks of any size. A line cut by the end of a chunk
-/// waits for the rest; a line longer than [`MAX_LINE`] is skipped without
-/// being kept.
-#[derive(Default)]
-pub struct LineParser {
-    pub entries: Vec<u64>,
-    pub exceptions: Vec<u64>,
-    /// Lines that are neither blank, a comment nor understood.
-    pub skipped: u64,
-    carry: Vec<u8>,
-    /// Inside a line that is too long, until its end.
-    discarding: bool,
-    started: bool,
-}
-
-impl LineParser {
-    pub fn feed(&mut self, mut chunk: &[u8]) {
-        if !self.started && !chunk.is_empty() {
-            self.started = true;
-            chunk = chunk.strip_prefix(b"\xef\xbb\xbf").unwrap_or(chunk);
-        }
-        while !chunk.is_empty() {
-            let (line, rest, ended) = match chunk.iter().position(|&byte| byte == b'\n') {
-                Some(at) => (&chunk[..at], &chunk[at + 1..], true),
-                None => (chunk, &chunk[chunk.len()..], false),
-            };
-            chunk = rest;
-            if self.discarding {
-                self.discarding = !ended;
-                continue;
-            }
-            if self.carry.len() + line.len() > MAX_LINE {
-                self.carry.clear();
-                self.skipped += 1;
-                self.discarding = !ended;
-                continue;
-            }
-            if !ended {
-                self.carry.extend_from_slice(line);
-                break;
-            }
-            if self.carry.is_empty() {
-                self.line(line);
-            } else {
-                let mut whole = std::mem::take(&mut self.carry);
-                whole.extend_from_slice(line);
-                self.line(&whole);
-                whole.clear();
-                self.carry = whole;
-            }
-        }
-    }
-
-    /// The end of the list: a last line without a newline counts.
-    pub fn finish(&mut self) {
-        if !self.discarding && !self.carry.is_empty() {
-            let last = std::mem::take(&mut self.carry);
-            self.line(&last);
-        }
-        self.carry = Vec::new();
-        self.discarding = false;
-    }
-
-    /// Entries and exceptions read so far, repeats included.
-    pub fn count(&self) -> usize {
-        self.entries.len() + self.exceptions.len()
-    }
-
-    fn line(&mut self, line: &[u8]) {
-        if self.read_line(line) == Line::Skipped {
-            self.skipped += 1;
-        }
-    }
-
-    fn read_line(&mut self, line: &[u8]) -> Line {
-        let line = line.trim_ascii();
-        if line.is_empty() || line[0] == b'#' || line[0] == b'!' || line[0] == b'[' {
-            return Line::Nothing;
-        }
-        // A comment after the content: ` # …`.
-        let line = match line.windows(2).position(|pair| pair[0].is_ascii_whitespace() && pair[1] == b'#') {
-            Some(at) => line[..at].trim_ascii(),
-            None => line,
-        };
-        if let Some(rule) = line.strip_prefix(b"@@||") {
-            return self.adblock(rule, true);
-        }
-        if let Some(rule) = line.strip_prefix(b"||") {
-            return self.adblock(rule, false);
-        }
-        for prefix in [&b"address="[..], b"server=", b"local="] {
-            if let Some(rest) = line.strip_prefix(prefix) {
-                return self.dnsmasq(rest);
-            }
-        }
-        let mut words = line.split(|byte| byte.is_ascii_whitespace()).filter(|word| !word.is_empty());
-        let Some(first) = words.next() else {
-            return Line::Nothing;
-        };
-        if matches!(first, b"0.0.0.0" | b"127.0.0.1" | b"::" | b"::1") {
-            return self.hosts(words);
-        }
-        if words.next().is_some() {
-            return Line::Skipped;
-        }
-        let name = first.strip_prefix(b"*.").or_else(|| first.strip_prefix(b".")).unwrap_or(first);
-        match name_entry(name, true) {
-            Some(entry) => {
-                self.entries.push(entry);
-                Line::Entries
-            }
-            None => Line::Skipped,
-        }
-    }
-
-    /// `||name^` and `||name^$important`: the name and everything under it.
-    fn adblock(&mut self, rule: &[u8], exception: bool) -> Line {
-        let name = match rule.strip_suffix(b"^$important").or_else(|| rule.strip_suffix(b"^")) {
-            Some(name) => name,
-            None => return Line::Skipped,
-        };
-        match name_entry(name, true) {
-            Some(entry) => {
-                if exception {
-                    self.exceptions.push(entry);
-                } else {
-                    self.entries.push(entry);
-                }
-                Line::Entries
-            }
-            None => Line::Skipped,
-        }
-    }
-
-    /// `/a.com/b.com/target`: every name between the slashes.
-    fn dnsmasq(&mut self, rest: &[u8]) -> Line {
-        let Some(rest) = rest.strip_prefix(b"/") else {
-            return Line::Skipped;
-        };
-        let Some(end) = rest.iter().rposition(|&byte| byte == b'/') else {
-            return Line::Skipped;
-        };
-        let mut found = Vec::new();
-        for name in rest[..end].split(|&byte| byte == b'/') {
-            match name_entry(name, true) {
-                Some(entry) => found.push(entry),
-                None => return Line::Skipped,
-            }
-        }
-        if found.is_empty() {
-            return Line::Skipped;
-        }
-        self.entries.extend(found);
-        Line::Entries
-    }
-
-    /// The names after a hosts file's address, each one alone.
-    fn hosts<'a>(&mut self, names: impl Iterator<Item = &'a [u8]>) -> Line {
-        let mut line = Line::Nothing;
-        for name in names {
-            if HOSTS_OWN_NAMES.iter().any(|own| own.eq_ignore_ascii_case(name)) || name == b"0.0.0.0" {
-                continue;
-            }
-            match name_entry(name, false) {
-                Some(entry) => {
-                    self.entries.push(entry);
-                    line = Line::Entries;
-                }
-                None if line == Line::Nothing => line = Line::Skipped,
-                None => {}
-            }
-        }
-        line
     }
 }
 
@@ -592,7 +418,7 @@ mod tests {
     }
 
     fn set(key: &str, action: Action, group: usize, domains: &[&str]) -> RuleSet {
-        RuleSet { key: key.into(), action, group, inline: table(domains), list: None }
+        RuleSet { key: key.into(), action, group, inline: table(domains), list: None, clients: None, any: false }
     }
 
     #[test]
@@ -679,6 +505,10 @@ mod tests {
         assert!(Table::from_sorted(vec![3, 2]).is_none());
         assert_eq!(Table::from_sorted(t.entries().to_vec()).unwrap(), t);
         assert_ne!(Table::from_unsorted(vec![4, 6]), Table::from_unsorted(vec![4, 8]));
+        // A name written both ways is kept once, with what is under it.
+        let both = table(&["=a.example", "a.example", "=a.example", "=b.example", "a.example"]);
+        assert_eq!(both, table(&["a.example", "=b.example"]));
+        assert_eq!(both.longest(&suffixes("x.a.example")), 2);
     }
 
     #[test]
@@ -692,7 +522,7 @@ mod tests {
         ]);
         let keys: Vec<&str> = rules.sets.iter().map(|set| set.key.as_str()).collect();
         assert_eq!(keys, ["a-corp", "ads", "b-corp", "cn", "ok"]);
-        let decide = |name: &str| rules.decide(&name_from_text(name).unwrap());
+        let decide = |name: &str| rules.decide(&name_from_text(name).unwrap(), View::default());
         assert_eq!(decide("x.ads.example"), Decision { block: Some(1), allow: None, forward: None });
         assert_eq!(decide("tracker.example").block, Some(1));
         let lifted = decide("good.ads.example");
@@ -701,111 +531,50 @@ mod tests {
         assert_eq!(decide("www.baidu.cn").forward, Some(3));
         assert_eq!(decide("mail.corp.cn").forward, Some(0), "same length: the smaller key");
         assert_eq!(decide("example.org"), Decision { block: None, allow: None, forward: None });
-        assert_eq!(rules.decide(&[0]), Decision { block: None, allow: None, forward: None });
+        assert_eq!(rules.decide(&[0], View::default()), Decision { block: None, allow: None, forward: None });
+    }
+
+    #[test]
+    fn a_rule_set_limited_to_clients_counts_for_them_alone() {
+        let limited = |set: RuleSet| RuleSet { any: set.inline.is_empty(), clients: Some(ClientSet::default()), ..set };
+        let rules = Rules::new(vec![
+            set("a-cn", Action::Forward, 1, &["cn"]),
+            set("b-ads", Action::Block, 0, &["ads.example"]),
+            limited(set("c-tv", Action::Allow, 0, &[])),
+            limited(set("d-kids", Action::Block, 0, &["games.example"])),
+            limited(set("e-cn", Action::Forward, 2, &["cn"])),
+            limited(set("f-all", Action::Forward, 3, &[])),
+            limited(set("g-all", Action::Forward, 4, &[])),
+        ]);
+        let decide = |name: &str, sets: &[usize]| {
+            let decision = rules.decide(&name_from_text(name).unwrap(), View { sets: sets.iter().map(|set| 1 << set).sum(), group: 0 });
+            (decision.block, decision.allow, decision.forward)
+        };
+        assert_eq!(decide("games.example", &[]), (None, None, None));
+        assert_eq!(decide("games.example", &[3]), (Some(3), None, None));
+        assert_eq!(decide("ads.example", &[3]), (Some(1), None, None));
+        assert_eq!(decide("ads.example", &[2]), (None, Some(2), None), "without domains it is for every name");
+        assert_eq!(decide("www.cn", &[]), (None, None, Some(0)));
+        assert_eq!(decide("www.cn", &[4]), (None, None, Some(4)), "of two as long the limited one");
+        assert_eq!(decide("www.cn", &[5]), (None, None, Some(0)), "one for every name matches the least");
+        assert_eq!(decide("www.org", &[6, 5]), (None, None, Some(5)), "then the smaller key");
+        assert_eq!(rules.decide(&[0], View { sets: 1 << 5, group: 0 }).forward, Some(5), "every name: the root, too");
     }
 
     #[test]
     fn a_lists_exceptions_count_for_that_list_only() {
-        let mut parser = LineParser::default();
-        parser.feed(b"||ads.example^\n@@||cdn.ads.example^\n");
-        parser.finish();
-        let list = ListTable { entries: Table::from_unsorted(parser.entries), exceptions: Table::from_unsorted(parser.exceptions) };
+        let list = ListTable { entries: table(&["ads.example"]), exceptions: table(&["cdn.ads.example"]) };
         assert_eq!(list.longest(&suffixes("x.ads.example")), 2);
         assert_eq!(list.longest(&suffixes("cdn.ads.example")), 0);
         assert_eq!(list.longest(&suffixes("img.cdn.ads.example")), 0);
         let blocked = RuleSet { list: Some(Arc::new(list)), ..set("list", Action::Block, 0, &[]) };
         let other = set("mine", Action::Block, 0, &["=cdn.ads.example"]);
         let rules = Rules::new(vec![blocked.clone()]);
-        assert_eq!(rules.decide(&name_from_text("cdn.ads.example").unwrap()).block, None);
+        assert_eq!(rules.decide(&name_from_text("cdn.ads.example").unwrap(), View::default()).block, None);
         let rules = Rules::new(vec![blocked.clone(), other]);
-        assert_eq!(rules.decide(&name_from_text("cdn.ads.example").unwrap()).block, Some(1), "another rule set still blocks it");
+        assert_eq!(rules.decide(&name_from_text("cdn.ads.example").unwrap(), View::default()).block, Some(1), "another rule set still blocks it");
         let with_inline = RuleSet { inline: table(&["=cdn.ads.example"]), ..blocked };
         assert_eq!(with_inline.matches(&suffixes("cdn.ads.example")), 3, "the record's own domains are not the list's");
-    }
-
-    fn parse(text: &str) -> LineParser {
-        let mut parser = LineParser::default();
-        parser.feed(text.as_bytes());
-        parser.finish();
-        parser
-    }
-
-    fn sorted(entries: &[u64]) -> Vec<u64> {
-        Table::from_unsorted(entries.to_vec()).entries().to_vec()
-    }
-
-    #[test]
-    fn every_list_format_is_read() {
-        let parsed = parse(concat!(
-            "# comment\n",
-            "! adblock comment\n",
-            "[Adblock Plus 2.0]\n",
-            "\n",
-            "0.0.0.0 a.example b.example # trailing\n",
-            "127.0.0.1 localhost\n",
-            "::1 ip6-localhost c.example\n",
-            ":: d.example\r\n",
-            "e.example\n",
-            "*.f.example\n",
-            ".g.example\n",
-            "||h.example^\n",
-            "||i.example^$important\n",
-            "@@||j.example^\n",
-            "address=/k.example/l.example/0.0.0.0\n",
-            "server=/m.example/1.2.3.4\n",
-            "local=/n.example/\n",
-            "||o.example^$third-party\n",
-            "||p.example/path^\n",
-            "||*.q.example^\n",
-            "192.168.1.1 router.example\n",
-            "two words\n",
-            "ü.example\n",
-            "address=/#/0.0.0.0\n",
-            "r.example",
-        ));
-        let exact = ["a.example", "b.example", "c.example", "d.example"].map(|name| name_entry(name.as_bytes(), false).unwrap());
-        let suffix = ["e.example", "f.example", "g.example", "h.example", "i.example", "k.example", "l.example", "m.example", "n.example", "r.example"]
-            .map(|name| name_entry(name.as_bytes(), true).unwrap());
-        let mut expected: Vec<u64> = exact.to_vec();
-        expected.extend(suffix);
-        assert_eq!(sorted(&parsed.entries), sorted(&expected));
-        assert_eq!(parsed.exceptions, vec![name_entry(b"j.example", true).unwrap()]);
-        assert_eq!(parsed.skipped, 7, "o, p, q, the router line, two words, non-ASCII, address=/#/");
-    }
-
-    #[test]
-    fn a_line_cut_between_chunks_is_read_whole() {
-        let text = "0.0.0.0 first.example\n||second.example^\nthird.example\r\n";
-        let whole = parse(text);
-        for size in 1..text.len() {
-            let mut parser = LineParser::default();
-            for chunk in text.as_bytes().chunks(size) {
-                parser.feed(chunk);
-            }
-            parser.finish();
-            assert_eq!(parser.entries, whole.entries, "chunks of {size}");
-            assert_eq!(parser.skipped, 0);
-        }
-        assert_eq!(whole.entries.len(), 3);
-    }
-
-    #[test]
-    fn an_overlong_line_is_skipped_without_being_kept() {
-        let mut parser = LineParser::default();
-        parser.feed(b"a.example\n");
-        let long = vec![b'x'; MAX_LINE + 10];
-        for chunk in long.chunks(1000) {
-            parser.feed(chunk);
-            assert!(parser.carry.len() <= MAX_LINE);
-        }
-        parser.feed(b"yyy\nb.example\n");
-        parser.feed(&vec![b'z'; MAX_LINE + 1]);
-        parser.finish();
-        assert_eq!(parser.entries, vec![name_entry(b"a.example", true).unwrap(), name_entry(b"b.example", true).unwrap()]);
-        assert_eq!(parser.skipped, 2);
-        // A byte-order mark at the start is not part of the first name.
-        let bom = parse("\u{feff}a.example\n");
-        assert_eq!(bom.entries, vec![name_entry(b"a.example", true).unwrap()]);
     }
 
     #[test]

@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "firewall",
   "name": "Firewall",
-  "version": "1.2.5",
+  "version": "1.2.10",
   "kind": "pipeline",
   "stability": "stable",
   "description": "XDP source filter for ports, ICMP and IP protocols, with address sets, a security baseline and optional connection tracking, ahead of the Veer dataplane. Applied rule sets need confirmation or roll back by themselves.",
@@ -47,6 +47,7 @@
       "ebpf.load",
       "ebpf.map_read",
       "ebpf.map_write",
+      "event",
       "hook.attach",
       "kv",
       "net.admin",
@@ -210,6 +211,14 @@
               "schema_version": 1
             }
           ]
+        }
+      ],
+      "subscriptions": [
+        {
+          "id": "link_changes",
+          "topic": "net.link",
+          "handler": "onLinkEvent",
+          "queue_size": 64
         }
       ],
       "ring_subscriptions": [
@@ -673,7 +682,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "89ef3d7d111b34a90a9f4a6bec52af034c079ae06e67b1325b215491c4432c2e",
+        "sha256": "15eccbbbda7b5a50071426c0d91020518400d05096042d7c1c0e1ec52985458c",
         "page": "firewall",
         "page_title": "Firewall",
         "resources": [

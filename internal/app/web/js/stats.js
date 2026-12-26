@@ -30,14 +30,24 @@
   }
 
   function currentConnsCellNode(value) {
-    if (value == null) return app.emptyCellNode('stat-muted');
-    return app.createNode('span', {
-      className: value > 0 ? 'stat-pill active' : 'stat-pill',
-      text: String(value)
-    });
+    return value == null ? app.emptyCellNode('stat-muted') : String(value);
   }
 
-  function egressNATStatsIDCellContent(id) {
+  // A plugin's egress target: traffic steered to it counts for the target, not for the Egress NAT it matched.
+  function isEgressTargetStats(item) {
+    return Number(item.egress_id) > 0;
+  }
+
+  function egressNATStatsIDCellContent(item) {
+    if (isEgressTargetStats(item)) {
+      const title = app.t('stats.egressNATs.id.target.title', { plugin: item.plugin_id, id: item.egress_id });
+      return app.createNode('span', {
+        className: 'stat-muted',
+        text: item.plugin_id || String(item.egress_id),
+        title: item.remark ? title + ' · ' + item.remark : title
+      });
+    }
+    const id = item.egress_nat_id;
     const numericID = Number(id);
     if (!Number.isFinite(numericID) || numericID >= 0) {
       return String(id);
@@ -49,6 +59,9 @@
     });
   }
 
+  // Also tells whether somebody chose another page, size or order while an
+  // answer was on its way: their choice asked for itself, and the older answer
+  // would undo it.
   function buildStatsQuery(state) {
     const params = new URLSearchParams();
     params.set('page', String(state.page || 1));
@@ -58,6 +71,22 @@
       params.set('sort_asc', state.sortAsc === false ? 'false' : 'true');
     }
     return params.toString();
+  }
+
+  // Without the kernel's counters a busy entry has zeros too: no figure then,
+  // and the reason in the tip. What a proxy process forwards is always counted.
+  function trafficCell(value, format, kernel) {
+    const runtime = app.state.kernelRuntime && app.state.kernelRuntime.data;
+    if (Number(value) > 0 || !kernel || !runtime || runtime.traffic_stats !== false) return app.createCell(format(value));
+    const none = app.emptyCellNode('stat-muted');
+    none.title = app.t('patchbay.traffic.uncountedHint');
+    return app.createCell(none);
+  }
+  function trafficCells(stats, kernel) {
+    return [
+      trafficCell(stats.speed_in, app.formatSpeed, kernel), trafficCell(stats.speed_out, app.formatSpeed, kernel),
+      trafficCell(stats.bytes_in, app.formatBytes, kernel), trafficCell(stats.bytes_out, app.formatBytes, kernel)
+    ];
   }
 
   function findRuleConfig(ruleID) {
@@ -639,43 +668,46 @@
     if (kernelRuntimePanelLayer) kernelRuntimePanelLayer.hide();
   }
 
-  function bindKernelRuntimeTooltip(trigger, contentFactory) {
-    const show = (pinned) => {
+  // Handlers take their trigger from the event: after a redraw in place they
+  // serve the button that stayed on the page.
+  function bindKernelRuntimeTooltip(button, contentFactory) {
+    const show = (trigger, pinned) => {
       const layer = kernelTooltipLayer();
       if (layer) layer.show(trigger, contentFactory(), { pinned: pinned });
     };
-    const hideIfPreview = () => {
+    const hideIfPreview = (event) => {
       const layer = kernelRuntimeTooltipLayer;
-      if (layer && layer.isOpenFor(trigger) && !layer.pinned) layer.hide();
+      if (layer && layer.isOpenFor(event.currentTarget) && !layer.pinned) layer.hide();
     };
     const pinnedElsewhere = () => typeof app.floatingLayerPinned === 'function' && app.floatingLayerPinned();
-    trigger.addEventListener('mouseenter', () => {
+    button.onmouseenter = (event) => {
       if (pinnedElsewhere()) return;
-      show(false);
-    });
-    trigger.addEventListener('mouseleave', hideIfPreview);
-    trigger.addEventListener('focus', () => {
+      show(event.currentTarget, false);
+    };
+    button.onmouseleave = hideIfPreview;
+    button.onfocus = (event) => {
       const layer = kernelRuntimeTooltipLayer;
-      if ((layer && layer.isOpenFor(trigger)) || pinnedElsewhere()) return;
-      show(false);
-    });
-    trigger.addEventListener('blur', hideIfPreview);
-    trigger.addEventListener('click', (e) => {
+      if ((layer && layer.isOpenFor(event.currentTarget)) || pinnedElsewhere()) return;
+      show(event.currentTarget, false);
+    };
+    button.onblur = hideIfPreview;
+    button.onclick = (e) => {
       e.preventDefault();
       e.stopPropagation();
       const layer = kernelRuntimeTooltipLayer;
-      if (layer && layer.isOpenFor(trigger) && layer.pinned) {
+      if (layer && layer.isOpenFor(e.currentTarget) && layer.pinned) {
         layer.hide();
         return;
       }
-      show(true);
-    });
+      show(e.currentTarget, true);
+    };
   }
 
-  function bindKernelRuntimePanel(trigger, contentFactory, label) {
-    trigger.addEventListener('click', (e) => {
+  function bindKernelRuntimePanel(button, contentFactory, label) {
+    button.onclick = (e) => {
       e.preventDefault();
       e.stopPropagation();
+      const trigger = e.currentTarget;
       const layer = kernelPanelLayer();
       if (!layer) return;
       if (layer.isOpenFor(trigger)) {
@@ -683,7 +715,7 @@
         return;
       }
       layer.show(trigger, contentFactory(() => layer.hide({ restoreFocus: true })), { pinned: true, label: label });
-    });
+    };
   }
 
   app.bindFloatingDetailTooltip = function bindFloatingDetailTooltip(trigger, contentFactory) {
@@ -793,7 +825,8 @@
     return list;
   }
 
-  function kernelRuntimeSummaryCard(labelKey, value, subtext) {
+  // trigger, the card's detail button, goes into a foot that stays at the card's bottom right.
+  function kernelRuntimeSummaryCard(labelKey, value, subtext, trigger) {
     const card = app.createNode('article', { className: 'kernel-runtime-card' });
     card.appendChild(app.createNode('div', {
       className: 'kernel-runtime-label',
@@ -809,6 +842,7 @@
       app.appendNodeContent(subNode, subtext);
       card.appendChild(subNode);
     }
+    if (trigger) card.appendChild(app.createNode('div', { className: 'kernel-runtime-card-foot', children: [trigger] }));
     return card;
   }
 
@@ -1013,9 +1047,10 @@
         'aria-label': app.t('kernel.note.dismiss', { title: spec.title || spec.detail })
       }
     });
-    closeButton.addEventListener('click', async () => {
-      if (closeButton.disabled) return;
-      closeButton.disabled = true;
+    closeButton.onclick = async (event) => {
+      const button = event.currentTarget;
+      if (button.disabled) return;
+      button.disabled = true;
       try {
         await dismissKernelRuntimeNote(spec.key);
         hideKernelRuntimeTooltip();
@@ -1023,7 +1058,7 @@
           app.renderKernelRuntime();
         }
       } catch (e) {
-        closeButton.disabled = false;
+        button.disabled = false;
         if (e.message !== 'unauthorized') {
           app.notify('error', app.t('errors.actionFailed', {
             action: app.t('kernel.note.dismissTitle'),
@@ -1031,7 +1066,8 @@
           }));
         }
       }
-    });
+    };
+    node.patchKey = spec.key;
     node.appendChild(closeButton);
 
     return node;
@@ -1144,7 +1180,8 @@
       ['drop', engine.diag_redirect_drop],
       ['nat_fail', engine.diag_nat_reserve_fail],
       ['recreate', engine.diag_reply_flow_recreated],
-      ['oversize', engine.diag_oversize_drop]
+      ['oversize', engine.diag_oversize_drop],
+      ['alloc_fail', engine.diag_map_alloc_fail]
     ].forEach(([label, value]) => {
       if (!value) return;
       diagParts.push(label + '=' + String(value));
@@ -1523,13 +1560,18 @@
     st.data = data || null;
   };
 
-  async function loadKernelMemory() {
+  async function readKernelMemory() {
     try {
       app.applyKernelMemory(await app.apiCall('GET', '/api/kernel/memory'));
     } catch (e) {
       if (e.message !== 'unauthorized') console.error('load kernel memory:', e);
     }
   }
+
+  app.loadKernelMemory = async function loadKernelMemory() {
+    await readKernelMemory();
+    app.renderKernelRuntime();
+  };
 
   function kernelCompactCount(value) {
     const number = Number(value || 0);
@@ -1562,6 +1604,7 @@
     const largest = maps.slice(0, kernelMemoryLargestMaps);
     const rest = maps.slice(kernelMemoryLargestMaps);
     const footprint = memory.accuracy === 'footprint';
+    const cpuOff = !!memory.cpu && !memory.cpu.bpf_stats_enabled;
     const sections = [
       app.popoverSection({
         className: 'kernel-memory-totals',
@@ -1582,7 +1625,8 @@
             value: app.t(footprint ? 'kernel.memory.accuracyFootprint' : 'kernel.memory.accuracyUsage'),
             hint: footprint ? app.t('kernel.memory.estimateHint') : '',
             tone: footprint ? 'warn' : ''
-          }
+          },
+          cpuOff ? { label: app.t('kernel.cpu.label'), value: app.t('kernel.cpu.notCounted'), hint: app.t('kernel.cpu.off') } : null
         ])]
       })
     ];
@@ -1606,9 +1650,8 @@
     return sections;
   }
 
-  function kernelMemorySummaryNode(memory) {
+  function kernelMemoryDetailsNode(memory) {
     if (!memory || !(Number(memory.total_bytes || 0) > 0)) return null;
-    const footprint = memory.accuracy === 'footprint';
     const button = app.createNode('button', {
       className: 'kernel-runtime-detail-trigger kernel-memory-trigger',
       text: app.t('kernel.memory.details'),
@@ -1621,6 +1664,12 @@
         app.createNode('div', { className: 'popover-sections', children: kernelMemoryPanelSections(current) })
       ];
     }, app.t('kernel.memory.title'));
+    return button;
+  }
+
+  function kernelMemorySummaryNode(memory) {
+    if (!memory || !(Number(memory.total_bytes || 0) > 0)) return null;
+    const footprint = memory.accuracy === 'footprint';
     return kernelRuntimeSummaryInline([
       app.createNode('span', { className: 'kernel-memory-total', text: app.t('kernel.memory.summary', { total: app.formatBytes(memory.total_bytes || 0) }) }),
       footprint
@@ -1629,17 +1678,14 @@
       app.createNode('span', {
         className: 'stat-muted kernel-memory-split',
         text: app.t('kernel.memory.split', { maps: app.formatBytes(memory.map_bytes || 0), programs: app.formatBytes(memory.program_bytes || 0) })
-      }),
-      button
+      })
     ].filter(Boolean));
   }
 
   function kernelCpuSummaryNode(memory, rate) {
     const cpu = memory && memory.cpu;
-    if (!cpu) return null;
-    if (!cpu.bpf_stats_enabled) {
-      return app.createNode('div', { className: 'stat-muted kernel-cpu-off', text: app.t('kernel.cpu.off') });
-    }
+    // Without the kernel's statistic there is nothing to show here; the memory details say why.
+    if (!cpu || !cpu.bpf_stats_enabled) return null;
     if (rate) {
       return app.createNode('div', {
         className: 'kernel-cpu-rate',
@@ -1647,7 +1693,8 @@
           share: kernelCpuShareLabel(rate.cpuShare),
           runs: kernelCompactCount(rate.runsPerSecond),
           avg: Math.round(rate.averageNs || 0)
-        })
+        }),
+        title: app.t('kernel.cpu.rateHint')
       });
     }
     const runs = Number(cpu.run_count || 0);
@@ -1784,7 +1831,8 @@
       ['drop', engine.diag_redirect_drop],
       ['nat_fail', engine.diag_nat_reserve_fail],
       ['recreate', engine.diag_reply_flow_recreated],
-      ['oversize', engine.diag_oversize_drop]
+      ['oversize', engine.diag_oversize_drop],
+      ['alloc_fail', engine.diag_map_alloc_fail]
     ].concat(engine.diagnostics_verbose ? [
       ['neigh', engine.diag_redirect_neigh_used],
       ['self_heal', engine.diag_nat_self_heal_insert],
@@ -1814,6 +1862,7 @@
 
     const modeText = kernelRuntimeModeLabel(engine.last_reconcile_mode);
     const rows = kernelRuntimeEngineDetailRows(engine).filter((row) => row.group === 'reconcile');
+    if (!rows.length && !engine.last_reconcile_mode) return app.emptyCellNode('stat-muted');
     const badge = app.createNode('span', {
       className: 'badge ' + (engine.last_reconcile_error ? 'badge-error' : 'badge-disabled') + (rows.length ? ' kernel-runtime-reconcile-badge' : ''),
       text: modeText || app.t('common.dash'),
@@ -1903,12 +1952,12 @@
     const el = app.el;
     const data = app.state.kernelRuntime.data;
     hideKernelRuntimeTooltip();
-    app.clearNode(el.kernelRuntimeSummary);
-    app.clearNode(el.kernelRuntimeBody);
 
     if (!data) {
+      app.patchChildren(el.kernelRuntimeSummary, []);
+      app.renderRows('kernelRuntime', el.kernelRuntimeBody, []);
       pruneKernelRuntimeDismissedNotes({});
-      el.noKernelRuntime.style.display = 'block';
+      app.updateEmptyState(el.noKernelRuntime, { message: app.t('kernel.runtime.empty') });
       app.toggleTableVisibility('kernelRuntimeTable', false);
       return;
     }
@@ -1922,8 +1971,8 @@
     const capabilitySummary = kernelRuntimeCapabilitySummary(data.kernel_capabilities, data.kernel_xdp_native, data);
     const statusDetails = kernelRuntimeStatusDetailsNode(data);
 
-    const summaryFragment = document.createDocumentFragment();
-    summaryFragment.appendChild(kernelRuntimeSummaryCard(
+    const cards = [];
+    cards.push(kernelRuntimeSummaryCard(
       'kernel.summary.status',
       kernelRuntimeSummaryInline([
         kernelStatePill(!!data.available, 'kernel.available.yes', 'kernel.available.no'),
@@ -1948,11 +1997,11 @@
               app.createNode('span', { className: 'kernel-runtime-sub-label', text: app.t('kernel.summary.capabilities') }),
               app.createNode('span', { className: 'kernel-runtime-capabilities', text: capabilitySummary })
             ])
-          : null,
-        statusDetails ? kernelRuntimeSummaryInline([statusDetails]) : null
-      ].filter(Boolean)
+          : null
+      ].filter(Boolean),
+      statusDetails
     ));
-    summaryFragment.appendChild(kernelRuntimeSummaryCard(
+    cards.push(kernelRuntimeSummaryCard(
       'kernel.summary.activeKernel',
       app.t('kernel.summary.activeKernelValue', {
         rules: data.active_rule_count || 0,
@@ -1960,7 +2009,7 @@
       }),
       [
         kernelRuntimeSummaryInline([
-          kernelStatePill(!!data.traffic_stats, 'kernel.traffic.enabled', 'kernel.traffic.disabled'),
+          kernelStatePill(!!data.traffic_stats, 'kernel.summary.trafficOn', 'kernel.summary.trafficOff'),
           kernelFlowCachePill(data),
           app.createNode('span', {
             text: app.t(data.retry_pending ? 'kernel.retry.pending' : 'kernel.retry.idle')
@@ -1968,9 +2017,10 @@
         ]),
         kernelMemorySummaryNode(kernelMemoryState().data),
         kernelCpuSummaryNode(kernelMemoryState().data, kernelMemoryState().cpuRate)
-      ].filter(Boolean)
+      ].filter(Boolean),
+      kernelMemoryDetailsNode(kernelMemoryState().data)
     ));
-    summaryFragment.appendChild(kernelRuntimeSummaryCard(
+    cards.push(kernelRuntimeSummaryCard(
       'kernel.summary.pressure',
       kernelRuntimePressureBadge(pressureSummary.level),
       [
@@ -1991,7 +2041,9 @@
         })
       ]
     ));
-    const retryDetails = [
+    // The counters of the last attempt say something only once there was one.
+    const retried = (data.kernel_incremental_retry_count || 0) > 0 || !!data.last_kernel_incremental_retry_at;
+    const retryDetails = retried ? [
       app.createNode('div', {
         text: app.t('kernel.summary.incrementalMatchedValue', {
           rules: data.last_kernel_incremental_retry_matched_rule_owners || 0,
@@ -2021,7 +2073,7 @@
           count: data.kernel_incremental_retry_fallback_count || 0
         }) + (kernelRuntimeTimestampLabel(data.last_kernel_incremental_retry_at) ? (' @ ' + kernelRuntimeTimestampLabel(data.last_kernel_incremental_retry_at)) : '')
       })
-    ];
+    ] : [];
     if ((data.last_kernel_incremental_retry_cooldown_rule_owners || 0) > 0 || (data.last_kernel_incremental_retry_cooldown_range_owners || 0) > 0) {
       retryDetails.push(app.createNode('div', {
         text: app.t('kernel.summary.incrementalCooldownValue', {
@@ -2063,7 +2115,7 @@
           (cooldownWindow ? (' | ' + cooldownWindow) : '')
       }));
     }
-    summaryFragment.appendChild(kernelRuntimeSummaryCard(
+    cards.push(kernelRuntimeSummaryCard(
       'kernel.summary.retry',
       app.t('kernel.summary.retryValue', {
         full: data.kernel_retry_count || 0,
@@ -2071,7 +2123,6 @@
       }),
       retryDetails
     ));
-    el.kernelRuntimeSummary.appendChild(summaryFragment);
 
     // Notes form one list under the cards: each has a tone mark, a title and time, the message and
     // its own dismiss button, so several of them stay aligned instead of stacking as boxes.
@@ -2116,21 +2167,23 @@
       kernelRuntimeXDPAttachmentModeNote(engines),
       kernelRuntimeHelperModuleNote(data.kernel_helper_module)
     ].forEach((spec) => appendKernelRuntimeNote(notes, spec, activeKernelRuntimeNotes));
-    if (notes.childNodes.length) el.kernelRuntimeSummary.appendChild(notes);
+    if (notes.childNodes.length) cards.push(notes);
+    app.patchChildren(el.kernelRuntimeSummary, cards);
     pruneKernelRuntimeDismissedNotes(activeKernelRuntimeNotes);
 
     if (!engines.length) {
-      el.noKernelRuntime.style.display = 'block';
+      app.renderRows('kernelRuntime', el.kernelRuntimeBody, []);
+      app.updateEmptyState(el.noKernelRuntime, { message: app.t('kernel.runtime.empty') });
       app.toggleTableVisibility('kernelRuntimeTable', false);
       return;
     }
 
-    el.noKernelRuntime.style.display = 'none';
+    app.hideEmptyState(el.noKernelRuntime);
     app.toggleTableVisibility('kernelRuntimeTable', true);
 
-    const fragment = document.createDocumentFragment();
-    engines.forEach((engine) => {
+    const rows = engines.map((engine) => {
       const tr = document.createElement('tr');
+      tr.patchKey = engine.name;
       const pressureLevel = kernelRuntimePressureLevel(engine);
       tr.appendChild(app.createCell(kernelEngineBadge(engine.name, data), 'stat-mono'));
       tr.appendChild(app.createCell(kernelStatePill(!!engine.available, 'kernel.available.yes', 'kernel.available.no')));
@@ -2138,7 +2191,9 @@
       tr.appendChild(app.createCell(kernelStatePill(!!engine.loaded, 'kernel.loaded.yes', 'kernel.loaded.no')));
       tr.appendChild(app.createCell(String(engine.active_entries || 0), 'stat-mono'));
       tr.appendChild(app.createCell(String(engine.attachments || 0), 'stat-mono'));
-      tr.appendChild(app.createCell(kernelStatePill(!!engine.attachments_healthy, 'kernel.attachments.healthy', 'kernel.attachments.degraded')));
+      tr.appendChild(app.createCell(engine.attachments_healthy
+        ? kernelStatePill(true, 'kernel.attachments.healthy')
+        : app.createBadgeNode('badge-error', app.t('kernel.attachments.degraded'))));
       tr.appendChild(app.createCell(kernelRuntimeMapsNode(engine, data), 'kernel-runtime-maps'));
       tr.appendChild(app.createCell(kernelRuntimeReconcileNode(engine)));
       tr.appendChild(app.createCell(kernelStatePill(!!engine.traffic_stats, 'kernel.traffic.enabled', 'kernel.traffic.disabled')));
@@ -2146,9 +2201,9 @@
         kernelRuntimeDetailNode(engine),
         'kernel-runtime-detail-cell'
       ));
-      fragment.appendChild(tr);
+      return tr;
     });
-    el.kernelRuntimeBody.appendChild(fragment);
+    app.renderRows('kernelRuntime', el.kernelRuntimeBody, rows);
   };
 
   app.renderRuleStatsTable = function renderRuleStatsTable() {
@@ -2156,35 +2211,32 @@
     const st = app.state.ruleStats;
     const list = Array.isArray(st.data) ? st.data : [];
     const total = typeof st.total === 'number' ? st.total : list.length;
-    app.clearNode(el.ruleStatsBody);
     app.updateSortIndicators('ruleStatsTable', st);
     app.renderPagination('ruleStats', total);
 
     if (!list.length) {
-      el.noRuleStats.style.display = 'block';
+      app.updateEmptyState(el.noRuleStats, { message: app.t('stats.rules.empty') });
+      app.renderRows('ruleStats', el.ruleStatsBody, []);
       app.toggleTableVisibility('ruleStatsTable', false);
       return;
     }
-    el.noRuleStats.style.display = 'none';
+    app.hideEmptyState(el.noRuleStats);
     app.toggleTableVisibility('ruleStatsTable', true);
 
-    const fragment = document.createDocumentFragment();
-    list.forEach((s) => {
+    const rows = list.map((s) => {
       const rule = findRuleConfig(s.rule_id);
       const tr = document.createElement('tr');
+      tr.patchKey = s.rule_id;
       tr.appendChild(app.createCell(String(s.rule_id), 'stat-mono'));
       tr.appendChild(app.createCell(s.remark ? s.remark : app.emptyCellNode('stat-muted')));
       tr.appendChild(app.createCell(ruleStatsTargetCellNode(rule)));
       tr.appendChild(app.createCell(currentConnsCellNode(s.current_conns)));
       tr.appendChild(app.createCell(String(s.total_conns)));
       tr.appendChild(app.createCell(String(s.rejected_conns)));
-      tr.appendChild(app.createCell(app.formatSpeed(s.speed_in)));
-      tr.appendChild(app.createCell(app.formatSpeed(s.speed_out)));
-      tr.appendChild(app.createCell(app.formatBytes(s.bytes_in)));
-      tr.appendChild(app.createCell(app.formatBytes(s.bytes_out)));
-      fragment.appendChild(tr);
+      trafficCells(s, !!rule && rule.effective_engine === 'kernel').forEach((cell) => tr.appendChild(cell));
+      return tr;
     });
-    el.ruleStatsBody.appendChild(fragment);
+    app.renderRows('ruleStats', el.ruleStatsBody, rows);
   };
 
   app.renderSiteStatsTable = function renderSiteStatsTable() {
@@ -2192,34 +2244,31 @@
     const st = app.state.siteStats;
     const sortedList = app.sortByState(st.data, st, statSortValue);
     const list = app.paginateList(st, sortedList).items;
-    app.clearNode(el.siteStatsBody);
     app.updateSortIndicators('siteStatsTable', st);
     app.renderPagination('siteStats', sortedList.length);
 
     if (!sortedList.length) {
-      el.noSiteStats.style.display = 'block';
+      app.updateEmptyState(el.noSiteStats, { message: app.t('stats.sites.empty') });
+      app.renderRows('siteStats', el.siteStatsBody, []);
       app.toggleTableVisibility('siteStatsTable', false);
       return;
     }
-    el.noSiteStats.style.display = 'none';
+    app.hideEmptyState(el.noSiteStats);
     app.toggleTableVisibility('siteStatsTable', true);
 
-    const fragment = document.createDocumentFragment();
-    list.forEach((s) => {
+    const rows = list.map((s) => {
       const site = findSiteConfig(s.site_id);
       const tr = document.createElement('tr');
+      tr.patchKey = s.site_id;
       tr.appendChild(app.createCell(String(s.site_id), 'stat-mono'));
       tr.appendChild(app.createCell(s.domain ? s.domain : app.emptyCellNode('stat-muted')));
       tr.appendChild(app.createCell(siteStatsTargetCellNode(site)));
       tr.appendChild(app.createCell(currentConnsCellNode(s.current_conns)));
       tr.appendChild(app.createCell(String(s.total_conns)));
-      tr.appendChild(app.createCell(app.formatSpeed(s.speed_in)));
-      tr.appendChild(app.createCell(app.formatSpeed(s.speed_out)));
-      tr.appendChild(app.createCell(app.formatBytes(s.bytes_in)));
-      tr.appendChild(app.createCell(app.formatBytes(s.bytes_out)));
-      fragment.appendChild(tr);
+      trafficCells(s, false).forEach((cell) => tr.appendChild(cell));
+      return tr;
     });
-    el.siteStatsBody.appendChild(fragment);
+    app.renderRows('siteStats', el.siteStatsBody, rows);
   };
 
   app.renderRangeStatsTable = function renderRangeStatsTable() {
@@ -2227,35 +2276,32 @@
     const st = app.state.rangeStats;
     const list = Array.isArray(st.data) ? st.data : [];
     const total = typeof st.total === 'number' ? st.total : list.length;
-    app.clearNode(el.rangeStatsBody);
     app.updateSortIndicators('rangeStatsTable', st);
     app.renderPagination('rangeStats', total);
 
     if (!list.length) {
-      el.noRangeStats.style.display = 'block';
+      app.updateEmptyState(el.noRangeStats, { message: app.t('stats.ranges.empty') });
+      app.renderRows('rangeStats', el.rangeStatsBody, []);
       app.toggleTableVisibility('rangeStatsTable', false);
       return;
     }
-    el.noRangeStats.style.display = 'none';
+    app.hideEmptyState(el.noRangeStats);
     app.toggleTableVisibility('rangeStatsTable', true);
 
-    const fragment = document.createDocumentFragment();
-    list.forEach((s) => {
+    const rows = list.map((s) => {
       const range = findRangeConfig(s.range_id);
       const tr = document.createElement('tr');
+      tr.patchKey = s.range_id;
       tr.appendChild(app.createCell(String(s.range_id), 'stat-mono'));
       tr.appendChild(app.createCell(s.remark ? s.remark : app.emptyCellNode('stat-muted')));
       tr.appendChild(app.createCell(rangeStatsTargetCellNode(range)));
       tr.appendChild(app.createCell(currentConnsCellNode(s.current_conns)));
       tr.appendChild(app.createCell(String(s.total_conns)));
       tr.appendChild(app.createCell(String(s.rejected_conns)));
-      tr.appendChild(app.createCell(app.formatSpeed(s.speed_in)));
-      tr.appendChild(app.createCell(app.formatSpeed(s.speed_out)));
-      tr.appendChild(app.createCell(app.formatBytes(s.bytes_in)));
-      tr.appendChild(app.createCell(app.formatBytes(s.bytes_out)));
-      fragment.appendChild(tr);
+      trafficCells(s, !!range && range.effective_engine === 'kernel').forEach((cell) => tr.appendChild(cell));
+      return tr;
     });
-    el.rangeStatsBody.appendChild(fragment);
+    app.renderRows('rangeStats', el.rangeStatsBody, rows);
   };
 
   app.renderEgressNATStatsTable = function renderEgressNATStatsTable() {
@@ -2263,50 +2309,50 @@
     const st = app.state.egressNATStats;
     const list = Array.isArray(st.data) ? st.data : [];
     const total = typeof st.total === 'number' ? st.total : list.length;
-    app.clearNode(el.egressNATStatsBody);
     app.updateSortIndicators('egressNATStatsTable', st);
     app.renderPagination('egressNATStats', total);
 
     if (!list.length) {
-      el.noEgressNATStats.style.display = 'block';
+      app.updateEmptyState(el.noEgressNATStats, { message: app.t('stats.egressNATs.empty') });
+      app.renderRows('egressNATStats', el.egressNATStatsBody, []);
       app.toggleTableVisibility('egressNATStatsTable', false);
       return;
     }
-    el.noEgressNATStats.style.display = 'none';
+    app.hideEmptyState(el.noEgressNATStats);
     app.toggleTableVisibility('egressNATStatsTable', true);
 
-    const fragment = document.createDocumentFragment();
-    list.forEach((s) => {
+    const rows = list.map((s) => {
+      // A target has no LAN side, protocol or NAT type of its own.
+      const target = isEgressTargetStats(s);
       const tr = document.createElement('tr');
+      tr.patchKey = s.egress_nat_id;
       tr.appendChild(app.createCell(
-        egressNATStatsIDCellContent(s.egress_nat_id),
-        Number(s.egress_nat_id) < 0 ? '' : 'stat-mono'
+        egressNATStatsIDCellContent(s),
+        target || Number(s.egress_nat_id) < 0 ? '' : 'stat-mono'
       ));
       tr.appendChild(app.createCell(s.parent_interface || app.emptyCellNode('stat-muted')));
       tr.appendChild(app.createCell(
-        typeof app.formatEgressNATStatsChildScope === 'function'
+        (!target && typeof app.formatEgressNATStatsChildScope === 'function'
           ? app.formatEgressNATStatsChildScope(s.child_interface, s.parent_interface)
-          : (s.child_interface || app.emptyCellNode('stat-muted'))
+          : s.child_interface) || app.emptyCellNode('stat-muted')
       ));
       tr.appendChild(app.createCell(s.out_interface || app.emptyCellNode('stat-muted')));
       tr.appendChild(app.createCell(s.out_source_ip || app.emptyCellNode('stat-muted')));
       tr.appendChild(app.createCell(
-        egressNATStatsProtocolNode(s.protocol || '')
+        target ? app.emptyCellNode('stat-muted') : egressNATStatsProtocolNode(s.protocol || '')
       ));
       tr.appendChild(app.createCell(
-        typeof app.formatEgressNATNatType === 'function'
-          ? app.formatEgressNATNatType(s.nat_type || '')
-          : String(s.nat_type || '')
+        target ? app.emptyCellNode('stat-muted')
+          : typeof app.formatEgressNATNatType === 'function'
+            ? app.formatEgressNATNatType(s.nat_type || '')
+            : String(s.nat_type || '')
       ));
       tr.appendChild(app.createCell(currentConnsCellNode(s.current_conns)));
       tr.appendChild(app.createCell(String(s.total_conns)));
-      tr.appendChild(app.createCell(app.formatSpeed(s.speed_in)));
-      tr.appendChild(app.createCell(app.formatSpeed(s.speed_out)));
-      tr.appendChild(app.createCell(app.formatBytes(s.bytes_in)));
-      tr.appendChild(app.createCell(app.formatBytes(s.bytes_out)));
-      fragment.appendChild(tr);
+      trafficCells(s, true).forEach((cell) => tr.appendChild(cell));
+      return tr;
     });
-    el.egressNATStatsBody.appendChild(fragment);
+    app.renderRows('egressNATStats', el.egressNATStatsBody, rows);
   };
 
   function kernelDataplaneVisibleFromRuntime(runtime) {
@@ -2364,14 +2410,24 @@
 
   app.loadKernelRuntime = async function loadKernelRuntime() {
     // The memory view is only read for the diagnostics page, in step with the runtime view.
-    const memoryLoad = app.state.activeTab === 'diagnostics' ? loadKernelMemory() : Promise.resolve();
+    const memoryLoad = app.state.activeTab === 'diagnostics' ? readKernelMemory() : Promise.resolve();
     try {
+      const counted = (data) => !data || data.traffic_stats !== false;
+      const before = counted(app.state.kernelRuntime.data);
       app.state.kernelRuntime.data = await app.apiCall('GET', '/api/kernel/runtime');
+      // The tables below tell traffic that is not counted from none (trafficCell).
+      if (before !== counted(app.state.kernelRuntime.data)) {
+        app.renderRuleStatsTable();
+        app.renderRangeStatsTable();
+        app.renderEgressNATStatsTable();
+      }
       await memoryLoad;
       app.applyKernelFeatureVisibility(app.state.kernelRuntime.data);
       syncKernelRuntimeDismissedNotes(app.state.kernelRuntime.data);
+      app.noteListLoad(app.el.noKernelRuntime);
       app.renderKernelRuntime();
     } catch (e) {
+      if (app.noteListLoad(app.el.noKernelRuntime, e)) app.renderKernelRuntime();
       if (e.message !== 'unauthorized') console.error('load kernel runtime:', e);
     }
   };
@@ -2379,7 +2435,9 @@
   app.loadRuleStats = async function loadRuleStats() {
     try {
       const st = app.state.ruleStats;
-      const payload = await app.apiCall('GET', '/api/rules/stats?' + buildStatsQuery(st));
+      const query = buildStatsQuery(st);
+      const payload = await app.apiCall('GET', '/api/rules/stats?' + query);
+      if (query !== buildStatsQuery(st)) return;
 
       st.page = payload && payload.page ? payload.page : st.page;
       st.pageSize = payload && payload.page_size ? payload.page_size : st.pageSize;
@@ -2398,13 +2456,16 @@
         };
       });
 
+      app.noteListLoad(app.el.noRuleStats);
       app.renderRuleStatsTable();
     } catch (e) {
       if (e.message !== 'unauthorized') console.error('load rule stats:', e);
+      if (app.noteListLoad(app.el.noRuleStats, e)) app.renderRuleStatsTable();
     }
   };
 
   app.loadSiteStats = async function loadSiteStats() {
+    if (!app.hasPart('sites')) return;
     try {
       const stats = await app.apiCall('GET', '/api/sites/stats');
       app.state.siteStats.data = (stats || []).map((s) => ({
@@ -2417,16 +2478,20 @@
         bytes_in: s.bytes_in || 0,
         bytes_out: s.bytes_out || 0
       }));
+      app.noteListLoad(app.el.noSiteStats);
       app.renderSiteStatsTable();
     } catch (e) {
       if (e.message !== 'unauthorized') console.error('load site stats:', e);
+      if (app.noteListLoad(app.el.noSiteStats, e)) app.renderSiteStatsTable();
     }
   };
 
   app.loadRangeStats = async function loadRangeStats() {
     try {
       const st = app.state.rangeStats;
-      const payload = await app.apiCall('GET', '/api/ranges/stats?' + buildStatsQuery(st));
+      const query = buildStatsQuery(st);
+      const payload = await app.apiCall('GET', '/api/ranges/stats?' + query);
+      if (query !== buildStatsQuery(st)) return;
 
       st.page = payload && payload.page ? payload.page : st.page;
       st.pageSize = payload && payload.page_size ? payload.page_size : st.pageSize;
@@ -2445,16 +2510,20 @@
         };
       });
 
+      app.noteListLoad(app.el.noRangeStats);
       app.renderRangeStatsTable();
     } catch (e) {
       if (e.message !== 'unauthorized') console.error('load range stats:', e);
+      if (app.noteListLoad(app.el.noRangeStats, e)) app.renderRangeStatsTable();
     }
   };
 
   app.loadEgressNATStats = async function loadEgressNATStats() {
     try {
       const st = app.state.egressNATStats;
-      const payload = await app.apiCall('GET', '/api/egress-nats/stats?' + buildStatsQuery(st));
+      const query = buildStatsQuery(st);
+      const payload = await app.apiCall('GET', '/api/egress-nats/stats?' + query);
+      if (query !== buildStatsQuery(st)) return;
 
       st.page = payload && payload.page ? payload.page : st.page;
       st.pageSize = payload && payload.page_size ? payload.page_size : st.pageSize;
@@ -2462,6 +2531,9 @@
       st.data = ((payload && payload.items) || []).map((s) => {
         return {
           egress_nat_id: s.egress_nat_id,
+          egress_id: s.egress_id || 0,
+          plugin_id: s.plugin_id || '',
+          remark: s.remark || '',
           parent_interface: s.parent_interface || '',
           child_interface: s.child_interface || '',
           out_interface: s.out_interface || '',
@@ -2477,9 +2549,11 @@
         };
       });
 
+      app.noteListLoad(app.el.noEgressNATStats);
       app.renderEgressNATStatsTable();
     } catch (e) {
       if (e.message !== 'unauthorized') console.error('load egress nat stats:', e);
+      if (app.noteListLoad(app.el.noEgressNATStats, e)) app.renderEgressNATStatsTable();
     }
   };
 

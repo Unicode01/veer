@@ -20,7 +20,7 @@ use super::support::{
 };
 use super::write_json;
 use crate::api_request::{decode_json_request_body, API_JSON_BODY_MAX_BYTES};
-use crate::api_validation::{has_validation_message, single_validation_issue};
+use crate::api_validation::{has_validation_message, single_validation_issue, text_length_refusal, MAX_LABEL_CHARS, MAX_REMARK_CHARS};
 use crate::config::go_trim_space;
 use crate::db::{
     db_add_managed_network, db_delete_managed_network, db_get_enabled_egress_nats, db_get_enabled_ipv6_assignments, db_get_managed_network,
@@ -37,6 +37,7 @@ use crate::managed_network_support::{
     repair_managed_network_host_state_with_hook, ManagedNetworkPersistBridgeIssue, ManagedNetworkRepairResult,
 };
 use crate::model::{ManagedNetwork, ManagedNetworkRepairResponse, ManagedNetworkRuntimeReloadResponse, ManagedNetworkRuntimeReloadStatus, ManagedNetworkStatus, RuleValidationIssue};
+use crate::plugin_control_net::LINUX_INTERFACE_NAME_MAX_BYTES;
 use crate::procmgr::ProcessManager;
 
 pub const MANAGED_NETWORK_BRIDGE_MODE_CREATE: &str = veer_managednet::BRIDGE_MODE_CREATE;
@@ -177,16 +178,31 @@ pub fn validate_managed_network_bridge_host_state(item: &ManagedNetwork) -> Resu
     Ok(Vec::new())
 }
 
+/// The kernel's rule for the name of a link (dev_valid_name).
+fn is_valid_interface_name(name: &str) -> bool {
+    let odd = |c: char| c.is_whitespace() || c.is_control() || matches!(c, '/' | ':');
+    (1..=LINUX_INTERFACE_NAME_MAX_BYTES).contains(&name.len()) && !matches!(name, "." | "..") && !name.contains(odd)
+}
+
 /// The checks create and update share after their ID checks.
 fn validate_managed_network_fields(item: &ManagedNetwork, scope: &str, id: i64) -> Result<Vec<RuleValidationIssue>> {
     if item.name.is_empty() {
         return Ok(single_validation_issue(scope, id, "name", "is required"));
+    }
+    for (field, value, max) in [("name", &item.name, MAX_LABEL_CHARS), ("remark", &item.remark, MAX_REMARK_CHARS)] {
+        if let Some(message) = text_length_refusal(value, max) {
+            return Ok(single_validation_issue(scope, id, field, &message));
+        }
     }
     if item.bridge.is_empty() {
         return Ok(single_validation_issue(scope, id, "bridge", "is required"));
     }
     if !is_valid_managed_network_bridge_mode(&item.bridge_mode) {
         return Ok(single_validation_issue(scope, id, "bridge_mode", "must be one of create, existing"));
+    }
+    if item.bridge_mode == MANAGED_NETWORK_BRIDGE_MODE_CREATE && !is_valid_interface_name(&item.bridge) {
+        let message = "must be an interface name of at most 15 characters without spaces, slashes or colons";
+        return Ok(single_validation_issue(scope, id, "bridge", message));
     }
     if !is_valid_managed_network_ipv6_assignment_mode(&item.i_pv6_assignment_mode) {
         return Ok(single_validation_issue(scope, id, "ipv6_assignment_mode", "must be one of single_128, prefix_64"));

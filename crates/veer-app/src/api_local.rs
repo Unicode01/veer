@@ -13,7 +13,7 @@ use std::sync::Arc;
 use crate::api_read_only::{ApiCallSource, ReadOnlyMode, READ_ONLY_HEADER};
 use crate::gohttp::server::{ServerParams, UnixPeer};
 use crate::gohttp::{BoxHandler, Request, ResponseWriter};
-use crate::web_auth::{WebAuthRequestState, WebIdentity};
+use crate::web_auth::{WebAccess, WebAuthRequestState, WebIdentity};
 
 /// The socket's file name in the install directory.
 pub const LOCAL_API_SOCKET_NAME: &str = "api.sock";
@@ -28,12 +28,6 @@ pub const LOCAL_API_SOCKET_PATH_MAX: usize = 107;
 #[derive(Debug, Clone)]
 pub struct LocalApiRequest {
     pub peer: UnixPeer,
-}
-
-/// The local peer of `r`, when it came in on the local socket and passed
-/// [`local_api_middleware`].
-pub fn local_api_request(r: &Request) -> Option<Arc<LocalApiRequest>> {
-    r.ctx_value::<LocalApiRequest>()
 }
 
 /// The socket in `base_dir`.
@@ -90,7 +84,7 @@ pub fn local_api_middleware(read_only: Option<Arc<ReadOnlyMode>>, next: BoxHandl
             w.header().set(READ_ONLY_HEADER, if mode.active() { "1" } else { "0" });
         }
         let state = WebAuthRequestState {
-            identity: Some(WebIdentity { realm: LOCAL_API_REALM.into(), user: user.clone(), via: "socket".into(), ticket: None }),
+            identity: Some(WebIdentity { realm: LOCAL_API_REALM.into(), user: user.clone(), via: "socket".into(), ticket: None, access: WebAccess::Full }),
             refused: String::new(),
         };
         r.ctx = r
@@ -100,7 +94,7 @@ pub fn local_api_middleware(read_only: Option<Arc<ReadOnlyMode>>, next: BoxHandl
             .with_value(Arc::new(LocalApiRequest { peer: (*peer).clone() }));
         if !matches!(r.method.as_str(), "GET" | "HEAD" | "OPTIONS") {
             let pid = peer.pid.map(|pid| format!(" pid {pid}")).unwrap_or_default();
-            veer_gocompat::log::printf!("local api: {} {} by {user}{pid}", r.method, r.url.path);
+            veer_gocompat::log::printf!("local api: {} {} by {user}{pid}", r.method, r.url.path_for_log());
         }
         next.serve_http(w, r);
     })

@@ -58,6 +58,7 @@ use crate::config::{
     EXPERIMENTAL_FEATURE_KERNEL_TC_REDIRECT_NEIGH_FAST, EXPERIMENTAL_FEATURE_KERNEL_TC_REPLY_L2_CACHE,
     EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC,
 };
+use crate::embedded_object::{EmbeddedObject, EBPF_OBJECTS_GZIP};
 use crate::gosync::Mutex;
 use crate::ip_family::{
     ipv4_bytes_to_uint32, normalize_kernel_family_ip, normalize_kernel_nat_port_range, parse_kernel_explicit_ip,
@@ -156,8 +157,15 @@ pub const KERNEL_REPLY_FILTER_HANDLE_V6: u16 = 21;
 pub const KERNEL_VERIFIER_LOG_SIZE: u32 = veer_ebpf::collection::KERNEL_VERIFIER_LOG_SIZE;
 pub const KERNEL_TCP_CLOSING_GRACE_NS: u64 = 15 * 1_000_000_000;
 pub const KERNEL_TCP_UNREPLIED_TIMEOUT: u64 = 30 * 1_000_000_000;
+/// How long a connection whose client has not answered the SYN-ACK stays: a
+/// server gives up on it after about as long (nf_conntrack's syn_recv).
+pub const KERNEL_TCP_HALF_OPEN_TIMEOUT: u64 = 60 * 1_000_000_000;
+/// How long a full-cone mapping that its client closed stays without a packet:
+/// RFC 5382 asks for no less than four minutes, and the programs note the last
+/// packet only every 30 s (FORWARD_TCP_FLOW_REFRESH_NS).
+pub const KERNEL_TCP_HALF_CLOSED_TIMEOUT: u64 = (4 * 60 + 30) * 1_000_000_000;
 pub const KERNEL_TCP_ORPHAN_FRONT_IDLE_TIMEOUT: u64 = 10 * 60 * 1_000_000_000;
-pub const KERNEL_TCP_FLOW_IDLE_TIMEOUT: u64 = 24 * 60 * 60 * 1_000_000_000;
+pub const KERNEL_TCP_FLOW_IDLE_TIMEOUT: u64 = crate::config::KERNEL_TCP_ESTABLISHED_IDLE_TIMEOUT_AUTO_SECONDS as u64 * 1_000_000_000;
 pub const KERNEL_ICMP_FLOW_IDLE_TIMEOUT: u64 = 30 * 1_000_000_000;
 pub const KERNEL_UDP_FLOW_IDLE_TIMEOUT: u64 = 300 * 1_000_000_000;
 pub const KERNEL_ORPHAN_NAT_PRUNE_LOG_EVERY: GoDuration = GoDuration::from_secs(10 * 60);
@@ -210,6 +218,9 @@ pub const KERNEL_FLOW_FLAG_REPLY_CLOSING: u16 = 0x100;
 /// Marks a flow that holds its NAT port shared, through an entry in
 /// nat_peers_v4/v6; any other NAT flow holds an exclusive nat_ports entry.
 pub const KERNEL_FLOW_FLAG_NAT_PEER: u16 = 0x200;
+/// The reply's SYN-ACK has passed and the client has not answered it. A
+/// flow an older dataplane made never has it and counts as established.
+pub const KERNEL_FLOW_FLAG_HALF_OPEN: u16 = 0x400;
 
 /// `tcNATPortValue.Mode`: how a nat_ports entry holds its port. An exclusive
 /// port serves one mapping, the entry's session (full cone, and every entry
@@ -229,12 +240,17 @@ pub const KERNEL_RULE_FLAG_PASSTHROUGH: u16 = 0x10;
 pub const KERNEL_RULE_FLAG_FULL_CONE: u16 = 0x20;
 pub const KERNEL_RULE_FLAG_PREPARED_L2: u16 = 0x40;
 pub const KERNEL_RULE_FLAG_DROP: u16 = 0x80;
+/// An egress target whose IPv4 TCP goes to a listener on this host, at
+/// `backend_port` (crate::kernel_local_listener_linux).
+pub const KERNEL_RULE_FLAG_LOCAL_TCP: u16 = 0x100;
 
 pub const TC_FLOW_MIGRATION_FLAG_V4_OLD: u32 = hotrestart::FLOW_MIGRATION_FLAG_V4_OLD;
 pub const TC_FLOW_MIGRATION_FLAG_V6_OLD: u32 = hotrestart::FLOW_MIGRATION_FLAG_V6_OLD;
 
 pub const KERNEL_NAT_CONFIG_FLAG_TC_REDIRECT_NEIGH_FAST: u32 = 0x1;
 pub const KERNEL_NAT_CONFIG_FLAG_TC_REPLY_L2_CACHE: u32 = 0x2;
+/// A shaper reads the LAN sender marks (crate::lan_sender_mark_linux).
+pub const KERNEL_NAT_CONFIG_FLAG_MARK_LAN_SENDER: u32 = 0x4;
 
 /// Go `kernelTCAttachmentProgramMode`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -270,7 +286,7 @@ static EMBEDDED_FORWARD_TC_OBJECT_ALIGNED: &AlignedObject<[u8]> =
 
 /// Go `embeddedForwardTCObject` (`//go:embed ebpf/forward-tc-bpf.o`); see
 /// build.rs. Empty when the object was missing at build time.
-pub static EMBEDDED_FORWARD_TC_OBJECT: &[u8] = &EMBEDDED_FORWARD_TC_OBJECT_ALIGNED.bytes;
+pub static EMBEDDED_FORWARD_TC_OBJECT: EmbeddedObject = EmbeddedObject::new(&EMBEDDED_FORWARD_TC_OBJECT_ALIGNED.bytes, EBPF_OBJECTS_GZIP);
 
 // ---- map mirrors (docs/riir/dataplane.md 2.3) ----
 
@@ -492,14 +508,6 @@ pub struct KernelRuleMapDiff {
     pub deletes: Vec<TcRuleKeyV4>,
 }
 
-/// Go `kernelRuleMapSnapshot`.
-#[derive(Debug, Clone, Copy)]
-pub struct KernelRuleMapSnapshot {
-    pub key: TcRuleKeyV4,
-    pub value: TcRuleValueV4,
-    pub exists: bool,
-}
-
 /// Go `kernelRuleMapEntryV6`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KernelRuleMapEntryV6 {
@@ -512,14 +520,6 @@ pub struct KernelRuleMapEntryV6 {
 pub struct KernelRuleMapDiffV6 {
     pub upserts: Vec<KernelRuleMapEntryV6>,
     pub deletes: Vec<TcRuleKeyV6>,
-}
-
-/// Go `kernelRuleMapSnapshotV6`.
-#[derive(Debug, Clone, Copy)]
-pub struct KernelRuleMapSnapshotV6 {
-    pub key: TcRuleKeyV6,
-    pub value: TcRuleValueV6,
-    pub exists: bool,
 }
 
 /// Go `kernelDualStackRuleMapDiff`.
@@ -843,12 +843,34 @@ pub struct TcRuntimeConf {
     /// and VLAN tag of next hops behind VLAN filtering and spanning tree
     /// bridges (kernel_tc_bridge_ports_linux.rs, docs/KERNEL.md).
     pub enable_bridge_kfunc: bool,
+    /// The terminal table is on and the kernel lets the programs give a
+    /// packet its departure time: they can pace the rate limits
+    /// (docs/DEVICES.md 3.6).
+    pub enable_terminal_pacing: bool,
+    /// The handshakes of egress NAT connections are timed (config
+    /// `tcp_latency`, crate::tcp_latency).
+    pub enable_tcp_latency: bool,
 }
 
 impl TcRuntimeConf {
     /// The load-time settings of the TC object.
     pub fn load_settings(&self) -> KernelLoadSettings {
-        KernelLoadSettings { traffic_stats: self.enable_traffic_stats, terminals: self.enable_device_table, bridge_kfunc: self.enable_bridge_kfunc }
+        KernelLoadSettings {
+            traffic_stats: self.enable_traffic_stats,
+            terminals: self.enable_device_table,
+            terminal_pacing: self.enable_terminal_pacing,
+            tcp_latency: self.enable_tcp_latency,
+            bridge_kfunc: self.enable_bridge_kfunc,
+        }
+    }
+
+    /// The embedded object as this configuration loads it: its load-time
+    /// settings and the maps whose size follows them.
+    pub fn load_collection_spec(&self) -> Result<CollectionSpec> {
+        let mut spec = load_embedded_kernel_collection_spec_with_settings(self.load_settings())?;
+        veer_ebpf::capacity::apply_reply_l2_cache_capacity(&mut spec, self.enable_reply_l2_cache)
+            .map_err(|err| anyhow::Error::from(err).context("embedded tc eBPF object"))?;
+        Ok(spec)
     }
 
     /// Go `useTCX`: whether the core programs attach through tcx.
@@ -884,6 +906,9 @@ pub struct TcRuntimeState {
     pub attachments: Vec<KernelAttachment>,
     pub prepared_rules: Vec<PreparedKernelRule>,
     pub attachment_rule_sets: KernelAttachmentRuleSets,
+    /// The reply positions of `attachments` no rule plans any more, kept
+    /// while flows may need them (crate::kernel_idle_reply_linux).
+    pub unplanned_replies: BTreeSet<KernelAttachmentKey>,
     pub attachment_mode: KernelTCAttachmentProgramMode,
     pub last_skip_log: BTreeSet<String>,
     pub last_reconcile_mode: String,
@@ -912,6 +937,9 @@ pub struct TcRuntimeState {
     pub plugin_pipeline_active: bool,
     pub plugin_pipeline_loaded: Vec<LoadedPluginObjectRef>,
     pub plugin_pipeline_desired: Vec<KernelPluginPipelineDesiredPlugin>,
+    /// The interfaces of the plugins the last reconcile left out because
+    /// none of theirs exists. Not in Go.
+    pub plugin_pipeline_waiting: Vec<String>,
     pub plugin_pipeline_fingerprint: String,
     /// Go `pluginPipelineProgChain`: the kernel ID of the chain map the
     /// plugin pipeline was built on (Go compared the map pointers); 0 for
@@ -922,6 +950,9 @@ pub struct TcRuntimeState {
     /// cleared on; 0 once programs may have been installed since.
     pub plugin_pipeline_cleared_on: u32,
     pub plugin_runtime_snapshot: PluginRuntimeSnapshot,
+    /// The states of the running plugin chain, without the error of an
+    /// update that failed since (not in Go, which kept that error for good).
+    pub plugin_pipeline_applied: PluginRuntimeSnapshot,
     /// What the last tc_ifindex_hints sync wrote, so the next writes only
     /// the entries that change (not in Go, which rewrote all 65536 twice
     /// per reconcile).
@@ -951,9 +982,23 @@ pub struct TcRuntimeState {
     /// The exits where the last reconcile could not attach the NPTv6
     /// programs, with the error; the next reconcile tries again.
     pub nptv6_attach_failures: BTreeMap<i64, String>,
+    /// The programs that hand egress targets' TCP to listeners here.
+    pub local_listeners: crate::kernel_local_listener_linux::LocalListeners,
+    /// The programs that count, limit and block the devices' IPv6.
+    pub device_v6: crate::kernel_device_v6_linux::DeviceV6,
     /// Called with each new collection before its programs attach
     /// (crate::device_table); set only while the terminal table is on.
     pub device_table_hook: Option<crate::kernel_runtime::DeviceTableHook>,
+    /// The runtime's `lan_sender_marks`.
+    pub lan_sender_marks: Arc<crate::lan_sender_mark_linux::LanSenderMarks>,
+}
+
+impl TcRuntimeState {
+    /// The flags for nat_config_v4: the fixed settings' and the switch of
+    /// the LAN sender marks.
+    fn nat_config_flags_locked(&self) -> u32 {
+        self.conf.nat_config_flags() | if self.lan_sender_marks.on() { KERNEL_NAT_CONFIG_FLAG_MARK_LAN_SENDER } else { 0 }
+    }
 }
 
 /// Go `linuxKernelRuleRuntime`, the TC engine.
@@ -966,6 +1011,9 @@ pub struct LinuxKernelRuleRuntime {
     /// Not in Go: the member ports the fast path sends on. Locks itself and
     /// is driven outside `state` (kernel_tc_bridge_ports_linux.rs).
     pub bridge_ports: crate::kernel_tc_bridge_ports_linux::BridgePortMirror,
+    /// Not in Go: whether packets to the uplinks carry a mark for their LAN
+    /// sender. Locks itself, like `bridge_ports`.
+    pub lan_sender_marks: Arc<crate::lan_sender_mark_linux::LanSenderMarks>,
     /// Go `lastPluginSnapshot` (an `atomic.Pointer`): the plugin state the
     /// last plugin view saw, served while a reconcile holds the lock.
     pub last_plugin_snapshot: Mutex<Option<Arc<PluginRuntimeSnapshot>>>,
@@ -995,6 +1043,7 @@ pub fn new_tc_kernel_rule_runtime(cfg: Option<&Config>) -> LinuxKernelRuleRuntim
         (nat_port_min, nat_port_max) = (cfg.kernel_nat_port_min, cfg.kernel_nat_port_max);
         conf.enable_traffic_stats = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC);
         conf.enable_device_table = cfg.device_table;
+        conf.enable_tcp_latency = cfg.tcp_latency;
         conf.kernel_ipv6_maps = cfg.kernel_ipv6_maps;
         conf.enable_diagnostics = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TC_DIAG);
         conf.enable_diag_verbose = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TC_DIAG_VERBOSE);
@@ -1015,11 +1064,14 @@ pub fn new_tc_kernel_rule_runtime(cfg: Option<&Config>) -> LinuxKernelRuleRuntim
     conf.tcx_allowed = !force_legacy_attach;
     conf.enable_flow_cache = enable_flow_cache && conf.flow_cache_disabled_by.is_empty();
     conf.enable_bridge_kfunc = kernel_bridge_kfunc_available();
+    conf.enable_terminal_pacing = conf.enable_device_table && kernel_terminal_pacing_available();
     let bridge_ports = crate::kernel_tc_bridge_ports_linux::BridgePortMirror::default();
     bridge_ports.set_bridge_kfunc(conf.enable_bridge_kfunc);
     let conf = Arc::new(conf);
+    let lan_sender_marks = Arc::new(crate::lan_sender_mark_linux::LanSenderMarks::default());
     let state = TcRuntimeState {
         conf: conf.clone(),
+        lan_sender_marks: lan_sender_marks.clone(),
         attachment_mode: KernelTCAttachmentProgramMode::Legacy,
         tcp_idle_timeout: new_kernel_tcp_idle_timeout_state(tcp_idle_timeout_seconds),
         ..Default::default()
@@ -1030,6 +1082,7 @@ pub fn new_tc_kernel_rule_runtime(cfg: Option<&Config>) -> LinuxKernelRuleRuntim
         reconciling: KernelReconcileGate::default(),
         bridge_neighbors: BridgeNeighborKeepalive::default(),
         bridge_ports,
+        lan_sender_marks,
         last_plugin_snapshot: Mutex::new(None),
         state: Mutex::new(state),
         egress_target_exits: Mutex::new(BTreeMap::new()),
@@ -1043,6 +1096,13 @@ pub fn new_tc_kernel_rule_runtime(cfg: Option<&Config>) -> LinuxKernelRuleRuntim
 /// the next start or hot restart.
 pub fn kernel_bridge_kfunc_available() -> bool {
     crate::kernel_module_status::optional_kernel_module_bridge_feature_status().available
+}
+
+/// Whether TC programs may set a packet's departure time
+/// (bpf_skb_set_tstamp, Linux 5.18), which pacing the terminal table's
+/// rate limits needs.
+pub fn kernel_terminal_pacing_available() -> bool {
+    veer_ebpf::features::have_skb_set_tstamp().is_ok()
 }
 
 /// Go `newKernelRuleRuntime` (kernel_runtime_linux.go): the engines of the
@@ -1084,7 +1144,7 @@ fn same_collection(a: &Option<Arc<Collection>>, b: &Option<Arc<Collection>>) -> 
     }
 }
 
-fn coll_map<'a>(coll: &'a Collection, name: &str) -> Option<&'a Map> {
+pub(crate) fn coll_map<'a>(coll: &'a Collection, name: &str) -> Option<&'a Map> {
     coll.maps.get(name)
 }
 
@@ -1142,6 +1202,9 @@ impl LinuxKernelRuleRuntime {
         if conf.enable_device_table {
             reason.push_str("; device_table enabled");
         }
+        if conf.enable_tcp_latency {
+            reason.push_str("; tcp_latency enabled");
+        }
         if conf.enable_diagnostics {
             reason.push_str("; kernel_tc_diag experimental path enabled");
         }
@@ -1177,6 +1240,9 @@ impl LinuxKernelRuleRuntime {
         let mut metrics = KernelReconcileMetrics { request_entries: rules.len() as i64, ..Default::default() };
         let results = st.reconcile_locked(rules, plugin_catalog_override, &mut metrics);
         st.finish_egress_targets_locked();
+        if let Some(coll) = st.coll.clone() {
+            st.sync_device_v6_locked(&coll);
+        }
         *self.egress_target_exits.lock() = st.egress_target_exits_locked();
         st.observability.record_reconcile(&started_at, GoTime::since(&started_at), &metrics, None, &results);
         let coll = st.coll.clone();
@@ -1184,6 +1250,7 @@ impl LinuxKernelRuleRuntime {
         // The collection may be new, and what the reconcile attached may
         // sit on a bridge's egress.
         self.bridge_ports.resync(&GoTime::now(), coll.as_deref());
+        self.lan_sender_marks.adopt(coll.as_deref());
         results
     }
 
@@ -1213,17 +1280,17 @@ impl LinuxKernelRuleRuntime {
             st.observability.record_maintain(&started_at, GoTime::since(&started_at), &metrics, Some(&err));
             return Err(err);
         }
-        let mut pressure_active = st.pressure_state.active;
+        let mut scan_all = st.pressure_state.wants_full_maintenance();
         if st.tcp_idle_timeout.auto() {
             let pressure = st.refresh_pressure_locked(&started_at);
             let previous_timeout = st.tcp_idle_timeout.clone();
             if st.tcp_idle_timeout.observe_flow_usage(pressure.flows_entries, pressure.flows_capacity) {
                 log_kernel_tcp_idle_timeout_transition(KERNEL_ENGINE_TC, &previous_timeout, &st.tcp_idle_timeout);
             }
-            pressure_active = pressure.active;
+            scan_all = pressure.wants_full_maintenance();
         }
         let tcp_idle_timeout_ns = st.tcp_idle_timeout.effective_timeout_ns();
-        let run_full = st.maintenance_state.should_run_full(pressure_active);
+        let run_full = st.maintenance_state.should_run_full(scan_all);
         let source = st.coll.clone();
         let map_snapshot = match snapshot_kernel_runtime_maps(source.as_deref(), run_full, false) {
             Ok(snapshot) => snapshot,
@@ -1237,6 +1304,7 @@ impl LinuxKernelRuleRuntime {
         let mut old_flow_prune_state = st.old_flow_prune_state.clone();
         let mut nat_prune_state = st.nat_prune_state.clone();
         let mut stats_correction = st.stats_correction.clone();
+        let check_replies = run_full && !st.unplanned_replies.is_empty();
         drop(st);
 
         // The refs leave out the IPv6 maps while they are placeholders, so
@@ -1362,6 +1430,14 @@ impl LinuxKernelRuleRuntime {
             }
             None
         };
+        // After the prunes, so a flow that just went needs nothing.
+        let reply_interfaces = if check_replies && maintain_err.is_none() {
+            crate::kernel_idle_reply_linux::kernel_reply_flow_interfaces(&refs)
+                .map_err(|err| log::printf!("kernel dataplane maintenance: check unused reply programs: {err:#}"))
+                .ok()
+        } else {
+            None
+        };
 
         let duration = GoTime::since(&started_at);
         let mut st = self.state.lock();
@@ -1379,8 +1455,11 @@ impl LinuxKernelRuleRuntime {
         st.old_flow_prune_state = old_flow_prune_state;
         st.nat_prune_state = nat_prune_state;
         st.stats_correction = stats_correction;
+        if let Some(used) = &reply_interfaces {
+            st.detach_idle_replies_after_maintenance_locked(used);
+        }
         if run_full {
-            st.maintenance_state.observe_full(pressure_active, full_success, drift_detected);
+            st.maintenance_state.observe_full(scan_all, full_success, drift_detected);
         }
         st.invalidate_runtime_map_count_cache_locked();
         st.invalidate_pressure_state_locked();
@@ -1403,9 +1482,14 @@ impl KernelRuleRuntime for LinuxKernelRuleRuntime {
         let st = self.state.lock();
         let stats_map = clone_kernel_runtime_map(snapshot_collection_map(st.coll.as_deref(), KERNEL_STATS_MAP_NAME), KERNEL_STATS_MAP_NAME);
         let corrections = st.stats_correction.clone();
+        let local = st.local_listeners.connections();
         drop(st);
         let stats_map = stats_map?;
-        snapshot_kernel_stats_from_map(stats_map.as_ref(), &corrections)
+        let mut snapshot = snapshot_kernel_stats_from_map(stats_map.as_ref(), &corrections)?;
+        for (rule_id, active) in local.count_by_rule_id() {
+            snapshot.by_rule_id.entry(rule_id).or_default().tcp_active_conns += active;
+        }
+        Ok(snapshot)
     }
 
     fn maintain(&self) -> Result<()> {
@@ -1418,15 +1502,48 @@ impl KernelRuleRuntime for LinuxKernelRuleRuntime {
 
     fn note_bridge_link(&self, link_index: i32, deleted: bool, master_index: i32, bridge_or_vlan: bool) {
         self.bridge_ports.note_link(&GoTime::now(), link_index, deleted, master_index, bridge_or_vlan);
+        if deleted {
+            self.lan_sender_marks.note_link_deleted(link_index);
+        }
+    }
+
+    fn forwarding_link_indexes(&self) -> Vec<i64> {
+        self.attached_link_indexes()
+    }
+
+    fn plugin_hook_links(&self) -> crate::kernel_runtime::PluginHookLinks {
+        let hooks = {
+            let st = self.state.lock();
+            let mut hooks = crate::kernel_plugin_pipeline_linux::kernel_plugin_pipeline_named_interfaces(&st.plugin_pipeline_desired);
+            hooks.push((st.plugin_pipeline_waiting.clone(), Vec::new()));
+            hooks
+        };
+        let mut links = crate::kernel_runtime::PluginHookLinks::default();
+        for (names, indexes) in &hooks {
+            links.add(names, |index| indexes.contains(&(index as u32)), crate::kernel_plugin_xdp_linux::plugin_hook_link_index);
+        }
+        links
+    }
+
+    fn forget_waiting_plugin_hooks(&self) {
+        self.state.lock().plugin_pipeline_waiting.clear();
     }
 
     fn note_bridge_qdisc(&self, link_index: i32, parent: u32) {
         self.bridge_ports.note_qdisc(&GoTime::now(), link_index, parent);
     }
 
-    /// Both IPv4 flow banks; the IPv6 flows carry no terminal.
+    fn note_shaper_classifiers(&self) {
+        self.lan_sender_marks.refresh();
+    }
+
+    /// Both IPv4 flow banks and the connections of listeners on this host;
+    /// the IPv6 flows carry no terminal.
     fn count_flows_by_terminal(&self) -> Result<Option<BTreeMap<u32, u64>>> {
-        let source = self.state.lock().coll.clone();
+        let (source, local) = {
+            let st = self.state.lock();
+            (st.coll.clone(), st.local_listeners.connections())
+        };
         let Some(source) = source else { return Ok(None) };
         let snapshot = snapshot_kernel_runtime_maps(Some(source.as_ref()), false, false)?;
         let refs = snapshot.refs();
@@ -1434,6 +1551,7 @@ impl KernelRuleRuntime for LinuxKernelRuleRuntime {
         for flows in [refs.flows_v4, refs.flows_old_v4].into_iter().flatten() {
             crate::kernel_runtime_view_linux::count_tc_flows_by_terminal(flows, &mut out)?;
         }
+        local.add_by_terminal(&mut out);
         Ok(Some(out))
     }
 
@@ -1489,6 +1607,17 @@ impl KernelRuleRuntime for LinuxKernelRuleRuntime {
         if self.conf.enable_device_table {
             self.state.lock().device_table_hook = Some(hook);
         }
+    }
+
+    fn refresh_device_nets_v6(&self) {
+        // The routes are read without the lock, which a reconcile waits for.
+        let Some(scope) = self.state.lock().device_v6.net_scope() else { return };
+        let nets = crate::kernel_device_v6_linux::read_device_local_nets_v6(&scope);
+        self.state.lock().device_v6.put_nets(&scope, nets);
+    }
+
+    fn repair_device_v6(&self) {
+        self.repair_device_v6_attachments();
     }
 
     fn plugin_object_refs_for_handoff(&self) -> Vec<crate::plugin_dataplane_linux::LoadedPluginObjectRef> {
@@ -1783,6 +1912,9 @@ impl TcRuntimeState {
         if prepared.is_empty() {
             plugin_desired = kernel_plugin_pipeline_filter_no_rule_plugins(plugin_desired);
         }
+        // A drain without a catalog, as of an engine that got no rules in the
+        // reconcile that has just named them, leaves them.
+        let mut waiting = if plugin_catalog_override.is_some() { Vec::new() } else { std::mem::take(&mut self.plugin_pipeline_waiting) };
         if conf.plugin_pipeline_enabled {
             if let Some((preserved, preserved_states)) =
                 self.plugin_pipeline_desired_for_catalog_failure(&plugin_catalog, &plugin_desired, &plugin_states)
@@ -1793,14 +1925,22 @@ impl TcRuntimeState {
                     plugin_desired = kernel_plugin_pipeline_filter_no_rule_plugins(plugin_desired);
                 }
             }
+            let wanted = kernel_plugin_pipeline_explicit_interfaces(&plugin_desired);
             (plugin_desired, plugin_states, plugin_attachment_targets) =
                 kernel_plugin_pipeline_resolve_explicit_attach_targets(plugin_desired, plugin_states);
+            waiting.extend(kernel_plugin_pipeline_left_out_interfaces(wanted, &plugin_desired));
             self.plugin_pipeline_active = kernel_plugin_pipeline_desired_has_hooks(&plugin_desired);
         }
         merge_kernel_plugin_pipeline_attachment_rule_sets(&mut attachment_rule_sets, &plugin_attachment_targets);
         attachment_rule_sets = attachment_rule_sets.without_gone_links(&kernel_link_index_gone);
         self.log_vanished_attach_links_locked(&attachment_rule_sets);
         let plugin_only_pipeline = prepared.is_empty() && self.plugin_pipeline_active && attachment_rule_sets.has_targets();
+        if prepared.is_empty() && !plugin_only_pipeline {
+            waiting.extend(kernel_plugin_pipeline_vanished_interfaces(&plugin_desired, &kernel_link_index_gone));
+        }
+        waiting.sort();
+        waiting.dedup();
+        self.plugin_pipeline_waiting = waiting;
         if prepared.is_empty() {
             if plugin_only_pipeline {
                 self.state_log.log("kernel dataplane reconcile: no prepared rules, using explicit plugin pipeline attachment(s)".into());
@@ -1979,7 +2119,7 @@ impl TcRuntimeState {
     ) -> KernelRuleApplyResults {
         let conf = self.conf.clone();
         let rules = plan.rules;
-        let mut spec = match load_embedded_kernel_collection_spec_with_settings(conf.load_settings()) {
+        let mut spec = match conf.load_collection_spec() {
             Ok(spec) => spec,
             Err(err) => {
                 let msg = format!("{err:#}");
@@ -1995,8 +2135,7 @@ impl TcRuntimeState {
             return self.fail_reconcile_locked(results, rules, msg, format!("kernel dataplane reconcile: object validation failed: {msg}"));
         }
         let (rules_map_limit, flows_map_limit, nat_map_limit) = limits;
-        let desired_capacities = match apply_kernel_map_capacities_with_occupancy(
-            &mut spec,
+        let desired_capacities = desired_kernel_map_capacities_with_occupancy(
             rules_map_limit,
             flows_map_limit,
             nat_map_limit,
@@ -2006,7 +2145,17 @@ impl TcRuntimeState {
             normalize_kernel_flows_map_limit(conf.flows_map_limit) == 0,
             normalize_kernel_nat_map_limit(conf.nat_map_limit) == 0,
             plan.desired_capacities.ipv6,
-        ) {
+        );
+        // A growth the memory does not give waits (not in Go).
+        let desired_capacities = kernel_runtime_rebuild_map_capacities(
+            "kernel dataplane reconcile",
+            self.coll.as_deref(),
+            &self.current_map_capacities_locked(),
+            desired_capacities,
+            true,
+            &spec,
+        );
+        let desired_capacities = match apply_kernel_map_capacities(&mut spec, &desired_capacities, true).map(|()| desired_capacities) {
             Ok(capacities) => capacities,
             Err(err) => {
                 let msg = format!("{err:#}");
@@ -2405,14 +2554,14 @@ impl TcRuntimeState {
         if let Err(err) = sync_kernel_occupancy_map_from_collection_exact(coll, true) {
             log::printf!("kernel dataplane reconcile: sync tc occupancy counters failed before attach: {err:#}");
         }
-        if let Err(err) = configure_kernel_tc_flow_cache(coll_map(coll, KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME), self.conf.enable_flow_cache) {
+        if let Err(err) = configure_kernel_tc_flow_cache(coll_map(coll, KERNEL_TC_FLOW_CACHE_STATE_MAP_NAME), self.conf.enable_flow_cache, self.lan_sender_marks.on()) {
             log::printf!("kernel dataplane reconcile: configure tc flow cache failed, leaving it off: {err:#}");
         }
         if let Err(err) = sync_kernel_nat_config_map(
             coll_map(coll, KERNEL_NAT_CONFIG_MAP_NAME),
             self.conf.nat_port_min,
             self.conf.nat_port_max,
-            self.conf.nat_config_flags(),
+            self.nat_config_flags_locked(),
         ) {
             let msg = format!("sync kernel nat config map: {err:#}");
             return self.fail_reconcile_locked(results, rules, &msg, format!("kernel dataplane nat config map sync failed: {err:#}"));
@@ -2427,6 +2576,7 @@ impl TcRuntimeState {
             log::printf!("kernel dataplane reconcile: sync egress targets before attach failed: {err:#}");
         }
         self.sync_egress_routes_v6_with_maps_locked(pieces.egress_targets_v6, coll_map(coll, crate::kernel_nptv6_linux::KERNEL_NPTV6_MAP_NAME), None);
+        self.local_listeners.sync(coll, self.conf.load_settings(), &self.egress_target_prepared, prepared);
         // Before the programs attach as well: the terminal table's devices,
         // so a blocked or limited device finds its policy from the first
         // packet (and the flows kept across a restart their device).
@@ -2641,6 +2791,7 @@ impl TcRuntimeState {
         delete_stale_attachments(&old_attachments, &new_attachments);
         self.coll = Some(coll.clone());
         self.attachments = new_attachments;
+        self.unplanned_replies.clear();
         self.prepared_rules = clone_prepared_kernel_rules(prepared);
         self.deferred_flows.replace(plan.flow_purge_plan.deferred.clone());
         self.attachment_rule_sets = attachment_rule_sets;
@@ -2862,7 +3013,7 @@ impl TcRuntimeState {
             coll_map(&coll, KERNEL_NAT_CONFIG_MAP_NAME),
             self.conf.nat_port_min,
             self.conf.nat_port_max,
-            self.conf.nat_config_flags(),
+            self.nat_config_flags_locked(),
         ) {
             return fail(self, &created_attachments, err.context("sync kernel nat config map"));
         }
@@ -2903,7 +3054,6 @@ impl TcRuntimeState {
         // An NPTv6 program stays only where a target still needs it.
         let final_attachments = without_unplanned_nptv6(&final_attachments, &new_attachments);
         let detached_attachments = kernel_attachment_delete_count(&old_attachments, &final_attachments);
-        let preserved_attachments = final_attachments.len() as i64 - new_attachments.len() as i64;
 
         attachment_rule_sets.mark_vanished_ready(&mut forward_ready, &mut reply_ready);
         let running_any = mark_running_prepared_rules(prepared, &forward_ready, &reply_ready, results);
@@ -2913,6 +3063,7 @@ impl TcRuntimeState {
 
         let actual_capacities = self.current_map_capacities_locked();
         self.attachments = final_attachments.clone();
+        self.unplanned_replies = crate::kernel_idle_reply_linux::unplanned_reply_positions(&final_attachments, &new_attachments);
         self.prepared_rules = clone_prepared_kernel_rules(prepared);
         self.deferred_flows.replace(flow_purge_plan.deferred.clone());
         self.attachment_rule_sets = attachment_rule_sets.clone();
@@ -2979,12 +3130,14 @@ impl TcRuntimeState {
                 }
             }
         }
+        let idle_replies = self.detach_idle_replies_after_reconcile_locked();
+        let preserved_attachments = self.attachments.len() as i64 - new_attachments.len() as i64;
         if let Some(metrics) = metrics {
             metrics.applied_entries = prepared.len() as i64;
             metrics.upserts = kernel_dual_stack_rule_map_diff_upsert_count(&diff) as i64;
             metrics.deletes = kernel_dual_stack_rule_map_diff_delete_count(&diff) as i64;
             metrics.attaches = created_attachments.len() as i64;
-            metrics.detaches = detached_attachments as i64;
+            metrics.detaches = (detached_attachments + idle_replies) as i64;
             metrics.preserved = preserved_attachments;
             metrics.flow_purge_deleted = flow_purge_deleted;
             metrics.attach_duration = attach_duration;
@@ -3007,7 +3160,7 @@ impl TcRuntimeState {
             kernel_dual_stack_rule_map_diff_upsert_count(&diff),
             kernel_dual_stack_rule_map_diff_delete_count(&diff),
             created_attachments.len(),
-            detached_attachments,
+            detached_attachments + idle_replies,
             preserved_attachments
         ));
         Ok(())
@@ -3163,6 +3316,7 @@ impl TcRuntimeState {
     /// reset.
     fn reset_runtime_bookkeeping_locked(&mut self) {
         self.attachments = Vec::new();
+        self.unplanned_replies.clear();
         self.prepared_rules = Vec::new();
         self.attachment_rule_sets = KernelAttachmentRuleSets::default();
         self.rules_map_capacity = 0;
@@ -3189,6 +3343,8 @@ impl TcRuntimeState {
             delete_kernel_attachment(att);
         }
         self.remove_egress_routes_v6_locked();
+        self.local_listeners.remove(self.coll.as_deref());
+        self.device_v6.remove();
         self.cleanup_plugin_pipeline_locked();
         clear_kernel_runtime_metadata(KERNEL_ENGINE_TC);
         self.reset_runtime_bookkeeping_locked();
@@ -4252,14 +4408,24 @@ pub fn load_embedded_kernel_collection_spec(enable_traffic_stats: bool) -> Resul
     load_embedded_kernel_collection_spec_with_settings(KernelLoadSettings::traffic_stats(enable_traffic_stats))
 }
 
-/// The embedded object with the given load-time settings.
+/// The embedded object with the given load-time settings, without what
+/// crate::kernel_local_listener_linux and crate::kernel_device_v6_linux
+/// load when it is needed.
 pub fn load_embedded_kernel_collection_spec_with_settings(settings: KernelLoadSettings) -> Result<CollectionSpec> {
-    load_kernel_collection_spec_from_bytes(EMBEDDED_FORWARD_TC_OBJECT, settings)
+    let mut spec = load_embedded_kernel_object_spec(settings)?;
+    crate::kernel_local_listener_linux::strip_local_listener_objects(&mut spec);
+    crate::kernel_device_v6_linux::strip_device_v6_objects(&mut spec);
+    Ok(spec)
+}
+
+/// All of the embedded object with the given load-time settings.
+pub fn load_embedded_kernel_object_spec(settings: KernelLoadSettings) -> Result<CollectionSpec> {
+    load_kernel_collection_spec_from_bytes(&EMBEDDED_FORWARD_TC_OBJECT.get(), settings)
 }
 
 /// `loadEmbeddedKernelCollectionSpec` for the given object bytes (tests
-/// load the object from disk). The terminal table's maps get one entry
-/// each while it is off.
+/// load the object from disk). The maps of the terminal table and of the
+/// handshake times get one entry each while they are off.
 pub fn load_kernel_collection_spec_from_bytes(object: &[u8], settings: KernelLoadSettings) -> Result<CollectionSpec> {
     if object.is_empty() {
         return Err(anyhow!("embedded tc eBPF object is empty; build {KERNEL_TC_OBJECT_NAME} before compiling"));
@@ -4268,6 +4434,7 @@ pub fn load_kernel_collection_spec_from_bytes(object: &[u8], settings: KernelLoa
         CollectionSpec::from_bytes(object).map_err(|err| anyhow::Error::from(err).context("load embedded tc eBPF object"))?;
     spec.set_kernel_load_settings(settings).map_err(|err| anyhow::Error::from(err).context("embedded tc eBPF object"))?;
     veer_ebpf::capacity::apply_terminal_capacities(&mut spec, settings.terminals)
+        .and_then(|()| veer_ebpf::capacity::apply_tcp_latency_capacity(&mut spec, settings.tcp_latency))
         .map_err(|err| anyhow::Error::from(err).context("embedded tc eBPF object"))?;
     if kernel_coarse_clock_supported() {
         spec.use_coarse_clock();
@@ -5908,7 +6075,9 @@ pub mod pending {
 
     pub use crate::kernel_plugin_pipeline_linux::{
         build_kernel_plugin_pipeline_desired_for_runtime, kernel_attachment_rule_sets_for_prepared, kernel_plugin_pipeline_desired_has_hooks,
-        kernel_plugin_pipeline_filter_no_rule_plugins, kernel_plugin_pipeline_resolve_explicit_attach_targets,
+        kernel_plugin_pipeline_explicit_interfaces, kernel_plugin_pipeline_filter_no_rule_plugins, kernel_plugin_pipeline_left_out_interfaces,
+        kernel_plugin_pipeline_vanished_interfaces,
+        kernel_plugin_pipeline_resolve_explicit_attach_targets,
         merge_kernel_plugin_pipeline_attachment_rule_sets, KernelAttachmentRuleSets, KernelPluginPipelineCoreConfig,
         KernelPluginPipelineDesiredPlugin, KernelPluginPipelineRebuildRestore, KERNEL_PLUGIN_PIPELINE_ATTACH_EGRESS,
         KERNEL_PLUGIN_PIPELINE_ATTACH_INGRESS, KERNEL_TC_PLUGIN_CONFIG_ENTRIES,
@@ -5939,7 +6108,7 @@ pub mod pending {
 
     pub use crate::kernel_runtime_chain_linux::new_ordered_kernel_rule_runtime;
     pub use crate::kernel_runtime_degraded_linux::{
-        kernel_runtime_ipv6_maps_growth_ready, kernel_runtime_needs_map_growth, prepared_kernel_rules_need_egress_nat_auto_map_floors,
+        kernel_runtime_ipv6_maps_growth_ready, kernel_runtime_needs_map_growth, kernel_runtime_rebuild_map_capacities, prepared_kernel_rules_need_egress_nat_auto_map_floors,
         tc_kernel_runtime_configured_map_limits, KERNEL_RUNTIME_DEGRADED_SOURCE_HOT_RESTART, KERNEL_RUNTIME_DEGRADED_SOURCE_LIVE_PRESERVE, KERNEL_RUNTIME_DEGRADED_SOURCE_NONE,
     };
     pub use crate::kernel_runtime_hotrestart_linux::{
@@ -5992,7 +6161,7 @@ pub mod pending {
     pub use crate::kernel_bridge_neighbor_keepalive_linux::BridgeNeighborKeepalive;
     pub use crate::kernel_bridge_path_hold_linux::{log_kernel_path_holds, KernelBridgePathHold, KernelFlowRevisionSet};
     pub use crate::kernel_capacity::{
-        apply_kernel_map_capacities_with_occupancy, desired_kernel_map_capacities_with_occupancy, kernel_flow_maintenance_family_budgets,
+        apply_kernel_map_capacities, desired_kernel_map_capacities_with_occupancy, kernel_flow_maintenance_family_budgets,
         kernel_ipv6_maps_wanted, kernel_map_is_placeholder, to_kernel_cap_count_snapshot, KernelMapCapacities,
     };
     pub use crate::kernel_dualstack_maps_linux::{
@@ -6403,7 +6572,7 @@ mod tests {
             eprintln!("skipped: forward-tc-bpf.o was not embedded");
             return None;
         }
-        Some(CollectionSpec::from_bytes(EMBEDDED_FORWARD_TC_OBJECT).expect("parse the embedded tc object"))
+        Some(CollectionSpec::from_bytes(&EMBEDDED_FORWARD_TC_OBJECT.get()).expect("parse the embedded tc object"))
     }
 
     fn empty_map_spec(name: &str) -> MapSpec {
@@ -6500,13 +6669,26 @@ mod tests {
         }
     }
 
+    /// The kernel refuses a program that uses more than 64 maps
+    /// (MAX_USED_MAPS), and the largest use all of them.
+    #[test]
+    fn no_program_uses_more_maps_than_the_kernel_takes() {
+        let Some(_) = embedded_spec() else { return };
+        let settings = KernelLoadSettings { traffic_stats: true, terminals: true, terminal_pacing: true, tcp_latency: true, ..Default::default() };
+        let spec = load_embedded_kernel_object_spec(settings).unwrap();
+        for (name, program) in &spec.programs {
+            let maps: BTreeSet<String> = program.map_references().into_iter().collect();
+            assert!(maps.len() <= 64, "{name} uses {} maps", maps.len());
+        }
+    }
+
     /// The terminal table's setting folds into the object, and its maps
     /// get one entry each while it is off.
     #[test]
     fn the_device_table_setting_folds_and_sizes_its_maps() {
         let Some(_) = embedded_spec() else { return };
         for terminals in [false, true] {
-            let settings = KernelLoadSettings { traffic_stats: false, terminals, bridge_kfunc: false };
+            let settings = KernelLoadSettings { terminals, ..Default::default() };
             let spec = load_embedded_kernel_collection_spec_with_settings(settings).unwrap();
             validate_kernel_collection_spec(Some(&spec)).unwrap();
             let value = spec.variable_value(veer_ebpf::fold::TERMINALS_VARIABLE).expect("the load-time setting");
@@ -6515,6 +6697,34 @@ mod tests {
             assert_eq!(sizes, if terminals { vec![4095, 4096, 4096] } else { vec![1, 1, 1] });
             let conf = TcRuntimeConf { enable_device_table: terminals, ..Default::default() };
             assert_eq!(conf.load_settings(), settings);
+        }
+    }
+
+    /// The same for the handshake times.
+    #[test]
+    fn the_tcp_latency_setting_folds_and_sizes_its_map() {
+        let Some(_) = embedded_spec() else { return };
+        for tcp_latency in [false, true] {
+            let conf = TcRuntimeConf { enable_tcp_latency: tcp_latency, ..Default::default() };
+            let spec = conf.load_collection_spec().unwrap();
+            let value = spec.variable_value(veer_ebpf::fold::TCP_LATENCY_VARIABLE).expect("the load-time setting");
+            assert_eq!(value, &(tcp_latency as u32).to_ne_bytes());
+            assert_eq!(spec.maps[names::TCP_LATENCY].max_entries, if tcp_latency { 2048 } else { 1 });
+        }
+    }
+
+    /// The reply next-hop cache is a placeholder unless its experimental
+    /// path is on; the programs test the same flag before they use it.
+    #[test]
+    fn the_reply_l2_cache_is_sized_only_for_its_experimental_path() {
+        let Some(object) = embedded_spec() else { return };
+        let full = object.maps[names::REPLY_L2_CACHE_V4].max_entries;
+        assert_eq!(full, 131072);
+        for enable_reply_l2_cache in [false, true] {
+            let conf = TcRuntimeConf { enable_reply_l2_cache, ..Default::default() };
+            let spec = conf.load_collection_spec().unwrap();
+            assert_eq!(spec.maps[names::REPLY_L2_CACHE_V4].max_entries, if enable_reply_l2_cache { full } else { 1 });
+            assert_eq!(conf.nat_config_flags() & KERNEL_NAT_CONFIG_FLAG_TC_REPLY_L2_CACHE != 0, enable_reply_l2_cache);
         }
     }
 
@@ -7007,8 +7217,14 @@ mod tests {
             ("xdp", false, load_embedded_xdp_collection_spec, validate_xdp_collection_spec),
             ("xdp-stats", true, load_embedded_xdp_collection_spec, validate_xdp_collection_spec),
         ];
-        for (name, enable_traffic_stats, load, validate) in cases {
-            let spec = load(enable_traffic_stats).unwrap_or_else(|err| panic!("{name}: load embedded collection spec: {err:#}"));
+        let mut specs: Vec<(&str, Result<CollectionSpec>, Validate)> = cases.map(|(name, stats, load, validate)| (name, load(stats), validate)).into();
+        // What device_table loads instead, as far as this kernel can pace.
+        for (name, traffic_stats) in [("tc-devices", false), ("tc-devices-stats", true)] {
+            let settings = KernelLoadSettings { traffic_stats, terminals: true, terminal_pacing: kernel_terminal_pacing_available(), tcp_latency: true, bridge_kfunc: false };
+            specs.push((name, load_embedded_kernel_collection_spec_with_settings(settings), validate_kernel_collection_spec));
+        }
+        for (name, spec, validate) in specs {
+            let spec = spec.unwrap_or_else(|err| panic!("{name}: load embedded collection spec: {err:#}"));
             validate(Some(&spec)).unwrap_or_else(|err| panic!("{name}: validate embedded collection spec: {err:#}"));
             // With the IPv6 maps sized, and as the one-entry placeholders of
             // a runtime without IPv6 rules.

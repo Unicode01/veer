@@ -4,6 +4,7 @@
 //! map and durable operations.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
 use veer_plugin::testing::{FakeHost, Harness};
@@ -89,12 +90,23 @@ struct World {
     sysctl: BTreeMap<String, f64>,
     ignore_create_alias: bool,
     inventory: Vec<Value>,
+    link_list_fails: bool,
     routes: Value,
     offloads: Value,
     vnet_header: bool,
     legacy_net_info: bool,
     procs: BTreeMap<String, Value>,
+    /// What each process was started with, and by which plugin instance.
+    owners: BTreeMap<String, (Value, u64)>,
+    /// Raised by an update of the plugin: the host then lets the old
+    /// instance's processes end.
+    instance: u64,
     specs: Vec<Value>,
+    /// The process id of every core that really began to run.
+    started: Vec<String>,
+    /// A core starts at the present time, not long ago: its TUN is not
+    /// overdue yet.
+    starts_now: bool,
     delayed: bool,
     secrets: BTreeMap<String, String>,
     map: BTreeMap<String, String>,
@@ -152,7 +164,10 @@ fn install_adapters(fake: &Arc<FakeHost>, w: &W, opts: &Opts) {
         Ok(merge(json!({"os": "linux", "arch": "amd64", "available_features": features, "features": []}), info.clone()))
     });
     let s = w.clone();
-    fake.adapter("net.link.list", move |_| Ok(json!(s.lock().unwrap().inventory)));
+    fake.adapter("net.link.list", move |_| {
+        let st = s.lock().unwrap();
+        if st.link_list_fails { Err("net.link.list: interrupted".to_string()) } else { Ok(json!(st.inventory)) }
+    });
     let s = w.clone();
     fake.adapter("net.link.get", move |args| {
         let mut st = s.lock().unwrap();
@@ -380,10 +395,20 @@ fn install_adapters(fake: &Arc<FakeHost>, w: &W, opts: &Opts) {
     fake.adapter("process.start", move |args| {
         let mut st = s.lock().unwrap();
         let spec = args[0].clone();
-        st.specs.push(spec.clone());
         let id = js::string(&spec["id"]);
+        // As the host: only the instance that started it, with what it was
+        // started with, gets a process as it is.
+        let mut identity = spec.clone();
+        identity.as_object_mut().unwrap().remove("files");
+        let owner = (identity, st.instance);
+        if st.procs.contains_key(&id) && st.owners.get(&id).is_some_and(|started| *started != owner) {
+            return Err("process id is already owned by another specification or generation; stop it first".to_string());
+        }
+        st.specs.push(spec.clone());
         if !st.procs.contains_key(&id) {
-            let started = 1000 * st.specs.len() as u64;
+            st.started.push(id.clone());
+            st.owners.insert(id.clone(), owner);
+            let started = if st.starts_now { crate::now() as u64 } else { 1000 * st.specs.len() as u64 };
             st.procs.insert(id.clone(), json!({"id": id, "state": "running", "pid": 100, "starts": 1, "started_at": started}));
             if !st.delayed {
                 let index = st.next;
@@ -404,6 +429,7 @@ fn install_adapters(fake: &Arc<FakeHost>, w: &W, opts: &Opts) {
         p["starts"] = json!(js::number(&p["starts"]) as u64 + 1);
         p["started_at"] = json!(js::number(&p["started_at"]) as u64 + 1000);
         st.procs.insert(id.clone(), p.clone());
+        st.started.push(id.clone());
         let name = format!("vtun{}", &id[4..]);
         st.links.retain(|l| l["ifname"] != json!(name));
         let index = st.next;
@@ -454,6 +480,11 @@ fn install_adapters(fake: &Arc<FakeHost>, w: &W, opts: &Opts) {
         let mut st = s.lock().unwrap();
         let ops = js::array(&args[0]["operations"]);
         assert!(ops.len() <= 256, "transaction of {} operations", ops.len());
+        // As the host: an entry once per transaction.
+        let slots: std::collections::BTreeSet<String> = ops.iter().map(|op| format!("{} {} {}", op["object"], op["map"], op["key"])).collect();
+        if slots.len() != ops.len() {
+            return Err("ebpf.mapTransaction: duplicate map slot".to_string());
+        }
         if ops.iter().any(|op| op["object"] == "vpn_steer") {
             if st.steer_unloaded {
                 return Err("ebpf.mapTransaction: plugin runtime target is not loaded".to_string());
@@ -1552,6 +1583,36 @@ fn exit_requests_ask_the_exit_dns_list() {
     assert!(logs.iter().all(|t| !t.contains("s3cret") && !t.contains("sub.example.com")), "{logs:?}");
 }
 
+/// The host keeps sixteen worker names of a plugin for as long as it runs,
+/// and an exit may be deleted and made anew any number of times.
+#[test]
+fn the_health_workers_go_by_the_slot() {
+    let mut h = vpn("mihomo");
+    let names = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+    let (known, w) = (names.clone(), h.w.clone());
+    h.fake().adapter("worker.dispatch", move |args| {
+        let mut known = known.lock().unwrap();
+        if known.len() == 16 && !known.contains(&js::string(&args[0])) {
+            return Err("plugin worker limit reached: 16".to_string());
+        }
+        known.insert(js::string(&args[0]));
+        w.lock().unwrap().dispatched.push(args[2].clone());
+        Ok(json!({"queued": true, "worker": args[0], "handler": args[1]}))
+    });
+    h.fake().adapter("net.http.request", |_| Ok(json!({"status_code": 204})));
+    let config = h.fake().data("profiles", "default");
+    for round in 0..20 {
+        let key = format!("exit{round}");
+        h.st().secrets.insert(format!("core_{key}"), core_config("mihomo"));
+        h.set_profile(&key, config.clone(), true);
+        h.act("apply", json!({"key": key}));
+        h.act("health_check", json!({"key": key}));
+        h.act("teardown", json!({"key": key}));
+        h.act("delete_profile", json!({"key": key}));
+    }
+    assert_eq!(names.lock().unwrap().iter().cloned().collect::<Vec<_>>(), ["health_1"]);
+}
+
 #[test]
 fn health_uses_the_applied_wan_and_does_not_mutate_forwarding() {
     for driver in ["wireguard", "mihomo", "sing_box"] {
@@ -2616,11 +2677,15 @@ fn vpn_recovers_chained_exits_front_first_and_rebinds_on_a_rebuilt_front() {
     h.st().links.clear();
     h.st().procs.clear();
     h.fail(|r| js::string(&r["command"]).ends_with("/wg"));
-    let err = h.try_reconcile().unwrap_err();
-    assert!(err.contains("bmid: [upstream_exit_down]") && err.contains("aback: [upstream_exit_down]"), "{err}");
+    // One broken exit does not fail the host's pass, which would refuse the
+    // update of every plugin and take the status back.
+    h.reconcile();
     assert!(h.proc("bmid").is_null());
     assert!(h.proc("aback").is_null());
-    assert_eq!(h.status("bmid")["error_code"], "upstream_exit_down");
+    for key in ["bmid", "aback"] {
+        assert_eq!((h.status(key)["phase"].clone(), h.status(key)["error_code"].clone()), (json!("error"), json!("upstream_exit_down")), "{key}");
+    }
+    assert!(h.timers().contains_key("tunnel_retry"));
     // Once the front is back, the next reconcile restores the whole chain.
     h.unfail();
     h.reconcile();
@@ -3188,8 +3253,11 @@ fn generated_configurations_pass_the_real_core_check() {
             }
             for opts in all {
                 let v = create(driver, &link, json!(selected), opts, via.clone());
-                let p = json!({"driver": driver, "slot": 1, "interface": "vtuncheck", "mtu": 1420, "upstream_interface": "lo"});
+                // `kernel_tcp`, with some of them.
+                let tcp = if v["options"]["block_quic"] == true { json!(crate::inbounds::tcp_port(1)) } else { Value::Null };
+                let p = json!({"driver": driver, "slot": 1, "interface": "vtuncheck", "mtu": 1420, "upstream_interface": "lo", "tcp_port": tcp});
                 let config = js::string(&drivers::build(&p, Some(&v.to_string()), None).unwrap()["config"]);
+                assert_eq!(config.contains("veer-tcp"), !tcp.is_null());
                 let file = dir.join("config.json");
                 std::fs::write(&file, config).unwrap();
                 let args: Vec<String> = if driver == "mihomo" {
@@ -3271,6 +3339,9 @@ fn rule_set_configurations_pass_the_real_core_check_in_a_work_dir() {
 }
 
 mod core;
+mod lifecycle;
+mod random;
+mod reload;
 mod steer;
 mod subs;
 mod wgserver;
@@ -3491,7 +3562,8 @@ fn hex(bytes: &[u8]) -> String {
 type Served = Arc<Mutex<BTreeMap<String, Result<Value, String>>>>;
 type Seen = Arc<Mutex<Vec<Value>>>;
 
-/// A host serving rule-set downloads by URL and keeping what files.put
+/// A host serving rule-set downloads by URL (the cores' control APIs do not
+/// answer, and those requests are not kept) and keeping what files.put
 /// writes (files.stat and files.read answer from it, reads in pieces of at
 /// most `max_bytes`); the digest follows the content.
 fn serve_rule_downloads(h: &Env) -> (Served, Seen, Seen) {
@@ -3500,8 +3572,12 @@ fn serve_rule_downloads(h: &Env) -> (Served, Seen, Seen) {
     let stored: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::default();
     let (s, r) = (served.clone(), requests.clone());
     h.fake().adapter("net.http.request", move |args| {
+        let url = js::string(&args[0]["url"]);
+        if url.starts_with("http://127.0.0.1:") {
+            return Err("connect: connection refused".into());
+        }
         r.lock().unwrap().push(args[0].clone());
-        s.lock().unwrap().get(&js::string(&args[0]["url"])).cloned().unwrap_or_else(|| Err("no route to host".into()))
+        s.lock().unwrap().get(&url).cloned().unwrap_or_else(|| Err("no route to host".into()))
     });
     let info = |name: &Value, body: &[u8]| {
         use std::hash::{Hash, Hasher};
@@ -3534,6 +3610,26 @@ fn unhex_test(text: &str) -> Vec<u8> {
 }
 
 #[test]
+fn downloads_without_an_exit_leave_by_the_default_uplink() {
+    let mut h = vpn_files("mihomo", &[]);
+    let (served, requests, _) = serve_rule_downloads(&h);
+    let link = |name: &str, addresses: Value| json!({"name": name, "kind": "device", "up": true, "addresses": addresses});
+    let links = json!([link("br-lan", json!(["192.168.1.1/24", "2001:db8:1::1/64"])), link("eth0", json!(["203.0.113.2/24"])), link("wan6", json!(["2001:db8:2::2/64"]))]);
+    h.fake().adapter("net.link.list", move |_| Ok(links.clone()));
+    served.lock().unwrap().insert("https://rules.example/cn.txt".into(), Ok(json!({"status_code": 200, "body_text": "1.0.1.0/24\n"})));
+    h.act("ruleset_source_save", json!({"name": "cn.txt", "url": "https://rules.example/cn.txt", "interval_hours": 0}));
+    let mut interface = |sources: fn() -> Vec<IpAddr>| {
+        h.h.plugin.default_sources = sources;
+        h.act("ruleset_update", json!({"name": "cn.txt"}));
+        js::string(&requests.lock().unwrap().last().unwrap()["interface"])
+    };
+    assert_eq!(interface(|| vec!["203.0.113.2".parse().unwrap(), "2001:db8:2::2".parse().unwrap()]), "eth0");
+    assert_eq!(interface(|| vec!["2001:db8:2::2".parse().unwrap()]), "wan6", "an IPv6-only uplink");
+    assert_eq!(interface(|| vec!["198.51.100.7".parse().unwrap()]), "br-lan", "unknown: the first one, as before");
+    assert_eq!(interface(Vec::new), "br-lan");
+}
+
+#[test]
 fn vpn_remote_rule_sets_download_check_replace_and_restart_their_cores() {
     let mut h = vpn_files("mihomo", &["cn.mrs", "other.yaml"]);
     let (served, requests, puts) = serve_rule_downloads(&h);
@@ -3551,7 +3647,8 @@ fn vpn_remote_rule_sets_download_check_replace_and_restart_their_cores() {
     assert!(h.timers().contains_key("vpn_rulesets"));
 
     // The timer downloads it through the host routes, checks it, writes it
-    // and restarts the core that reads it; the restart copies the new file.
+    // and, as this core's control API does not answer, restarts the core;
+    // the restart copies the new file (tests/reload.rs has the reloads).
     served.lock().unwrap().insert(url.into(), Ok(json!({"status_code": 200, "body_hex": "28b52ffd0102"})));
     h.timer("vpn_rulesets");
     let request = requests.lock().unwrap().last().cloned().unwrap();
@@ -3782,6 +3879,132 @@ fn vpn_imports_uploaded_cores_and_drops_the_upload() {
     let names: Vec<String> = deleted.lock().unwrap().iter().map(|d| js::string(&d["name"])).collect();
     assert_eq!(names, ["sing-box-1.12.0-linux-amd64.tar.gz", "mihomo-linux-amd64.gz", "Xray-linux-64.zip", "mihomo", "x.zip"]);
     assert!(deleted.lock().unwrap().iter().all(|d| d["area"] == "cores"));
+}
+
+const PROXY_FEATURES: [&str; 4] = ["control.http_proxy.v1", "control.process_binaries.proxy.v1", "control.process_binaries.interface.v1", "control.files.v1"];
+
+#[test]
+fn vpn_downloads_go_through_proxies() {
+    let mut h = vpn_with("mihomo", json!({}), Opts { features: Some(PROXY_FEATURES.to_vec()), ..Opts::default() });
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let r = requests.clone();
+    h.fake().adapter("net.http.request", move |args| {
+        r.lock().unwrap().push(args[0].clone());
+        Err("proxy 192.168.1.2:1080: connect: connection refused".into())
+    });
+    // The proxy on the LAN is reached over the LAN, whatever the uplink is.
+    h.h.plugin.source_for = |target| match target.ip().to_string().as_str() {
+        "192.168.1.2" => Some("192.168.1.1".parse().unwrap()),
+        "192.168.1.1" => Some("192.168.1.1".parse().unwrap()),
+        _ => None,
+    };
+    h.h.plugin.default_sources = || vec!["198.51.100.2".parse().unwrap()];
+    h.fake().adapter("net.link.list", |_| {
+        Ok(json!([
+            {"name": "eth0", "ifindex": 2, "kind": "", "up": true, "addresses": ["198.51.100.2/24"]},
+            {"name": "br-lan", "ifindex": 3, "kind": "bridge", "up": true, "addresses": ["192.168.1.1/24"]}
+        ]))
+    });
+    h.apply();
+    let last = || requests.lock().unwrap().last().cloned().unwrap();
+    let login = |request: &Value| (js::text(&request["proxy"]), js::text(&request["proxy_username"]), js::text(&request["proxy_password"]));
+    let full = |url: &str| (url.to_string(), "someone".to_string(), "hid den".to_string());
+
+    // A subscription: the password is in the secret, not in the record.
+    let url = "https://sub.example.com/list?token=s3cret";
+    let proxy = "socks5://192.168.1.2:1080";
+    h.act("sub_save", json!({"key": "s", "url": url, "proxy": proxy, "proxy_username": "someone", "proxy_password": "hid den"}));
+    let record = h.fake().data("subscriptions", "s");
+    assert_eq!((record["proxy"].as_str(), record["proxy_username"].as_str(), record["has_proxy_password"].as_bool()), (Some(proxy), Some("someone"), Some(true)));
+    assert!(!record.to_string().contains("hid den"));
+    let err = h.act_err("sub_refresh", json!({"key": "s"}));
+    assert!(err.contains("sub_fetch_failed") && err.contains("192.168.1.2:1080") && !err.contains("hid den"), "{err}");
+    assert_eq!((last()["interface"].as_str(), last()["url"].as_str(), login(&last())), (Some("br-lan"), Some(url), full(proxy)));
+    // An interface of its own, then an exit.
+    h.act("sub_save", json!({"key": "s", "proxy": proxy, "proxy_username": "someone", "interface": "eth0"}));
+    h.act_err("sub_refresh", json!({"key": "s"}));
+    assert_eq!((last()["interface"].as_str(), last()["url"].as_str(), login(&last())), (Some("eth0"), Some(url), full(proxy)), "what is left out is kept");
+    // This host itself is out of reach, under any of its addresses.
+    for local in ["http://127.0.0.1:7890", "socks5://localhost:7890", "http://[::1]:7890"] {
+        assert!(h.act_err("sub_save", json!({"key": "s", "proxy": local})).contains("proxy_local"), "{local}");
+    }
+    let before = requests.lock().unwrap().len();
+    h.act("sub_save", json!({"key": "s", "proxy": "http://192.168.1.1:7890", "interface": "eth0"}));
+    assert!(h.act_err("sub_refresh", json!({"key": "s"})).contains("proxy_local"));
+    assert_eq!(requests.lock().unwrap().len(), before);
+    h.act("sub_save", json!({"key": "s", "proxy": "http://203.0.113.9:3128", "via_exit": "default"}));
+    h.act_err("sub_refresh", json!({"key": "s"}));
+    assert_eq!(last()["interface"], h.lease()["plan"]["local"]);
+    // The password went with the user name.
+    h.act("sub_save", json!({"key": "s", "proxy": proxy, "proxy_username": "someone"}));
+    assert_eq!(h.fake().data("subscriptions", "s")["has_proxy_password"], false);
+    h.act("sub_save", json!({"key": "s", "proxy": "http://203.0.113.9:3128"}));
+    assert!(h.act_err("sub_refresh", json!({"key": "s"})).contains("No route to the proxy"));
+    h.act("sub_save", json!({"key": "s"}));
+    h.act_err("sub_refresh", json!({"key": "s"}));
+    assert_eq!((last()["interface"].as_str(), last()["proxy"].is_null()), (Some("eth0"), true));
+    assert!(h.act_err("sub_save", json!({"key": "s", "proxy": "https://192.168.1.2:443"})).contains("proxy_invalid"));
+
+    // A rule set: the host keeps the password field encrypted.
+    h.act("ruleset_source_save", json!({"name": "cn.yaml", "url": "https://rules.example/cn.yaml", "proxy": proxy, "proxy_username": "someone", "proxy_password": "hid den"}));
+    h.act("ruleset_source_save", json!({"name": "cn.yaml", "proxy": proxy, "proxy_username": "someone"}));
+    h.act_err("ruleset_update", json!({"name": "cn.yaml"}));
+    assert_eq!((last()["interface"].as_str(), login(&last())), (Some("br-lan"), full(proxy)));
+    assert_eq!(h.fake().data("ruleset_sources", "cn.yaml")["has_proxy_password"], true);
+    h.act("ruleset_source_save", json!({"name": "cn.yaml"}));
+    h.act_err("ruleset_update", json!({"name": "cn.yaml"}));
+    assert_eq!((last()["interface"].as_str(), last()["proxy"].is_null()), (Some("eth0"), true));
+    assert_eq!(h.fake().data("ruleset_sources", "cn.yaml")["proxy_password"], "");
+}
+
+#[test]
+fn vpn_downloads_cores_through_a_proxy_it_remembers() {
+    let mut h = vpn_with("mihomo", json!({}), Opts { features: Some(PROXY_FEATURES.to_vec()), ..Opts::default() });
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let r = requests.clone();
+    h.fake().adapter("process.binaryInstall", move |args| {
+        r.lock().unwrap().push(args[0].clone());
+        Ok(json!({"install": {"state": "resolving"}}))
+    });
+    h.fake().adapter("process.binaryStatus", |_| Ok(json!({"version": "1.19.33"})));
+    h.h.plugin.source_for = |_| Some("192.168.1.1".parse().unwrap());
+    h.fake().adapter("net.link.list", |_| Ok(json!([{"name": "br-lan", "ifindex": 3, "kind": "bridge", "up": true, "addresses": ["192.168.1.1/24"]}])));
+    h.apply();
+    let last = || requests.lock().unwrap().last().cloned().unwrap();
+    let proxy = "http://192.168.1.2:7890";
+    h.act("core_install", json!({"driver": "mihomo", "proxy": proxy, "proxy_username": "someone", "proxy_password": "hidden"}));
+    assert_eq!((last()["proxy"].as_str(), last()["proxy_username"].as_str(), last()["proxy_password"].as_str()), (Some(proxy), Some("someone"), Some("hidden")));
+    assert_eq!(last()["interface"], "br-lan", "the proxy is on the LAN");
+    let status = h.act("core_status", json!({"driver": "xray"}));
+    assert_eq!(status["download_proxy"], json!({"proxy": proxy, "proxy_username": "someone", "has_proxy_password": true}));
+    assert!(!status.to_string().contains("hidden"));
+    // The password is kept, also on the way through an exit.
+    h.act("core_install", json!({"driver": "sing_box", "proxy": proxy, "proxy_username": "someone", "via_exit": "default"}));
+    assert_eq!((last()["proxy_password"].as_str(), last()["interface"].clone()), (Some("hidden"), h.lease()["plan"]["local"].clone()));
+    // A caller that knows nothing of proxies downloads directly and leaves
+    // the saved one alone; an empty one forgets it.
+    h.act("core_install", json!({"driver": "mihomo"}));
+    assert!(last()["proxy"].is_null());
+    assert_eq!(h.act("core_status", json!({"driver": "mihomo"}))["download_proxy"]["proxy"], proxy);
+    h.act("core_install", json!({"driver": "mihomo", "proxy": ""}));
+    assert!(last()["proxy"].is_null());
+    assert!(h.act("core_status", json!({"driver": "mihomo"}))["download_proxy"].is_null());
+    let count = requests.lock().unwrap().len();
+    assert!(h.act_err("core_install", json!({"driver": "mihomo", "proxy": "192.168.1.2:7890"})).contains("proxy_invalid"));
+    assert_eq!(requests.lock().unwrap().len(), count);
+}
+
+#[test]
+fn vpn_refuses_proxies_on_hosts_that_would_ignore_them() {
+    let mut h = vpn_with("mihomo", json!({}), Opts { features: Some(vec!["control.files.v1"]), ..Opts::default() });
+    for (action, payload) in [
+        ("sub_save", json!({"key": "s", "url": "https://sub.example.com/x", "proxy": "http://192.168.1.2:1"})),
+        ("ruleset_source_save", json!({"name": "cn.yaml", "url": "https://rules.example/cn.yaml", "proxy": "http://192.168.1.2:1"})),
+        ("core_install", json!({"driver": "mihomo", "proxy": "http://192.168.1.2:1"})),
+    ] {
+        assert!(h.act_err(action, payload).contains("proxy_unsupported"), "{action}");
+    }
+    assert!(h.fake().records("subscriptions").is_empty());
 }
 
 #[test]

@@ -4,6 +4,7 @@
 pub(crate) mod fixtures;
 
 mod dhcpv4;
+mod fuzz;
 mod ipv6;
 mod ipv6_runtime;
 

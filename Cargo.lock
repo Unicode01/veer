@@ -2662,7 +2662,6 @@ dependencies = [
  "object",
  "regex",
  "ring",
- "rusqlite",
  "rustix",
  "rustls",
  "serde_json",
@@ -2671,15 +2670,38 @@ dependencies = [
  "tar",
  "tokio",
  "tokio-rustls",
+ "veer-builtin-plugins",
  "veer-ebpf",
  "veer-gocompat",
  "veer-icmp",
  "veer-managednet",
  "veer-model",
  "veer-netservice",
+ "veer-plugin",
  "veer-store",
  "veer-sys",
  "veer-unixcrypt",
+]
+
+[[package]]
+name = "veer-builtin-plugins"
+version = "0.0.1"
+dependencies = [
+ "serde_json",
+ "veer-plugin-ddns",
+ "veer-plugin-dns-core",
+ "veer-plugin-firewall",
+ "veer-plugin-lan-core",
+ "veer-plugin-multiwan",
+ "veer-plugin-packet-observer",
+ "veer-plugin-pppoe-client",
+ "veer-plugin-qos",
+ "veer-plugin-router-wizard",
+ "veer-plugin-upnp",
+ "veer-plugin-vpn-core",
+ "veer-plugin-vtolocal",
+ "veer-plugin-wan-core",
+ "veer-plugin-worker",
 ]
 
 [[package]]
@@ -2697,6 +2719,9 @@ dependencies = [
 [[package]]
 name = "veer-gocompat"
 version = "0.0.1"
+dependencies = [
+ "veer-plugin",
+]
 
 [[package]]
 name = "veer-icmp"
@@ -2733,6 +2758,7 @@ dependencies = [
  "serde_json",
  "veer-gocompat",
  "veer-model",
+ "veer-plugin",
  "veer-sys",
 ]
 
@@ -2746,7 +2772,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-ddns"
-version = "0.1.3"
+version = "0.2.3"
 dependencies = [
  "serde_json",
  "veer-plugin",
@@ -2754,11 +2780,18 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-dns-core"
-version = "0.2.4"
+version = "0.7.3"
 dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
+ "miniz_oxide",
  "mio",
+ "rustls",
  "socket2",
+ "tokio",
+ "tokio-rustls",
  "veer-plugin",
 ]
 
@@ -2771,7 +2804,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-firewall"
-version = "1.2.5"
+version = "1.2.10"
 dependencies = [
  "serde_json",
  "veer-plugin",
@@ -2779,14 +2812,14 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-lan-core"
-version = "1.6.3"
+version = "1.7.6"
 dependencies = [
  "veer-plugin",
 ]
 
 [[package]]
 name = "veer-plugin-multiwan"
-version = "0.1.4"
+version = "0.1.8"
 dependencies = [
  "serde_json",
  "veer-plugin",
@@ -2794,14 +2827,14 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-packet-observer"
-version = "0.2.3"
+version = "0.2.5"
 dependencies = [
  "veer-plugin",
 ]
 
 [[package]]
 name = "veer-plugin-pppoe-client"
-version = "1.13.4"
+version = "1.13.14"
 dependencies = [
  "serde_json",
  "veer-plugin",
@@ -2809,21 +2842,21 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-qos"
-version = "0.1.3"
+version = "0.2.3"
 dependencies = [
  "veer-plugin",
 ]
 
 [[package]]
 name = "veer-plugin-router-wizard"
-version = "0.6.4"
+version = "0.6.9"
 dependencies = [
  "veer-plugin",
 ]
 
 [[package]]
 name = "veer-plugin-upnp"
-version = "0.1.3"
+version = "0.1.6"
 dependencies = [
  "mio",
  "serde_json",
@@ -2833,22 +2866,23 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-vpn-core"
-version = "0.18.2"
+version = "0.24.5"
 dependencies = [
+ "miniz_oxide",
  "serde_json",
  "veer-plugin",
 ]
 
 [[package]]
 name = "veer-plugin-vtolocal"
-version = "1.3.4"
+version = "1.3.7"
 dependencies = [
  "veer-plugin",
 ]
 
 [[package]]
 name = "veer-plugin-wan-core"
-version = "1.8.5"
+version = "1.8.10"
 dependencies = [
  "veer-plugin",
 ]
@@ -2870,9 +2904,11 @@ name = "veer-store"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "crc32fast",
  "rusqlite",
  "serde_json",
  "veer-gocompat",
+ "veer-plugin",
 ]
 
 [[package]]
@@ -2886,6 +2922,7 @@ dependencies = [
  "tokio",
  "veer-gocompat",
  "veer-model",
+ "veer-plugin",
 ]
 
 [[package]]

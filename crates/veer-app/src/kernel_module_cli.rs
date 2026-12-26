@@ -5,7 +5,7 @@
 //! flags are Go's `flag.FlagSet` (ContinueOnError, output to stderr),
 //! veer-gocompat's `flag::FlagSet`. Not in Go: `veer kfuncs dkms`, `build
 //! --dkms-output` and the DKMS and automatic build lines of `status`
-//! (docs/KERNEL.md "内核升级后自动重编").
+//! (docs/KERNEL.md "Rebuilding automatically after a kernel upgrade").
 
 use std::io::Write;
 
@@ -242,6 +242,10 @@ pub fn run_kernel_helper_dkms_cli(args: &[String], stdout: &mut dyn Write, stder
         write_kernel_helper_cli_usage(stderr);
         return Err(anyhow!("kfuncs dkms: install or remove is required"));
     };
+    if matches!(action, "help" | "-h" | "--help") {
+        write_kernel_helper_cli_usage(stdout);
+        return Ok(());
+    }
     if !matches!(action, "install" | "remove") {
         write_kernel_helper_cli_usage(stderr);
         return Err(anyhow!("unknown kfuncs dkms subcommand {}", quote(action)));
@@ -296,6 +300,14 @@ mod tests {
         let (_, result) = run_kernel_helper_cli(&args(&["kfuncs", "help"]), &mut usage, &mut err);
         assert!(result.is_ok());
         assert!(String::from_utf8_lossy(&usage).contains("veer kfuncs build"));
+        for help in ["help", "-h", "--help"] {
+            let (mut usage, mut err) = (Vec::new(), Vec::new());
+            let (_, result) = run_kernel_helper_cli(&args(&["kfuncs", "dkms", help]), &mut usage, &mut err);
+            assert!(result.is_ok() && err.is_empty(), "{help}");
+            assert!(String::from_utf8_lossy(&usage).contains("veer kfuncs dkms install"), "{help}");
+        }
+        let (_, result) = run_kernel_helper_cli(&args(&["kfuncs", "dkms", "bogus"]), &mut usage, &mut err);
+        assert_eq!(format!("{:#}", result.unwrap_err()), r#"unknown kfuncs dkms subcommand "bogus""#);
     }
 
     #[test]

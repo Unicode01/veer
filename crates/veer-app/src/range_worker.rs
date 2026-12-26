@@ -79,16 +79,6 @@ pub async fn start_range_binding_with_degraded_state(_worker_index: i64, pr: &Po
     Ok((Arc::new(RangeBinding { pr: pr.clone(), group: Some(group) }), degraded))
 }
 
-/// Go `startRangeBinding`.
-pub async fn start_range_binding(worker_index: i64, pr: &PortRange, stats: Option<Arc<RuleStats>>) -> Result<Arc<RangeBinding>> {
-    start_range_binding_with_degraded_state(worker_index, pr, stats).await.map(|(binding, _)| binding)
-}
-
-/// Go `buildRangeConfigMap`.
-pub fn build_range_config_map(ranges: &[PortRange]) -> BTreeMap<i64, PortRange> {
-    ranges.iter().map(|pr| (pr.id, pr.clone())).collect()
-}
-
 /// Go `diffRangeConfigs`.
 pub fn diff_range_configs(current: Option<&BTreeMap<i64, PortRange>>, desired: &[PortRange]) -> ConfigDiff<PortRange> {
     diff_configs(current, desired, |pr| pr.id, same_userspace_range_config)

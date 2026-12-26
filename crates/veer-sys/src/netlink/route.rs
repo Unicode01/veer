@@ -63,6 +63,7 @@ pub const RTN_BLACKHOLE: i32 = 6;
 pub const RTN_UNREACHABLE: i32 = 7;
 pub const RTN_PROHIBIT: i32 = 8;
 
+pub const RTPROT_KERNEL: i32 = 2;
 pub const RTPROT_STATIC: i32 = 4;
 
 pub const SCOPE_UNIVERSE: u8 = 0;

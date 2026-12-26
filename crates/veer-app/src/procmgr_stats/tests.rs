@@ -307,6 +307,55 @@ fn current_conn_stats_sum_workers_draining_and_kernel() {
     assert_eq!(pm.collect_site_stats().len(), 2);
 }
 
+// Not in Go. Traffic steered to an egress target counts under the target's
+// own rule ID, so it is nobody's without the target.
+#[test]
+fn egress_targets_have_statistics_of_their_own() {
+    let target = EgressTarget { egress_id: 64001, plugin_id: "vpn_core".into(), out_interface: "veervpn1".into(), ..Default::default() };
+    let rule_id = target.rule_id();
+    let id = i64::from(rule_id);
+    let counts = KernelRuleStats { tcp_active_conns: 3, udp_nat_entries: 2, icmp_nat_entries: 1, total_conns: 9, bytes_in: 4000, bytes_out: 7000 };
+    // Rule 11 is the Egress NAT the steered flows matched; 0xffff0007 is a
+    // target nobody declares.
+    let mut snapshot = snapshot_of(rule_id, counts);
+    snapshot.by_rule_id.insert(11, KernelRuleStats::default());
+    snapshot.by_rule_id.insert(0xffff_0007, counts);
+    let rt = Arc::new(StubKernelStatsRuntime { snapshot });
+    let pm = ProcessManager { cfg: Some(traffic_config(true)), kernel_runtime: Some(rt.clone()), ..ProcessManager::bare() };
+    {
+        let mut st = pm.state.lock();
+        st.kernel.egress_targets = vec![target.clone()];
+        // A target alone is reason enough to sample.
+        let now = GoTime::now();
+        st.kernel_stats.kernel_stats_demand_at = now.clone();
+        assert!(st.should_refresh_kernel_stats_locked(&pm, &now));
+        st.kernel.kernel_flow_owners.insert(11, KernelCandidateOwner { kind: WORKER_KIND_EGRESS_NAT.into(), id: 8 });
+        st.kernel.kernel_egress_nats.insert(8, true);
+        st.kernel_stats.kernel_egress_nat_stats.insert(id, EgressNATStatsReport { egress_natid: id, bytes_in: 1000, bytes_out: 1000, ..Default::default() });
+        st.kernel_stats.kernel_stats_at = now.add(-GoDuration::from_secs(2));
+    }
+    pm.refresh_kernel_stats_cache();
+    let stats = pm.collect_egress_nat_stats();
+    assert_eq!(stats.keys().copied().collect::<Vec<_>>(), vec![8, id]);
+    let got = &stats[&id];
+    assert!(got.egress_natid == id && got.active_conns == 3 && got.nat_table_size == 3 && got.icmp_nat_size == 1 && got.total_conns == 9, "{got:?}");
+    assert!(got.bytes_in == 4000 && got.bytes_out == 7000 && got.speed_in > 0 && got.speed_out > got.speed_in, "{got:?}");
+    assert_eq!(stats[&8].active_conns, 0, "the matched Egress NAT does not count them");
+    assert_eq!(pm.egress_targets_by_rule_id(), BTreeMap::from([(id, target)]));
+
+    let (rules, _, _, egress) = pm.collect_current_conn_stats().unwrap();
+    assert!(rules.is_empty());
+    assert_eq!(egress[&id], CurrentConnProtocolStats { active_conns: 3, udp_nat_entries: 2, icmp_nat_entries: 1 });
+    assert_eq!(egress.keys().copied().collect::<Vec<_>>(), vec![8, id]);
+
+    // Without kernel_traffic_stats the bytes stay out, as for the others.
+    let pm = ProcessManager { cfg: Some(traffic_config(false)), kernel_runtime: Some(rt), ..ProcessManager::bare() };
+    pm.state.lock().kernel.egress_targets = vec![EgressTarget { egress_id: 64001, ..Default::default() }];
+    pm.refresh_kernel_stats_cache();
+    let got = pm.collect_egress_nat_stats()[&id].clone();
+    assert!(got.active_conns == 3 && got.bytes_in == 0 && got.bytes_out == 0 && got.speed_in == 0, "{got:?}");
+}
+
 #[test]
 fn traffic_speed_is_bytes_per_second() {
     assert_eq!(kernel_traffic_speed(3000, 1000, GoDuration::from_secs(2)), 1000);

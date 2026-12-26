@@ -19,7 +19,7 @@ use veer_gocompat::strings::{equal_fold, to_lower};
 use veer_sys::goip;
 
 use crate::config::go_trim_space;
-use crate::dataplane::{normalize_kernel_transient_fallback_interface, RuleDataplanePlan, RuleDataplanePlanner, RULE_ENGINE_KERNEL, RULE_ENGINE_USERSPACE};
+use crate::dataplane::{normalize_kernel_transient_fallback_interface, RuleDataplanePlan, RuleDataplanePlanner, RULE_ENGINE_FALLBACK, RULE_ENGINE_KERNEL};
 use crate::gosync::{Mutex, MutexGuard, RwLock};
 use crate::host_network::{build_interface_info_map, load_interface_infos, InterfaceInfo};
 use crate::ip_family::ipv4_bytes_to_uint32;
@@ -657,7 +657,7 @@ pub fn enabled_egress_nat_ids(items: &[EgressNAT]) -> BTreeMap<i64, bool> {
 }
 
 fn userspace_plan(reason: String) -> RuleDataplanePlan {
-    RuleDataplanePlan { preferred_engine: RULE_ENGINE_KERNEL.into(), effective_engine: RULE_ENGINE_USERSPACE.into(), fallback_reason: reason, ..Default::default() }
+    RuleDataplanePlan { preferred_engine: RULE_ENGINE_KERNEL.into(), effective_engine: RULE_ENGINE_FALLBACK.into(), fallback_reason: reason, ..Default::default() }
 }
 
 fn idle_kernel_plan(reason: &str) -> RuleDataplanePlan {
@@ -759,7 +759,7 @@ pub fn build_egress_nat_kernel_candidates_with_snapshot(
             let needed_entries = (candidates.len() - candidate_start) as i64;
             let requested_entries = reserved_kernel_entries + needed_entries;
             if requested_entries > effective_kernel_rules_map_limit(configured_kernel_rules_map_limit, requested_entries) {
-                plan.effective_engine = RULE_ENGINE_USERSPACE.into();
+                plan.effective_engine = RULE_ENGINE_FALLBACK.into();
                 if plan.fallback_reason.is_empty() {
                     plan.fallback_reason = kernel_rules_capacity_reason(configured_kernel_rules_map_limit, requested_entries);
                 }

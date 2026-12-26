@@ -54,7 +54,7 @@ mod tests {
     #[test]
     fn pprof_requires_auth() {
         let db = open_test_db();
-        let cfg = Arc::new(Config { web_token: "pprof-token".into(), ..Default::default() });
+        let cfg = Arc::new(Config { api_key: "pprof-token".into(), ..Default::default() });
         let handler = build_api_handler(cfg, Some(db.db.clone()), None);
         for path in PATHS {
             let mut req = Request::new("GET", path, Vec::new());
@@ -74,11 +74,11 @@ mod tests {
     #[test]
     fn pprof_answers_not_implemented_with_token() {
         let db = open_test_db();
-        let cfg = Arc::new(Config { web_token: "pprof-token".into(), ..Default::default() });
+        let cfg = Arc::new(Config { api_key: "pprof-token".into(), ..Default::default() });
         let handler = build_api_handler(Arc::clone(&cfg), Some(db.db.clone()), None);
         for path in PATHS {
             let mut req = Request::new("GET", path, Vec::new());
-            req.header.set("Authorization", &format!("Bearer {}", cfg.web_token));
+            req.header.set("Authorization", &format!("Bearer {}", cfg.api_key));
             let mut rec = ResponseWriter::new();
             handler.serve_http(&mut rec, &mut req);
             assert_eq!(rec.code(), 501, "GET {path}: {}", rec.body_string());

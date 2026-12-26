@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::Result;
-use rusqlite::types::Value;
+use crate::sql::Value;
 
 use crate::db::{arg_refs, db_sql_placeholders, db_string_args, normalize_non_empty_string_values, DB_BY_ID_QUERY_CHUNK_SIZE};
 use crate::db_plugin_records::{require_affected, PLUGIN_NOW_SQL};

@@ -206,6 +206,19 @@ pub fn check_message(stdout: &str, stderr: &str) -> String {
     redact_keys(pick).chars().take(300).collect()
 }
 
+/// What a managed core starts with.
+#[derive(Default)]
+pub(crate) struct CoreStart {
+    pub spec: Value,
+    /// The port of its control API; null without one.
+    pub port: Value,
+    /// Built now from the saved configuration, with a control API secret of
+    /// its own: store_active keeps both before the start, or the next
+    /// recovery would build another one the running core does not match.
+    pub fresh: bool,
+    secret: Option<String>,
+}
+
 impl Ctx<'_> {
     /// A service profile: the core, its optional uplink binding, restart budget.
     pub(crate) fn normalize_service(&self, key: &str, raw: &Value) -> Result<Value> {
@@ -276,31 +289,35 @@ impl Ctx<'_> {
     }
 
     /// The spec a managed core starts with. A recovery restarts what the
-    /// last explicit apply stored; an explicit apply builds afresh. Returns
-    /// the spec, the controller port and a secret still to be stored.
-    pub(crate) fn core_spec(&self, key: &str, p: &Value, old: &Value, leases: &Leases, explicit: bool) -> Result<(Value, Value, Option<String>)> {
+    /// last apply stored; an explicit apply builds afresh, and so does the
+    /// recovery of a first apply that ended before it stored anything.
+    pub(crate) fn core_spec(&self, key: &str, p: &Value, old: &Value, leases: &Leases, explicit: bool) -> Result<CoreStart> {
         let active = if !explicit && truthy(old) { self.secret_get(&format!("active_{key}"))?.unwrap_or_default() } else { String::new() };
         if !active.is_empty() {
             let spec = json!({"command": p["core_path"], "args": drivers::args(text(p, "driver")), "config": active});
-            return Ok((spec, g(old, "controller_port").clone(), None));
+            return Ok(CoreStart { spec, port: g(old, "controller_port").clone(), ..CoreStart::default() });
         }
         let ctl = self.plan_controller(key, p, old, leases)?;
         let saved = self.secret_get(text(p, "config_secret"))?;
         let spec = drivers::build(p, saved.as_deref(), ctl.as_ref().map(|(port, s)| (*port, s.as_str())))?;
-        match ctl {
-            Some((port, secret)) => Ok((spec, json!(port), Some(secret))),
-            None => Ok((spec, Value::Null, None)),
-        }
+        let port = ctl.as_ref().map(|(port, _)| json!(port)).unwrap_or(Value::Null);
+        Ok(CoreStart { spec, port, fresh: true, secret: ctl.map(|(_, secret)| secret) })
     }
 
-    /// Stores what an explicit apply starts: the configuration and its
-    /// control API secret, once the old core has stopped.
-    pub(crate) fn store_active(&self, key: &str, spec: &Value, secret: &Option<String>) -> Result<()> {
-        self.secret_set(&format!("active_{key}"), &js::string(&spec["config"]))?;
-        match secret {
-            Some(s) => self.secret_set(&ctl_secret(key), s),
-            None => self.secret_delete(&ctl_secret(key)),
+    /// Stores what is about to start: the configuration and its control API
+    /// secret, once the old core has stopped.
+    pub(crate) fn store_active(&self, key: &str, core: &CoreStart) -> Result<()> {
+        // The two belong together. Cut off in between, there is no stored
+        // configuration, and the recovery builds both afresh.
+        let active = format!("active_{key}");
+        self.secret_delete(&active)?;
+        match &core.secret {
+            Some(s) => self.secret_set(&ctl_secret(key), s)?,
+            None => self.secret_delete(&ctl_secret(key))?,
         }
+        self.secret_set(&active, &js::string(&core.spec["config"]))?;
+        // The nodes of a subscription refresh are in it.
+        self.clear_due(key, true)
     }
 
     pub(crate) fn apply_service(&mut self, key: &str, raw: &Value, explicit: bool) -> Result<Value> {
@@ -310,25 +327,20 @@ impl Ctx<'_> {
         if truthy(&old) && (!is_service(g(&old, "plan")) || text(g(&old, "plan"), "driver") != text(&p, "driver")) {
             return Err(fail("teardown_required", "Teardown before changing the role or driver"));
         }
-        let (spec, port, secret) = self.core_spec(key, &p, &old, &leases, explicit)?;
-        if !explicit {
-            if let Some(s) = &secret {
-                self.secret_set(&ctl_secret(key), s)?;
-            }
-        }
-        let id = format!("vpn_{key}");
-        let mut lease = json!({"active": true, "pending": true, "settings": p["settings"], "plan": p, "controller_port": port,
+        let core = self.core_spec(key, &p, &old, &leases, explicit)?;
+        let mut lease = json!({"active": true, "pending": true, "settings": p["settings"], "plan": p, "controller_port": core.port,
             "process_started_at": g(&old, "process_started_at")});
         self.set_lease(key, &lease)?;
         let outcome = (|| -> Result<Value> {
             if explicit {
-                self.host.call("process.stop", json!([id]))?;
-                self.store_active(key, &spec, &secret)?;
+                self.host.call("process.stop", json!([format!("vpn_{key}")]))?;
+            } else {
+                self.clear_stopped(key)?;
             }
-            if !explicit && text(&self.proc_status(key)?, "state") == "stopped" {
-                self.host.call("process.stop", json!([id]))?;
+            if core.fresh {
+                self.store_active(key, &core)?;
             }
-            let proc = self.start_core(key, &p, &spec)?;
+            let proc = self.start_core(key, &p, &core.spec)?;
             let state = text(&proc, "state").to_string();
             if state != "running" {
                 let stopped = state == "exited" || state == "failed";
@@ -339,34 +351,40 @@ impl Ctx<'_> {
                     status["error"] = json!(format!("Core exited with code {} after {} start(s)", js::string(g(&proc, "exit_code")), js::string(g(&proc, "starts"))));
                 }
                 self.set_status(key, &status, true)?;
+                if stopped {
+                    self.st.ended.insert(key.to_string(), g(&proc, "started_at").clone());
+                }
                 return Ok(status);
             }
-            lease["pending"] = json!(false);
-            lease["process_started_at"] = proc["started_at"].clone();
-            self.set_lease(key, &lease)?;
             let status = json!({"phase": "applied", "role": "service", "driver": p["driver"], "process": process_summary(&proc),
                 "upstream_interface": p["upstream_interface"], "controller": !lease["controller_port"].is_null()});
             self.set_status(key, &status, true)?;
+            // Last: whatever fails before it leaves a pending lease, and with
+            // it a retry.
+            lease["pending"] = json!(false);
+            lease["process_started_at"] = proc["started_at"].clone();
+            self.set_lease(key, &lease)?;
             Ok(status)
         })();
         let result = match outcome {
             Ok(v) => Ok(v),
             Err(err) => {
                 let process = process_summary(&self.proc_status(key).unwrap_or(Value::Null));
-                let mut status = self.error_status(key, &p, &err, json!({"process": process}))?;
-                status["role"] = json!("service");
-                self.set_status(key, &status, true)?;
+                self.note_failure_with(key, &p, &err, json!({"process": process, "role": "service"}));
                 Err(err)
             }
         };
-        self.arm_repair()?;
+        self.arm_after_apply();
         result
     }
 
     /// Returns false when the service could not be repaired.
     pub(crate) fn repair_service(&mut self, key: &str, lease: &Value) -> Result<bool> {
+        if self.core_ended(key, lease)? {
+            return Ok(true);
+        }
         let proc = self.proc_status(key)?;
-        if !flag(lease, "pending") && text(&proc, "state") == "running" && crate::eq(g(&proc, "started_at"), g(lease, "process_started_at")) {
+        if !flag(lease, "pending") && text(&proc, "state") == "running" && crate::eq(g(&proc, "started_at"), g(lease, "process_started_at")) && self.applied(key)? {
             return Ok(true);
         }
         match self.apply(key, g(lease, "settings"), false, &Value::Null) {
@@ -382,6 +400,7 @@ impl Ctx<'_> {
         self.host.kv_delete(&format!("applied_{key}"))?;
         self.secret_delete(&format!("active_{key}"))?;
         self.secret_delete(&ctl_secret(key))?;
+        self.clear_due(key, false)?;
         self.set_status(key, &json!({"phase": "down", "role": "service", "driver": p["driver"]}), false)?;
         self.arm_repair()
     }
@@ -487,6 +506,20 @@ impl Ctx<'_> {
         out.insert("data".into(), data);
         out.insert("truncated".into(), json!(truncated));
         Ok(Value::Object(out))
+    }
+
+    /// One request of the plugin's own to an applied core's control API:
+    /// the status and the body. `path` is not checked against the page's
+    /// whitelist.
+    pub(crate) fn control_request(&self, key: &str, lease: &Value, method: &str, path: &[&str], timeout_ms: i64) -> Result<(i64, String)> {
+        let port = g(lease, "controller_port").as_u64().ok_or_else(|| fail("core_api_unavailable", "This core has no control API"))?;
+        let secret = self.secret_get(&ctl_secret(key))?.filter(|s| !s.is_empty()).ok_or_else(|| fail("core_api_unavailable", "The control API secret is missing"))?;
+        let max_bytes = if self.large_http { API_FETCH_BYTES_LARGE } else { API_FETCH_BYTES_LEGACY };
+        let request = json!({"interface": "lo", "url": format!("http://127.0.0.1:{port}/{}", path.iter().map(|s| encode(s)).collect::<Vec<_>>().join("/")),
+            "method": method, "follow_redirects": false, "max_response_bytes": max_bytes, "response_body": "text", "timeout_ms": timeout_ms,
+            "headers": {"Authorization": format!("Bearer {secret}")}});
+        let response = self.host.call("net.http.request", json!([request])).map_err(|err| api_failure(&err.to_string(), &secret, max_bytes))?;
+        Ok((g(&response, "status_code").as_i64().unwrap_or(0), js::string(js::or(g(&response, "body_text"), &json!("")))))
     }
 
     /// The node a running core with strategy groups uses now: the primary

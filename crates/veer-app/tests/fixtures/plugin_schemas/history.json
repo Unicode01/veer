@@ -1,0 +1,49 @@
+{
+  "ddns/profiles": [
+    {"plugin": "0.1.0", "schema_version": 1, "digest": "b35e1535d6c0fbd53d958ab2fb915564337709034ae8adca328130ef4aaf6b67",
+      "record": {"allow_private": false, "domain": "example.com", "enabled": true, "interface": "", "interval_seconds": 300, "ip_version": "both", "line": "默认", "name": "Home", "provider": "dnspod", "proxied": false, "record": "home", "source_mode": "wan", "ttl": 600, "wan_id": "default"}},
+    {"plugin": "0.2.0", "schema_version": 2, "digest": "fe998ff842200eb44fbf035860e854ea88592eb048d23c76302255630086c5ed"}
+  ],
+  "firewall/policies": [
+    {"plugin": "1.2.0", "schema_version": 2, "digest": "5d129254cfab8cd1060582b818d0b4039dc6e4d1829119c68600590222b5014c"}
+  ],
+  "firewall/sets": [
+    {"plugin": "1.2.0", "schema_version": 1, "digest": "b78efc5d1a834ee23f72c1c24143ab86a8af16115607913a1e4b36bc49eeb193"}
+  ],
+  "firewall/settings": [
+    {"plugin": "1.2.0", "schema_version": 2, "digest": "df71fccd462607cc7e39c4a1e28962cab443297c923286fc809cde1da61c6ff3"}
+  ],
+  "multiwan/rules": [
+    {"plugin": "0.1.0", "schema_version": 1, "digest": "be2d6e9d1d5af29859a2425b2b3a5d12710e0a24010ac9b141ef26e4dd9efcec"}
+  ],
+  "multiwan/settings": [
+    {"plugin": "0.1.0", "schema_version": 1, "digest": "b280944ded59d2f48fbdd42712536c0033d1b7e9efdaf526a7ec54131f797d72"}
+  ],
+  "multiwan/wans": [
+    {"plugin": "0.1.0", "schema_version": 1, "digest": "7d76689660892b9c09b6ffa7af61cfb2a2d97c7dabc8c85df58d3d4c994ac89d"}
+  ],
+  "qos/settings": [
+    {"plugin": "0.1.0", "schema_version": 1, "digest": "6842bef3574b005c33870b621a6ed2684968c32d06372b30f67b4b00366a0ee8",
+      "record": {"enabled": true, "lan_shares": {"br0": 60, "br1": 40}, "lines": [{"ack_filter": "auto", "download_kbps": 100000, "link": "pppoe", "overhead": null, "upload_kbps": 20000, "wan": "default"}]}},
+    {"plugin": "0.2.0", "schema_version": 1, "digest": "fb97434b02f6e9f09a0a49ee862907b9adfc86cbdd27097bb4b5aa28ef6e5665",
+      "record": {"enabled": false, "lan_shares": {}, "lines": [], "pace_limits": true}},
+    {"plugin": "0.2.1", "schema_version": 2, "digest": "fb97434b02f6e9f09a0a49ee862907b9adfc86cbdd27097bb4b5aa28ef6e5665"}
+  ],
+  "upnp/settings": [
+    {"plugin": "0.1.0", "schema_version": 1, "digest": "66b6f734d4d640f48bd1b2a51188a5cae440700fe32a40b6fde91a8fc00933fc"}
+  ],
+  "vpn_core/profiles": [
+    {"plugin": "0.13.0", "schema_version": 3, "digest": "17e3d9c93d9ab499c9e5552596bbafecca2100761d822e9001c8c4e577f73584",
+      "record": {"addresses": ["198.18.0.1/32"], "config_secret": "config_hk", "driver": "sing_box", "mtu": 1500, "slot": 1, "upstream_interface": "veerwan0", "upstream_ip": "198.51.100.2"}},
+    {"plugin": "0.15.0", "schema_version": 3, "digest": "6a9c18bd883be943cd73464da88630297291585bf38eab461979e0540de80088",
+      "record": {"addresses": ["198.18.0.1/32"], "config_secret": "config_hk", "controller": true, "driver": "mihomo", "mtu": 1500, "slot": 1, "upstream_interface": "veerwan0"}},
+    {"plugin": "0.16.0", "schema_version": 4, "digest": "6a9c18bd883be943cd73464da88630297291585bf38eab461979e0540de80088",
+      "record": {"addresses": ["10.8.0.1/24"], "client_allowed_ips": ["0.0.0.0/0"], "client_dns": ["10.8.0.1"], "driver": "wireguard", "endpoint_host": "vpn.example.net", "listen_port": 51820, "masquerade": true, "mtu": 1420, "peers": [{"allowed_ips": ["10.8.0.2/32"], "key_secret": "client_1", "name": "phone", "public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}], "role": "server"}},
+    {"plugin": "0.23.0", "schema_version": 4, "digest": "f4bd308a2938740d5628f31cb68b2be5c2db4f34d236bdaafee8565ee6bef796",
+      "record": {"addresses": ["198.18.0.1/32"], "config_secret": "config_hk", "controller": true, "driver": "sing_box", "kernel_tcp": true, "mtu": 1500, "slot": 1, "upstream_interface": "veerwan0"}},
+    {"plugin": "0.23.1", "schema_version": 5, "digest": "f4bd308a2938740d5628f31cb68b2be5c2db4f34d236bdaafee8565ee6bef796"}
+  ],
+  "vpn_core/steering_assignments": [
+    {"plugin": "0.24.0", "schema_version": 1, "digest": "0a51d3675569feb255f716d185bb29f88d75bccca1cb3db72027ad77cce498be"}
+  ]
+}

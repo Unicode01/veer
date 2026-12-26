@@ -39,6 +39,7 @@ mod api;
 mod error;
 mod host;
 mod json;
+mod maps;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
@@ -49,6 +50,7 @@ mod harness;
 pub use error::{Context, Error, Result};
 pub use host::{Host, HostBackend, LogLevel};
 pub use json::ValueExt;
+pub use maps::{SharedMap, MAP_FULL};
 pub use serde_json::{json, Map, Value};
 
 use std::ffi::c_void;
@@ -286,42 +288,65 @@ pub mod __export {
 }
 
 /// Exports a [`Plugin`] type as the library's `veer_plugin_entry`.
+#[cfg(not(feature = "static"))]
 #[macro_export]
 macro_rules! export_plugin {
     ($plugin:ty, $id:literal) => {
         #[no_mangle]
         pub extern "C" fn veer_plugin_entry(host_abi_major: u16) -> *const $crate::sys::veer_plugin_v1 {
-            unsafe extern "C" fn __veer_create(
-                host: *const $crate::sys::veer_host_v1,
-                config: $crate::sys::veer_slice,
-            ) -> *mut ::std::ffi::c_void {
-                $crate::__export::create::<$plugin>(host, config)
-            }
-            unsafe extern "C" fn __veer_destroy(instance: *mut ::std::ffi::c_void) {
-                $crate::__export::destroy::<$plugin>(instance)
-            }
-            unsafe extern "C" fn __veer_handle(
-                instance: *mut ::std::ffi::c_void,
-                msg: *const $crate::sys::veer_msg,
-                reply: *mut $crate::sys::veer_buf,
-            ) -> i32 {
-                $crate::__export::handle::<$plugin>(instance, msg, reply)
-            }
-            static TABLE: $crate::sys::veer_plugin_v1 = $crate::sys::veer_plugin_v1 {
-                struct_size: ::std::mem::size_of::<$crate::sys::veer_plugin_v1>() as u32,
-                abi_major: $crate::sys::VEER_PLUGIN_ABI_MAJOR,
-                abi_minor: $crate::sys::VEER_PLUGIN_ABI_MINOR,
-                id: concat!($id, "\0").as_ptr() as *const ::std::ffi::c_char,
-                create: Some(__veer_create),
-                destroy: Some(__veer_destroy),
-                handle: Some(__veer_handle),
-            };
-            if host_abi_major != $crate::sys::VEER_PLUGIN_ABI_MAJOR {
-                return ::std::ptr::null();
-            }
-            &TABLE
+            $crate::__plugin_table!(host_abi_major, $plugin, $id)
         }
     };
+}
+
+/// Exports a [`Plugin`] type as the crate's `veer_plugin_entry`, for a
+/// plugin linked into the host's binary.
+#[cfg(feature = "static")]
+#[macro_export]
+macro_rules! export_plugin {
+    ($plugin:ty, $id:literal) => {
+        pub extern "C" fn veer_plugin_entry(host_abi_major: u16) -> *const $crate::sys::veer_plugin_v1 {
+            $crate::__plugin_table!(host_abi_major, $plugin, $id)
+        }
+    };
+}
+
+/// The body of `veer_plugin_entry`: the plugin's table, or null for a host
+/// of another ABI.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __plugin_table {
+    ($host_abi_major:ident, $plugin:ty, $id:literal) => {{
+        unsafe extern "C" fn __veer_create(
+            host: *const $crate::sys::veer_host_v1,
+            config: $crate::sys::veer_slice,
+        ) -> *mut ::std::ffi::c_void {
+            $crate::__export::create::<$plugin>(host, config)
+        }
+        unsafe extern "C" fn __veer_destroy(instance: *mut ::std::ffi::c_void) {
+            $crate::__export::destroy::<$plugin>(instance)
+        }
+        unsafe extern "C" fn __veer_handle(
+            instance: *mut ::std::ffi::c_void,
+            msg: *const $crate::sys::veer_msg,
+            reply: *mut $crate::sys::veer_buf,
+        ) -> i32 {
+            $crate::__export::handle::<$plugin>(instance, msg, reply)
+        }
+        static TABLE: $crate::sys::veer_plugin_v1 = $crate::sys::veer_plugin_v1 {
+            struct_size: ::std::mem::size_of::<$crate::sys::veer_plugin_v1>() as u32,
+            abi_major: $crate::sys::VEER_PLUGIN_ABI_MAJOR,
+            abi_minor: $crate::sys::VEER_PLUGIN_ABI_MINOR,
+            id: concat!($id, "\0").as_ptr() as *const ::std::ffi::c_char,
+            create: Some(__veer_create),
+            destroy: Some(__veer_destroy),
+            handle: Some(__veer_handle),
+        };
+        if $host_abi_major != $crate::sys::VEER_PLUGIN_ABI_MAJOR {
+            return ::std::ptr::null();
+        }
+        &TABLE
+    }};
 }
 
 #[cfg(test)]

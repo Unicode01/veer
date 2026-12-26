@@ -267,6 +267,7 @@ impl PluginControlNetAdmin for WrappedNetAdmin {
 /// Go `countPluginNetStoreWrites`: triggers count the rows written to the
 /// recovery journal and the lease table; the returned function reads and
 /// resets them.
+#[cfg(feature = "store-sqlite")]
 pub fn count_plugin_net_store_writes(db: &veer_store::Db) -> impl Fn() -> (i64, i64) + '_ {
     for statement in [
         "CREATE TABLE test_net_writes (journal INTEGER NOT NULL, leases INTEGER NOT NULL)",

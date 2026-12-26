@@ -59,9 +59,10 @@ test('VPN UI only references message keys that exist', () => {
   Object.keys(M.drivers).forEach((id) => { if (!pageKeys.has('driver.' + id + '.description')) missing.push('driver.' + id + '.description'); });
   // Probe reasons of the native control side (src/health.rs).
   const health = fs.readFileSync(path.join(uiDir, '..', 'src', 'health.rs'), 'utf8');
-  const reasons = new Set([...health.matchAll(/\("([a-z_]+)", "|"reason": "([a-z_]+)"|"reason": if good \{ "" \} else \{ "([a-z_]+)" \}/g)].map((m) => m[1] || m[2] || m[3]));
+  const reasons = new Set([...health.matchAll(/(?<!\bfail)\("([a-z_]+)", "|"reason": "([a-z_]+)"|"reason": if good \{ "" \} else \{ "([a-z_]+)" \}/g)].map((m) => m[1] || m[2] || m[3]));
   assert.ok(reasons.size >= 5);
   reasons.forEach((reason) => { if (!pageKeys.has('health.reason.' + reason)) missing.push('health.reason.' + reason); });
+  for (const match of health.matchAll(/\bfail\("([a-z_]+)", "/g)) if (!pageKeys.has('err.' + match[1])) missing.push('err.' + match[1]);
 
   const shareKeys = new Set(Object.keys(shareMessages().table['zh-CN']));
   for (const match of shareMessages().code.matchAll(/msg\('([^']+)'/g)) if (!shareKeys.has(match[1])) missing.push('share.js: ' + match[1]);
@@ -85,7 +86,7 @@ test('VPN form and share errors follow the page locale and default to Chinese', 
 
 test('VPN page explains every error code the plugin runtime raises', () => {
   // Error codes of the native control side; share.rs has its own node-error keys.
-  const runtime = ['lib.rs', 'drivers.rs', 'coreconf.rs', 'files.rs', 'inbounds.rs', 'service.rs', 'steer.rs', 'subs.rs', 'wgserver.rs', 'api_page.rs', 'rulesrc.rs', 'tproxy.rs', 'health.rs']
+  const runtime = ['lib.rs', 'drivers.rs', 'coreconf.rs', 'files.rs', 'inbounds.rs', 'service.rs', 'steer.rs', 'subs.rs', 'wgserver.rs', 'api_page.rs', 'rulesrc.rs', 'tproxy.rs', 'health.rs', 'webproxy.rs']
     .map((name) => fs.readFileSync(path.join(uiDir, '..', 'src', name), 'utf8')).join('\n');
   const codes = new Set([...runtime.matchAll(/fail\("([a-z_]+)"/g)].map((m) => m[1]));
   for (const match of runtime.matchAll(/"\[([a-z_]+)\] /g)) codes.add(match[1]);

@@ -138,8 +138,8 @@ mod linux {
     }
 
     /// Every load-time setting the next daemon loads the TC object with
-    /// (traffic statistics, the terminal table, the bridge path kfunc), and
-    /// whether the config exists.
+    /// (traffic statistics, the terminal table and its pacing, the handshake
+    /// times, the bridge path kfunc), and whether the config exists.
     pub fn hot_restart_check_settings(path: &str) -> Result<(KernelLoadSettings, bool)> {
         let data = match std::fs::read(path) {
             Ok(data) => data,
@@ -151,6 +151,8 @@ mod linux {
         let settings = KernelLoadSettings {
             traffic_stats: cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC),
             terminals: cfg.device_table,
+            terminal_pacing: cfg.device_table && crate::kernel_runtime_linux::kernel_terminal_pacing_available(),
+            tcp_latency: cfg.tcp_latency,
             // The module the running daemon loaded stays for the next one.
             bridge_kfunc: crate::kernel_runtime_linux::kernel_bridge_kfunc_available(),
         };
@@ -168,29 +170,31 @@ mod linux {
     }
 
     /// Go `newHotRestartEngineChecks`: the TC and XDP objects of this
-    /// binary with the config's settings. The terminal table only changes
-    /// the TC programs (and the object hash), never the compat token, so
-    /// switching it leaves the verdict as it is.
+    /// binary with the config's settings (TC alone in a build without the
+    /// `xdp` feature, which takes no XDP state over). The terminal table
+    /// only changes the TC programs (and the object hash), never the compat
+    /// token, so switching it leaves the verdict as it is.
     pub fn new_hot_restart_engine_checks(settings: KernelLoadSettings, skip_stats: bool) -> Result<Vec<HotRestartEngineCheck>> {
         let traffic_stats = settings.traffic_stats;
         let tc_spec = load_embedded_kernel_collection_spec_with_settings(settings)?;
         let tc_hash = kernel_tc_hot_restart_object_hash(settings)?;
-        let xdp_spec = load_embedded_xdp_collection_spec(traffic_stats)?;
-        let xdp_hash = kernel_xdp_hot_restart_object_hash(traffic_stats)?;
-        Ok(vec![
-            HotRestartEngineCheck {
-                engine: KERNEL_ENGINE_TC.to_string(),
-                spec: Some(tc_spec),
-                opts: kernel_tc_hot_restart_validation_options(&tc_hash, traffic_stats),
-                skip_stats,
-            },
-            HotRestartEngineCheck {
+        let mut checks = vec![HotRestartEngineCheck {
+            engine: KERNEL_ENGINE_TC.to_string(),
+            spec: Some(tc_spec),
+            opts: kernel_tc_hot_restart_validation_options(&tc_hash, traffic_stats),
+            skip_stats,
+        }];
+        if crate::edition::XDP {
+            let xdp_spec = load_embedded_xdp_collection_spec(traffic_stats)?;
+            let xdp_hash = kernel_xdp_hot_restart_object_hash(traffic_stats)?;
+            checks.push(HotRestartEngineCheck {
                 engine: KERNEL_ENGINE_XDP.to_string(),
                 spec: Some(xdp_spec),
                 opts: kernel_xdp_hot_restart_validation_options(&xdp_hash, traffic_stats),
                 skip_stats,
-            },
-        ])
+            });
+        }
+        Ok(checks)
     }
 
     /// Finds the maps of a running daemon by pid (Go's `discover`).

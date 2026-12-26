@@ -1,13 +1,14 @@
 //! Ports of test-compile.test.js and test-control.test.js.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::sync::{Arc, Mutex};
 
 use veer_plugin::testing::{FakeHost, Harness};
 use veer_plugin::{json, js, Outcome, Value};
 
 use crate::compile as c;
-use crate::Firewall;
+use crate::{Firewall, CFG_ACTIVE, CFG_HAS_L3, CFG_LOADED};
 
 fn cidr(text: &str) -> c::Cidr {
     c::parse_cidr_str(text).unwrap_or_else(|err| panic!("{text}: {err}"))
@@ -174,6 +175,49 @@ fn compile_generation_lays_out_the_maps_the_program_reads() {
 }
 
 #[test]
+fn addresses_no_policy_of_a_port_names_fall_to_the_catch_all() {
+    let slotted = |key: &str, slot: u32, data: Value| {
+        let mut policy = pol(key, with(json!({"default_action": "drop"}), data));
+        policy.slot = slot;
+        policy
+    };
+    let ssh = slotted("ssh", 1, json!({"protocol": "tcp", "ports": ["22"], "destinations": ["198.51.100.7"]}));
+    let rdp = slotted("rdp", 2, json!({"protocol": "tcp", "ports": ["3389"]}));
+    let ping = slotted("ping", 3, json!({"protocol": "icmp", "destinations": ["198.51.100.7"]}));
+    let compile = |policies: &[c::Policy]| c::compile_generation(policies, &[], 0, &no_sets(), &c::Settings::default()).unwrap();
+    // Class -> the policy its other destinations fall to; (class, address) -> policy.
+    let any_policy = |out: &c::Compiled| -> Vec<u64> { out.arrays["fw_class"].values().map(|hex| c::hex_u16le(hex, 0)).collect() };
+    let named = |out: &c::Compiled| -> BTreeSet<(u64, String, u64)> {
+        out.lpm["fw_dst4"].iter().map(|e| (c::hex_u16be(&e.key, 12), e.key[16..].to_string() + "/" + &(c::hex_u32le(&e.key, 0) - 32).to_string(), c::hex_u32le(&e.value, 0))).collect()
+    };
+    let to = |class: u64, text: &str, slot: u64| (class, text.to_string(), slot);
+
+    // Without a catch-all the other addresses pass.
+    let out = compile(&[ssh.clone(), rdp.clone(), ping.clone()]);
+    assert_eq!(any_policy(&out), [0, 2, 0]);
+
+    // One for every destination: the classes of ssh and ping end in it,
+    // rdp's own policy already takes every address.
+    let all = slotted("all", 4, json!({"protocol": "any"}));
+    let out = compile(&[ssh.clone(), rdp.clone(), ping.clone(), all]);
+    assert_eq!(any_policy(&out), [4, 2, 4, 4]);
+    assert_eq!(named(&out), BTreeSet::from([to(1, "c6336407/32", 1), to(3, "c6336407/32", 3)]));
+
+    // Ones with destinations: those go into the classes too, but not where
+    // the longest prefix would then beat the policy that names the address.
+    let wide = slotted("wide", 5, json!({"protocol": "any", "destinations": ["198.51.100.0/24", "203.0.113.1"]}));
+    let out = compile(&[ssh, rdp, wide.clone()]);
+    assert_eq!(any_policy(&out), [0, 2, 0]);
+    assert_eq!(
+        named(&out),
+        BTreeSet::from([to(1, "c6336407/32", 1), to(1, "c6336400/24", 5), to(1, "cb007101/32", 5), to(3, "c6336400/24", 5), to(3, "cb007101/32", 5)])
+    );
+    let net = slotted("net", 6, json!({"protocol": "tcp", "ports": ["22"], "destinations": ["203.0.113.0/24"]}));
+    let out = compile(&[net, wide]);
+    assert_eq!(named(&out), BTreeSet::from([to(1, "cb007100/24", 6), to(1, "c6336400/24", 5), to(2, "c6336400/24", 5), to(2, "cb007101/32", 5)]));
+}
+
+#[test]
 fn an_empty_rule_set_is_inactive_and_writes_nothing() {
     let out = c::compile_generation(&[], &[], 0, &no_sets(), &c::Settings::default()).unwrap();
     assert!(!out.active);
@@ -204,8 +248,16 @@ fn warnings_name_drop_policies_that_lock_out_or_drop_replies() {
     let web = c::find_warnings(&[drop_policy("web", json!({"ports": ["8000-8100"]}))], &[], false);
     let message = &web[0].message;
     assert!(message.find("8006").is_some_and(|at| message[at..].contains("8080")), "{message}");
+    // The page says it in English from these.
+    assert_eq!(web[0].to_value()["params"], json!({"ports": [8006, 8080], "new_only": false}));
     assert!(ids(&[drop_policy("dns", json!({"protocol": "udp", "ports": ["22"]}))], &[]).is_empty());
     assert!(ids(&[drop_policy("open", json!({"ports": ["22"], "default_action": "allow"}))], &[]).is_empty());
+    // A port policy keeps a catch-all from a port only when it takes every
+    // destination.
+    let all = || drop_policy("all", json!({"protocol": "any"}));
+    let open = |extra: Value| drop_policy("open", with(json!({"ports": ["22", "8006", "8080"], "default_action": "allow"}), extra));
+    assert_eq!(warning_ids(&[all(), open(json!({}))], &[], true), Vec::<String>::new());
+    assert_eq!(warning_ids(&[all(), open(json!({"destinations": ["192.0.2.1"]}))], &[], true), ["lockout:all"]);
     // Reply ports: any port in the NAT pool, ranges in the ephemeral ports.
     assert_eq!(ids(&[drop_policy("game", json!({"ports": ["25565"]}))], &trusted), ["reply_ports:game"]);
     assert!(ids(&[drop_policy("wg", json!({"protocol": "udp", "ports": ["51820"]}))], &[]).is_empty());
@@ -213,6 +265,7 @@ fn warnings_name_drop_policies_that_lock_out_or_drop_replies() {
     assert!(ids(&[drop_policy("low", json!({"ports": ["1000-19999"]}))], &trusted).is_empty());
     let all = c::find_warnings(&[drop_policy("all", json!({"ports": ["1-65535"]}))], &[], false);
     assert_eq!(all.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), ["lockout:all", "reply_ports:all"]);
+    assert_eq!(all[1].params, json!({"nat": "20000-32767", "ephemeral": "32768-60999", "tracking": false}));
     let text = &all[1].message;
     let nat = text.find("20000-32767 在 Veer 出向 NAT").expect(text);
     assert!(text[nat..].contains("32768-60999 在宿主"), "{text}");
@@ -510,7 +563,7 @@ fn drop_events_decode_icmp_other_protocols_and_the_new_reasons() {
 // ------------------------------------------------------------ control
 
 const TC_EGRESS: &str = "dataplane.xdp_tc_egress.v1";
-const ALL_FEATURES: [&str; 3] = ["dataplane.xdp_pipeline.v1", "dataplane.xdp_tc_fallback.v1", TC_EGRESS];
+const ALL_FEATURES: [&str; 4] = ["dataplane.xdp_pipeline.v1", "dataplane.xdp_tc_fallback.v1", TC_EGRESS, "dataplane.idle_maps.v1"];
 
 type Maps = Arc<Mutex<BTreeMap<String, BTreeMap<String, String>>>>;
 type Counters = Arc<Mutex<Box<dyn Fn(&str) -> Vec<String> + Send>>>;
@@ -530,6 +583,19 @@ struct Env {
     maps: Maps,
     counters: Counters,
     mono: Arc<Mutex<Option<f64>>>,
+    links: Arc<Mutex<Value>>,
+    /// Whether the host has loaded the object; without it no map answers.
+    loaded: Arc<Mutex<bool>>,
+    /// How many elements fw_sets takes. Full, it refuses to overwrite one
+    /// too, as the trie of older kernels does.
+    set_capacity: Arc<Mutex<usize>>,
+    /// The fw_sets element that a packet adds right before the flip.
+    late_source: Arc<Mutex<Option<(String, String)>>>,
+}
+
+fn on_loaded(fake: &FakeHost, loaded: &Arc<Mutex<bool>>, method: &str, mut adapter: impl FnMut(&[Value]) -> Result<Value, String> + Send + 'static) {
+    let loaded = loaded.clone();
+    fake.adapter(method, move |args| if *loaded.lock().unwrap() { adapter(args) } else { Err("plugin runtime target is not loaded".to_string()) });
 }
 
 fn arg(args: &[Value], index: usize) -> String {
@@ -550,41 +616,55 @@ impl Env {
             }
         }
         let maps: Maps = Arc::default();
+        let loaded = Arc::new(Mutex::new(true));
         let counters: Counters = Arc::new(Mutex::new(Box::new(|_| vec!["0000000000000000".to_string()])));
         let mono = Arc::new(Mutex::new(Some(1_000_000.0)));
-        fake.adapter("net.link.get", |args| {
+        let links = Arc::new(Mutex::new(links()));
+        let l = links.clone();
+        fake.adapter("net.link.get", move |args| {
             let name = args.first().map(js::string).unwrap_or_default();
-            Ok(js::array(&links()).into_iter().find(|link| link["name"] == json!(name)).unwrap_or(Value::Null))
+            js::array(&l.lock().unwrap()).into_iter().find(|link| link["name"] == json!(name)).ok_or_else(|| format!("link not found: {name}"))
         });
-        fake.adapter("net.link.list", |_| Ok(links()));
+        let l = links.clone();
+        fake.adapter("net.link.list", move |_| Ok(l.lock().unwrap().clone()));
         let m = maps.clone();
-        fake.adapter("ebpf.mapGet", move |args| {
+        on_loaded(&fake, &loaded, "ebpf.mapGet", move |args| {
             Ok(m.lock().unwrap().get(&arg(args, 1)).and_then(|map| map.get(&arg(args, 2))).map(|v| json!(v)).unwrap_or(Value::Null))
         });
-        let m = maps.clone();
-        fake.adapter("ebpf.mapPut", move |args| {
-            m.lock().unwrap().entry(arg(args, 1)).or_default().insert(arg(args, 2), arg(args, 3));
+        let late_source: Arc<Mutex<Option<(String, String)>>> = Arc::default();
+        let (m, late) = (maps.clone(), late_source.clone());
+        on_loaded(&fake, &loaded, "ebpf.mapPut", move |args| {
+            let mut maps = m.lock().unwrap();
+            if arg(args, 1) == "fw_cfg" {
+                maps.entry("fw_sets".to_string()).or_default().extend(late.lock().unwrap().take());
+            }
+            maps.entry(arg(args, 1)).or_default().insert(arg(args, 2), arg(args, 3));
             Ok(Value::Null)
         });
         let m = maps.clone();
-        fake.adapter("ebpf.mapDelete", move |args| {
+        on_loaded(&fake, &loaded, "ebpf.mapDelete", move |args| {
             if let Some(map) = m.lock().unwrap().get_mut(&arg(args, 1)) {
                 map.remove(&arg(args, 2));
             }
             Ok(Value::Null)
         });
-        let m = maps.clone();
-        fake.adapter("ebpf.mapTransaction", move |args| {
+        let set_capacity = Arc::new(Mutex::new(c::SET_CAPACITY));
+        let (m, capacity) = (maps.clone(), set_capacity.clone());
+        on_loaded(&fake, &loaded, "ebpf.mapTransaction", move |args| {
             let ops = js::array(&args[0]["operations"]);
             if ops.is_empty() || ops.len() > 256 {
                 return Err("ebpf.mapTransaction operation count must be between 1 and 256".to_string());
             }
             let mut maps = m.lock().unwrap();
             for op in ops {
-                let map = maps.entry(js::string(&op["map"])).or_default();
+                let name = js::string(&op["map"]);
+                let map = maps.entry(name.clone()).or_default();
                 let key = js::string(&op["key"]).to_lowercase();
                 match op["op"].as_str() {
                     Some("put") => {
+                        if name == "fw_sets" && map.len() >= *capacity.lock().unwrap() {
+                            return Err("no space left on device".to_string());
+                        }
                         map.insert(key, js::string(&op["value"]).to_lowercase());
                     }
                     Some("delete") => {
@@ -596,15 +676,15 @@ impl Env {
             Ok(json!({"status": "committed"}))
         });
         let m = maps.clone();
-        fake.adapter("ebpf.mapScan", move |args| {
+        on_loaded(&fake, &loaded, "ebpf.mapScan", move |args| {
             let options = &args[2];
             let limit = js::number(&options["limit"]).max(1.0) as usize;
             let cursor = js::string(js::or(&options["cursor"], &json!(""))).to_lowercase();
             let maps = m.lock().unwrap();
-            let records: Vec<(String, String)> = maps.get(&arg(args, 1)).map(|map| map.clone().into_iter().collect()).unwrap_or_default();
-            let start = if cursor.is_empty() { 0 } else { records.iter().position(|(key, _)| *key > cursor).unwrap_or(records.len()) };
-            let entries: Vec<Value> = records[start..].iter().take(limit).map(|(key, value)| json!({"key": key, "value": value})).collect();
-            let done = start + entries.len() >= records.len();
+            let from = if cursor.is_empty() { Bound::Unbounded } else { Bound::Excluded(cursor) };
+            let mut records = maps.get(&arg(args, 1)).map(|map| map.range((from, Bound::Unbounded))).into_iter().flatten();
+            let entries: Vec<Value> = records.by_ref().take(limit).map(|(key, value)| json!({"key": key, "value": value})).collect();
+            let done = records.next().is_none();
             let cursor = if done || entries.is_empty() { json!("") } else { entries[entries.len() - 1]["key"].clone() };
             Ok(json!({"entries": entries, "cursor": cursor, "done": done}))
         });
@@ -616,7 +696,7 @@ impl Env {
             None => Err("not supported".to_string()),
         });
         let h = Harness::load(concat!(env!("CARGO_MANIFEST_DIR"), "/plugin.json"), fake);
-        Env { h, maps, counters, mono }
+        Env { h, maps, counters, mono, links, loaded, set_capacity, late_source }
     }
 
     fn fake(&self) -> &FakeHost {
@@ -638,8 +718,35 @@ impl Env {
         self.h.reconcile().unwrap();
     }
 
+    /// What a new Veer process has: the same host, a plugin that knows
+    /// nothing.
+    fn new_instance(&mut self) {
+        self.h = Harness::load(concat!(env!("CARGO_MANIFEST_DIR"), "/plugin.json"), self.h.fake.clone());
+    }
+
     fn fire(&mut self, timer: &str) {
         self.h.fire_timer(timer).unwrap();
+    }
+
+    /// An interface goes (None) or comes with this ifindex; the events of it.
+    fn link(&mut self, name: &str, ifindex: Option<u64>) {
+        {
+            let mut links = self.links.lock().unwrap();
+            let mut list = js::array(&links);
+            list.retain(|link| link["name"] != json!(name));
+            if let Some(ifindex) = ifindex {
+                let mac = if name.starts_with("eth") { "02:00:00:00:00:02" } else { "" };
+                list.push(json!({"name": name, "ifindex": ifindex, "kind": "", "mac": mac, "up": true}));
+            }
+            *links = json!(list);
+        }
+        for _ in 0..3 {
+            self.link_event(json!({"name": name, "operation": if ifindex.is_some() { "update" } else { "delete" }}));
+        }
+    }
+
+    fn link_event(&mut self, payload: Value) {
+        assert_eq!(self.h.emit("net.link", payload).unwrap(), 1);
     }
 
     fn map(&self, name: &str) -> BTreeMap<String, String> {
@@ -741,7 +848,7 @@ fn apply_writes_the_inactive_generation_binds_the_hook_and_waits() {
     env.act("apply", json!({}));
     assert_eq!(env.cfg(), Some((1, 2 | 4)));
     let binding = env.binding();
-    assert_eq!(binding["data"], json!({"hook_id": "wan-filter", "interfaces": ["eth0"], "tc_egress": false}));
+    assert_eq!(binding["data"], json!({"hook_id": "wan-filter", "interfaces": ["eth0"], "tc_egress": false, "idle_maps": ["fw_ct", "fw_ban", "fw_rate"]}));
     assert_eq!(binding["enabled"], true);
     assert_eq!(env.keys_of("fw_ports", 1).len(), 1);
     assert_eq!(env.keys_of("fw_src4", 1), strings(&["3800000001000001c6336400", "4000000001000000c000020a"]));
@@ -868,6 +975,269 @@ fn an_l3_interface_is_marked_so_the_program_skips_ethernet_parsing() {
 }
 
 #[test]
+fn an_ip_tunnel_is_an_l3_interface_although_it_shows_an_address() {
+    let mut env = Env::new(json!({"policies": {"ssh": ssh()}, "settings": {"default": {"data": {"interfaces": ["eth0", "sit1", "gre1", "tnl6", "gretap1", "vti1", "vti6"]}}}}));
+    // A tunnel's link-layer address is its local IP address.
+    *env.links.lock().unwrap() = json!([
+        {"name": "eth0", "ifindex": 2, "kind": "device", "mac": "02:00:00:00:00:02", "up": true},
+        {"name": "sit1", "ifindex": 6, "kind": "sit", "mac": "cb:00:71:05", "up": true},
+        {"name": "gre1", "ifindex": 7, "kind": "gre", "mac": "00:00:00:00", "up": true},
+        {"name": "tnl6", "ifindex": 8, "kind": "ip6tnl", "mac": "20:01:0d:b8:00:00:00:00:00:00:00:00:00:00:00:01", "up": true},
+        {"name": "gretap1", "ifindex": 9, "kind": "gretap", "mac": "02:00:00:00:00:09", "up": true},
+        // Behind IPsec, these keep the Ethernet header of the outer packet.
+        {"name": "vti1", "ifindex": 10, "kind": "vti", "mac": "cb:00:71:05", "up": true},
+        {"name": "vti6", "ifindex": 11, "kind": "vti6", "mac": "20:01:0d:b8:00:00:00:00:00:00:00:00:00:00:00:01", "up": true},
+    ]);
+    apply_accepting(&mut env);
+    let tunnel = |ifindex: &str| (ifindex.to_string(), "02000000".to_string());
+    assert_eq!(env.map("fw_ifaces"), BTreeMap::from([tunnel("06000000"), tunnel("07000000"), tunnel("08000000")]));
+    let interfaces = js::array(&env.act("interfaces", json!({})));
+    let l3: Vec<&str> = interfaces.iter().filter(|item| js::is_true(&item["l3"])).filter_map(|item| item["name"].as_str()).collect();
+    assert_eq!(l3, ["sit1", "gre1", "tnl6"]);
+}
+
+fn l3_env() -> Env {
+    let mut env = Env::new(json!({"policies": {"ssh": ssh()}, "settings": {"default": {"data": {"interfaces": ["eth0", "wg0"]}}}}));
+    apply_accepting(&mut env);
+    env.act("confirm", json!({}));
+    env
+}
+
+fn marks(indexes: &[u64]) -> BTreeMap<String, String> {
+    indexes.iter().map(|index| (c::u32le(*index), "01000000".to_string())).collect()
+}
+
+/// A packet of an interface without its mark is parsed as Ethernet and
+/// passes, whatever the policies say.
+#[test]
+fn an_l3_interface_that_is_made_again_gets_its_mark_back() {
+    let mut env = l3_env();
+    let (cfg, snapshot, binding) = (env.cfg(), env.snapshot("applied"), env.binding());
+    env.link("wg0", None);
+    env.fire("link_sync");
+    assert_eq!(env.map("fw_ifaces"), marks(&[]));
+    assert_eq!(env.cfg().unwrap().1 & 1, 0, "no L3 interface is left");
+    env.link("wg0", Some(9));
+    env.fire("link_sync");
+    assert_eq!(env.map("fw_ifaces"), marks(&[9]));
+    assert_eq!(env.cfg(), cfg, "the same generation, with its flags");
+    // One event is enough: another name for the old one's place.
+    env.link("wg0", Some(12));
+    env.fire("link_sync");
+    assert_eq!(env.map("fw_ifaces"), marks(&[12]));
+    assert_eq!((env.cfg(), env.snapshot("applied"), env.binding()), (cfg, snapshot, binding), "nothing else changed");
+    // Without an event, as when Veer was not running: the reconcile does it.
+    env.link("wg0", Some(15));
+    env.fake().clear_timers();
+    env.reconcile();
+    assert_eq!(env.map("fw_ifaces"), marks(&[15]));
+}
+
+#[test]
+fn an_l3_interface_that_comes_after_the_start_is_marked() {
+    let mut env = l3_env();
+    env.link("wg0", None);
+    env.clear_maps(); // a cold start, before wg0 is there
+    env.fake().clear_timers();
+    env.reconcile();
+    assert_eq!((env.cfg().unwrap().1, env.map("fw_ifaces")), (CFG_LOADED | CFG_ACTIVE, marks(&[])));
+    env.link("wg0", Some(9));
+    env.fire("link_sync");
+    assert_eq!((env.cfg().unwrap().1, env.map("fw_ifaces")), (CFG_LOADED | CFG_ACTIVE | CFG_HAS_L3, marks(&[9])));
+}
+
+/// The mark is there before the flag, and before an old one goes: packets
+/// are parsed by it all the time.
+#[test]
+fn marks_are_written_before_the_program_is_told_and_old_ones_go_last() {
+    let mut env = l3_env();
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (maps, order) = (env.maps.clone(), seen.clone());
+    env.fake().adapter("ebpf.mapTransaction", move |args| {
+        for op in js::array(&args[0]["operations"]) {
+            order.lock().unwrap().push(format!("{} {}", js::text(&op["op"]), js::text(&op["map"])));
+            let mut maps = maps.lock().unwrap();
+            let map = maps.entry(js::string(&op["map"])).or_default();
+            if op["op"] == json!("put") {
+                map.insert(js::string(&op["key"]), js::string(&op["value"]));
+            } else {
+                map.remove(&js::string(&op["key"]));
+            }
+        }
+        Ok(Value::Null)
+    });
+    let (maps, order) = (env.maps.clone(), seen.clone());
+    env.fake().adapter("ebpf.mapPut", move |args| {
+        order.lock().unwrap().push(format!("put {}", arg(args, 1)));
+        maps.lock().unwrap().entry(arg(args, 1)).or_default().insert(arg(args, 2), arg(args, 3));
+        Ok(Value::Null)
+    });
+    env.link("wg0", Some(9));
+    env.fire("link_sync");
+    assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), ["put fw_ifaces", "delete fw_ifaces"]);
+    env.link("wg0", None);
+    env.fire("link_sync");
+    assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), ["put fw_cfg", "delete fw_ifaces"]);
+    env.link("wg0", Some(12));
+    env.fire("link_sync");
+    assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), ["put fw_ifaces", "put fw_cfg"]);
+    // Nothing changed: nothing is written.
+    env.link_event(json!({"operation": "resync"}));
+    env.fire("link_sync");
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn only_the_events_of_bound_interfaces_count() {
+    let mut env = l3_env();
+    env.link("tap7", Some(40));
+    assert!(env.timer("link_sync").is_none());
+    env.link("wg0", Some(9));
+    assert!(env.timer("link_sync").is_some());
+    env.fire("link_sync");
+    // Events may have been lost: look at all of them.
+    env.link_event(json!({"operation": "resync", "reason": "test"}));
+    assert!(env.timer("link_sync").is_some());
+    // Without a rule set in place there is nothing to keep up.
+    let mut empty = Env::new(json!({}));
+    empty.link_event(json!({"operation": "update", "name": "wg0"}));
+    empty.link_event(json!({"operation": "resync"}));
+    assert!(empty.timer("link_sync").is_none());
+}
+
+/// An interface that cannot be looked up is not one that is gone: its mark
+/// stays, and it is tried once more.
+#[test]
+fn a_failed_look_at_an_interface_keeps_its_mark() {
+    let mut env = l3_env();
+    let links = env.links.clone();
+    env.fake().adapter("net.link.get", |_| Err("netlink receive: resource temporarily unavailable".to_string()));
+    env.link_event(json!({"operation": "update", "name": "wg0"}));
+    assert!(env.h.fire_timer("link_sync").is_err());
+    assert_eq!((env.map("fw_ifaces"), env.cfg().unwrap().1 & CFG_HAS_L3), (marks(&[5]), CFG_HAS_L3));
+    env.link("wg0", Some(9));
+    env.fake().remove_timer("link_sync");
+    env.fake().adapter("net.link.get", move |args| {
+        let name = args.first().map(js::string).unwrap_or_default();
+        js::array(&links.lock().unwrap()).into_iter().find(|link| link["name"] == json!(name)).ok_or_else(|| format!("link not found: {name}"))
+    });
+    env.fire("sync_retry");
+    assert_eq!(env.map("fw_ifaces"), marks(&[9]));
+}
+
+/// The host loads the object, with empty maps, once a bound interface is
+/// there. That can be long after the start.
+#[test]
+fn an_interface_that_comes_late_gets_the_rules_however_long_it_took() {
+    let mut env = l3_env();
+    env.clear_maps();
+    *env.loaded.lock().unwrap() = false;
+    env.link("wg0", None);
+    env.link("eth0", None);
+    env.fake().clear_timers();
+    env.reconcile();
+    for attempt in 1..=25 {
+        let delay = env.timer("sync_retry").unwrap_or_else(|| panic!("no retry after attempt {attempt}"))["delay_ms"].clone();
+        assert_eq!(delay, json!(if attempt <= 20 { 3000 } else { 60000 }), "attempt {attempt}");
+        env.fire("sync_retry");
+    }
+    // It comes: a new round of quick tries while the host attaches the hook.
+    env.link("eth0", Some(30));
+    env.fire("link_sync");
+    assert_eq!(env.timer("sync_retry").unwrap()["delay_ms"], 3000);
+    *env.loaded.lock().unwrap() = true;
+    env.fire("sync_retry");
+    assert_eq!(env.cfg().unwrap().1, CFG_LOADED | CFG_ACTIVE);
+    assert_eq!(env.keys_of("fw_ports", env.generation()).len(), 1);
+    assert!(env.timer("sync_retry").is_none());
+}
+
+/// While the host works on the interface the maps may not answer. That is no
+/// new Veer process: the apply that waits for its confirmation stays.
+#[test]
+fn a_link_event_does_not_take_a_pending_apply_back() {
+    let mut env = l3_env();
+    env.set_policy("web", json!({"name": "web", "ports": ["8443"]}));
+    apply_accepting(&mut env);
+    *env.loaded.lock().unwrap() = false;
+    env.link("wg0", Some(9));
+    for _ in 0..3 {
+        // However long the host takes.
+        assert!(env.h.fire_timer("link_sync").is_err());
+        assert!(js::truthy(&env.state()["pending"]));
+        assert_eq!(env.timer("link_sync").unwrap()["delay_ms"], 3000);
+        assert!(env.timer("sync_retry").is_none());
+    }
+    // Something else happens to the interface: that does not wait so long.
+    env.link("wg0", Some(9));
+    assert_eq!(env.timer("link_sync").unwrap()["delay_ms"], 200);
+    // The next events leave that one where it is.
+    env.fake().edit_timer("link_sync", |timer| timer["set_before"] = json!(true));
+    env.link("wg0", Some(9));
+    assert_eq!(env.timer("link_sync").unwrap()["set_before"], json!(true));
+    *env.loaded.lock().unwrap() = true;
+    env.fire("link_sync");
+    assert!(js::truthy(&env.state()["pending"]));
+    assert_eq!(env.map("fw_ifaces"), marks(&[9]));
+    assert_eq!(env.keys_of("fw_ports", env.generation()).len(), 2);
+
+    // The host loaded the object again, with empty maps.
+    let deadline = env.state()["pending"]["deadline_ms"].clone();
+    env.clear_maps();
+    env.link("wg0", Some(12));
+    env.fire("link_sync");
+    assert_eq!(env.state()["pending"]["deadline_ms"], deadline);
+    assert_eq!(env.map("fw_ifaces"), marks(&[12]));
+    assert_eq!(env.keys_of("fw_ports", env.generation()).len(), 2);
+    env.fire("confirm_deadline");
+    assert_eq!((env.state()["rollback_reason"].clone(), env.keys_of("fw_ports", env.generation()).len()), (json!("deadline"), 1));
+
+    // A new Veer process also starts the plugin anew. Whether the maps could
+    // be written once more before that makes no difference.
+    for written_back in [true, false] {
+        apply_accepting(&mut env);
+        assert!(js::truthy(&env.state()["pending"]));
+        env.clear_maps();
+        if !written_back {
+            *env.loaded.lock().unwrap() = false;
+            env.reconcile();
+            assert_eq!((js::truthy(&env.state()["pending"]), env.state()["dirty"].clone()), (true, json!(true)));
+            *env.loaded.lock().unwrap() = true;
+        }
+        env.fake().clear_timers();
+        env.new_instance();
+        env.reconcile();
+        assert_eq!((env.state()["pending"].clone(), env.state()["rollback_reason"].clone()), (Value::Null, json!("restart")), "written back: {written_back}");
+        assert_eq!(env.keys_of("fw_ports", env.generation()).len(), 1);
+    }
+
+    // One whose maps could never be written yet goes on where it was.
+    *env.loaded.lock().unwrap() = false;
+    apply_accepting(&mut env);
+    env.fake().clear_timers();
+    env.new_instance();
+    env.reconcile();
+    assert!(js::truthy(&env.state()["pending"]));
+    *env.loaded.lock().unwrap() = true;
+    env.fire("sync_retry");
+    assert!(js::truthy(&env.state()["pending"]));
+    assert_eq!(env.keys_of("fw_ports", env.generation()).len(), 2);
+}
+
+/// A sync that fails has used its timer up.
+#[test]
+fn a_sync_that_fails_comes_again() {
+    let mut env = l3_env();
+    env.fake().adapter("net.link.get", |_| Err("netlink receive: resource temporarily unavailable".to_string()));
+    env.link_event(json!({"operation": "update", "name": "wg0"}));
+    assert!(env.h.fire_timer("link_sync").is_err());
+    for _ in 0..2 {
+        assert!(env.h.fire_timer("sync_retry").is_err());
+        assert_eq!(env.timer("sync_retry").unwrap()["delay_ms"], 60000);
+    }
+}
+
+#[test]
 fn after_a_restart_the_applied_rule_set_returns_an_unconfirmed_one_does_not() {
     let mut env = basic();
     env.act("apply", json!({}));
@@ -881,6 +1251,7 @@ fn after_a_restart_the_applied_rule_set_returns_an_unconfirmed_one_does_not() {
     env.act("apply", json!({}));
     assert!(js::truthy(&env.state()["pending"]));
     env.clear_maps();
+    env.new_instance();
     env.reconcile();
     let st = env.state();
     assert!(st["pending"].is_null());
@@ -1287,6 +1658,89 @@ fn set_add_set_list_set_del_and_set_flush_change_an_applied_set_at_once() {
 }
 
 #[test]
+fn sources_that_policies_listed_do_not_keep_an_apply_out_of_a_full_map() {
+    let mut env = Env::new(json!({
+        "policies": {"trap": policy(json!({"name": "trap", "ports": ["23"], "add_to_set": {"set": "scanners"}}))},
+        "sets": {"scanners": set_record(json!(["192.0.2.0/24"]))},
+        "settings": {"default": settings_with(json!({"blocklists": ["scanners"], "baseline": {"bogon_sources": "reserved"}}))},
+    }));
+    env.act("apply", json!({}));
+    env.act("confirm", json!({}));
+    let id = env.state()["set_ids"]["scanners"].as_u64().unwrap() as u32;
+    let fill = |env: &Env| {
+        let mut maps = env.maps.lock().unwrap();
+        let map = maps.get_mut("fw_sets").unwrap();
+        for i in 0u32.. {
+            if map.len() >= c::SET_CAPACITY {
+                break;
+            }
+            // The first ones end last, and one never does.
+            let ends = if i == 0 { 0.0 } else { 9_000_000.0 - i as f64 };
+            map.insert(c::set_key(id, &cidr(&format!("2001:db8:0:{i:x}::/64"))), c::set_value(ends, c::SET_KIND_POLICY));
+        }
+    };
+    let cidrs = |env: &Env, kind: &str| -> BTreeSet<String> { env.set_entries().into_iter().filter(|e| e.0 == id as u64 && e.2 == kind).map(|e| e.1).collect() };
+    fill(&env);
+    assert_eq!(env.map("fw_sets").len(), *env.set_capacity.lock().unwrap());
+
+    // The draft's own elements get in; those that end soonest make room.
+    env.fake().put_record("sets", "scanners", json!({"elements": ["192.0.2.0/24", "198.51.100.7"]}), true);
+    env.act("apply", json!({}));
+    env.act("confirm", json!({}));
+    assert_eq!(cidrs(&env, "static"), BTreeSet::from(["192.0.2.0/24".to_string(), "198.51.100.7/32".to_string()]));
+    let listed = cidrs(&env, "policy");
+    assert!(listed.len() > 3000 && listed.contains("2001:db8::/64") && listed.contains("2001:db8:0:1::/64"), "{} left", listed.len());
+
+    // So does what set_add brings.
+    fill(&env);
+    assert_eq!(env.act("set_add", json!({"set": "scanners", "elements": ["198.51.100.8"]})), json!({"added": 1}));
+    assert_eq!(cidrs(&env, "api"), BTreeSet::from(["198.51.100.8/32".to_string()]));
+
+    // A listed address that becomes an element of the set itself is written
+    // over, not removed first: one transaction takes each key once.
+    env.fake().put_record("sets", "scanners", json!({"elements": ["192.0.2.0/24", "198.51.100.7", "2001:db8:0:fff::/64"]}), true);
+    fill(&env);
+    env.maps.lock().unwrap().get_mut("fw_sets").unwrap().insert(c::set_key(id, &cidr("2001:db8:0:fff::/64")), c::set_value(1.0, c::SET_KIND_POLICY));
+    env.act("apply", json!({}));
+    env.act("confirm", json!({}));
+    assert!(cidrs(&env, "static").contains("2001:db8:0:fff::/64"));
+
+    // Nor does a flooded set stay in the way of the rule set that drops it.
+    fill(&env);
+    env.fake().put_record("policies", "trap", policy(json!({"name": "trap", "ports": ["23"], "add_to_set": {"set": "found"}}))["data"].take(), true);
+    env.fake().put_record("sets", "found", json!({"elements": ["203.0.113.0/24"]}), true);
+    env.fake().put_record("settings", "default", settings_with(json!({"blocklists": ["found"], "baseline": {"bogon_sources": "reserved"}}))["data"].take(), true);
+    env.fake().delete_record("sets", "scanners");
+    // The trap of the former rule set catches one more meanwhile, which must
+    // not end up in the next set with this id.
+    *env.late_source.lock().unwrap() = Some((c::set_key(id, &cidr("198.51.100.66/32")), c::set_value(0.0, c::SET_KIND_POLICY)));
+    env.act("apply", json!({}));
+    env.act("confirm", json!({}));
+    assert!(env.late_source.lock().unwrap().is_none());
+    assert_eq!(cidrs(&env, "policy"), BTreeSet::new());
+    assert!(env.set_entries().iter().any(|entry| entry.1 == "203.0.113.0/24"));
+
+    // A map full of what nobody but the administrator may remove says so.
+    *env.set_capacity.lock().unwrap() = 1;
+    assert!(env.act_err("set_add", json!({"set": "found", "elements": ["198.51.100.9"]})).contains("no space left"));
+}
+
+#[test]
+fn an_undone_apply_gives_set_add_elements_back() {
+    let mut env = Env::new(json!({"policies": {"ssh": ssh()}, "sets": {"office": set_record(json!([]))}, "settings": {"default": settings()}}));
+    env.act("apply", json!({}));
+    env.act("confirm", json!({}));
+    env.act("set_add", json!({"set": "office", "elements": ["198.51.100.1", "198.51.100.2"], "timeout_seconds": 3600}));
+    env.fake().put_record("sets", "office", json!({"elements": ["198.51.100.1"]}), true);
+    env.act("apply", json!({}));
+    let kinds = |env: &Env| -> Vec<(String, String)> { env.set_entries().into_iter().map(|(_, cidr, kind)| (cidr, kind)).collect() };
+    let entry = |cidr: &str, kind: &str| (cidr.to_string(), kind.to_string());
+    assert_eq!(kinds(&env), [entry("198.51.100.1/32", "static"), entry("198.51.100.2/32", "api")]);
+    env.act("rollback", json!({}));
+    assert_eq!(kinds(&env), [entry("198.51.100.1/32", "api"), entry("198.51.100.2/32", "api")]);
+}
+
+#[test]
 fn connection_tracking_turns_on_the_egress_program_and_needs_it_attached() {
     let attachments = Arc::new(Mutex::new(json!({"attachments": [
         {"hook_id": "wan-filter", "engine": "xdp", "attach": "ingress", "interface": "eth0", "status": "attached", "xdp_mode": "driver"},
@@ -1301,13 +1755,13 @@ fn connection_tracking_turns_on_the_egress_program_and_needs_it_attached() {
     assert!(env.act_err("apply", json!({})).contains("出向程序没挂上 eth0"));
     assert_eq!(env.state()["rollback_reason"], "attach_failed");
     // Nothing was confirmed yet: the rollback unbinds.
-    assert_eq!(env.binding()["data"], json!({"hook_id": "wan-filter", "interfaces": [], "tc_egress": false}));
+    assert_eq!(env.binding()["data"], json!({"hook_id": "wan-filter", "interfaces": [], "tc_egress": false, "idle_maps": ["fw_ct", "fw_ban", "fw_rate"]}));
     attachments.lock().unwrap()["attachments"]
         .as_array_mut()
         .unwrap()
         .push(json!({"hook_id": "wan-filter", "engine": "xdp", "attach": "egress", "interface": "eth0", "status": "attached", "xdp_mode": "tc"}));
     env.act("apply", json!({}));
-    assert_eq!(env.binding()["data"], json!({"hook_id": "wan-filter", "interfaces": ["eth0"], "tc_egress": true}));
+    assert_eq!(env.binding()["data"], json!({"hook_id": "wan-filter", "interfaces": ["eth0"], "tc_egress": true, "idle_maps": ["fw_ban", "fw_rate"]}));
     let gcfg = env.map("fw_gcfg")[&c::u32le(env.generation() as u64)].clone();
     assert_eq!(u8::from_str_radix(&gcfg[0..2], 16).unwrap() & 1, 1);
     assert_ne!(&gcfg[8..12], "0000", "the catch-all class");
@@ -1330,12 +1784,52 @@ fn a_reconcile_over_kept_maps_fixes_a_1_0_binding_and_leaves_a_pending_prune_alo
     assert!(env.timer("set_prune").is_some(), "apply arms the prune timer");
     env.fake().edit_timer("set_prune", |timer| timer["delay_ms"] = json!(1234)); // tells a re-armed timer apart
     env.reconcile();
-    assert_eq!(env.binding()["data"], json!({"hook_id": "wan-filter", "interfaces": ["eth0"], "tc_egress": false}));
+    assert_eq!(env.binding()["data"], json!({"hook_id": "wan-filter", "interfaces": ["eth0"], "tc_egress": false, "idle_maps": ["fw_ct", "fw_ban", "fw_rate"]}));
     assert_eq!(env.timer("set_prune").unwrap()["delay_ms"], 1234, "a pending prune is not pushed back");
     // A new process has no timers: the reconcile arms it again.
     env.fake().clear_timers();
     env.reconcile();
     assert_eq!(env.timer("set_prune").unwrap()["delay_ms"], 60000);
+}
+
+#[test]
+fn maps_only_optional_features_use_are_idle_until_a_rule_set_needs_them() {
+    let idle = |env: &Env| env.binding()["data"]["idle_maps"].clone();
+    let mut env = basic();
+    env.act("apply", json!({}));
+    assert_eq!(idle(&env), json!(["fw_ct", "fw_ban", "fw_rate"]));
+    env.act("confirm", json!({}));
+
+    // They are there before the rule set that uses them is.
+    env.fake().put_record("policies", "ssh", limited()["data"].clone(), true);
+    env.set_settings(with(settings_data(), json!({"connection_tracking": true})));
+    env.act("apply", json!({}));
+    assert_eq!(idle(&env), json!([]));
+    env.act("confirm", json!({}));
+
+    // A draft that stops using them may still be rolled back: the tracked
+    // connections and the bans stay until it is confirmed.
+    env.set_settings(settings_data());
+    env.act("apply", json!({}));
+    assert_eq!(env.binding()["data"]["tc_egress"], false);
+    assert_eq!(idle(&env), json!([]));
+    env.act("rollback", json!({}));
+    assert_eq!(env.binding()["data"]["tc_egress"], true);
+    assert_eq!(idle(&env), json!([]));
+    env.act("apply", json!({}));
+    env.act("confirm", json!({}));
+    assert_eq!(idle(&env), json!(["fw_ct"]));
+
+    // A disabled policy's limit does not count.
+    env.fake().put_record("policies", "ssh", limited()["data"].clone(), false);
+    env.act("apply", json!({}));
+    env.act("confirm", json!({}));
+    assert_eq!(idle(&env), json!(["fw_ct", "fw_ban", "fw_rate"]));
+
+    // A host that does not know them is not told.
+    let mut old = Env::with_features(json!({"policies": {"ssh": ssh()}, "settings": {"default": settings()}}), &ALL_FEATURES[..3]);
+    old.act("apply", json!({}));
+    assert!(old.binding()["data"].get("idle_maps").is_none());
 }
 
 #[test]
@@ -1525,4 +2019,452 @@ fn rollback_preserves_dynamic_set_kv_entries_and_confirm_blocks_dirty_state() {
     env.h.fake.host().kv_set("state", &st).unwrap();
     let err = env.act_err("confirm", json!({}));
     assert!(err.contains("尚未同步"), "{err}");
+}
+
+/// Every host call that changes something, and so can be the one that fails.
+const WRITES: [&str; 7] = ["kv.set", "resources.set", "timer.setTimeout", "timer.clear", "ebpf.mapPut", "ebpf.mapDelete", "ebpf.mapTransaction"];
+
+/// What happens at one write of an apply.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fault {
+    /// Power is lost: neither this write nor any later one happens, and the
+    /// next process starts with empty maps and no timers.
+    PowerCut,
+    /// The worker is killed: as above, but the maps keep what they had.
+    Killed,
+    /// This one write fails, the ones after it work.
+    OneError,
+}
+
+/// A confirmed rule set (SSH on eth0), applied twice so that both generations
+/// hold it, and a draft that adds a policy, one for all the rest, a source
+/// check and an interface. Write number `at` of what follows hits
+/// `fault`; the counter says how many writes there were.
+fn faulty(first_apply: bool, fault: Fault, at: usize) -> (Env, Arc<Mutex<(bool, usize)>>) {
+    let mut env = basic();
+    if !first_apply {
+        for _ in 0..2 {
+            env.act("apply", json!({}));
+            env.act("confirm", json!({}));
+        }
+    }
+    env.set_policy("web", json!({"name": "web", "ports": ["8443"]}));
+    env.set_policy("rest", json!({"name": "rest", "protocol": "any", "default_action": "allow"}));
+    env.set_settings(with(settings_data(), json!({"interfaces": ["eth0", "eth1"], "baseline": {"urpf": "loose"}})));
+    let armed = Arc::new(Mutex::new((true, 0usize)));
+    for method in WRITES {
+        let (fake, maps, armed) = (env.h.fake.clone(), env.maps.clone(), armed.clone());
+        env.fake().adapter(method, move |args| {
+            let mut state = armed.lock().unwrap();
+            if state.0 {
+                let number = state.1;
+                state.1 += 1;
+                if number == at || (number > at && fault != Fault::OneError) {
+                    return Err(format!("write {number} ({method}) lost"));
+                }
+            }
+            drop(state);
+            let mut maps = maps.lock().unwrap();
+            let live = maps.get("fw_cfg").and_then(|cfg| cfg.values().next()).filter(|cfg| !cfg[8..].starts_with("00")).map(|cfg| c::hex_u32le(cfg, 0));
+            let mut change = |op: &str, map: String, key: String, value: String| {
+                // Packets never read a rule set that is being written.
+                let generation = if c::LPM_MAPS.contains(&map.as_str()) {
+                    Some(c::key_generation(&key) as u64)
+                } else {
+                    c::ARRAY_MAPS.contains(&map.as_str()).then(|| c::hex_u32le(&key, 0) / (super::array_size(&map) as u64 / 2))
+                };
+                assert!(generation.is_none() || generation != live, "{method} of {map} {key} in the live generation");
+                let map = maps.entry(map).or_default();
+                if op == "put" {
+                    map.insert(key, value);
+                } else {
+                    map.remove(&key);
+                }
+            };
+            match method {
+                "ebpf.mapPut" => change("put", arg(args, 1), arg(args, 2), arg(args, 3)),
+                "ebpf.mapDelete" => change("delete", arg(args, 1), arg(args, 2), String::new()),
+                "ebpf.mapTransaction" => {
+                    for op in js::array(&args[0]["operations"]) {
+                        let field = |name: &str| js::string(&op[name]).to_lowercase();
+                        change(&field("op"), js::string(&op["map"]), field("key"), field("value"));
+                    }
+                }
+                _ => {
+                    drop(maps);
+                    return fake.call_builtin(method, args);
+                }
+            }
+            Ok(Value::Null)
+        });
+    }
+    (env, armed)
+}
+
+/// What the program reads: every entry of the live generation that is not
+/// zero, by map, with the generation taken out of the keys.
+fn live_rules(env: &Env) -> BTreeMap<String, BTreeMap<String, String>> {
+    let Some((live, _)) = env.cfg() else { return BTreeMap::new() };
+    let mut out = BTreeMap::new();
+    for map in c::LPM_MAPS {
+        let entries = env.map(map).into_iter().filter(|(key, _)| c::key_generation(key) as u64 == live);
+        out.insert(map.to_string(), entries.map(|(key, value)| (key[..8].to_string() + &key[10..], value)).collect::<BTreeMap<_, _>>());
+    }
+    for map in c::ARRAY_MAPS {
+        let per = super::array_size(map) as u64 / 2;
+        let entries = env.map(map).into_iter().map(|(key, value)| (c::hex_u32le(&key, 0), value));
+        let live = entries.filter(|(index, value)| index / per == live && value.contains(|digit| digit != '0'));
+        out.insert(map.to_string(), live.map(|(index, value)| ((index % per).to_string(), value)).collect());
+    }
+    out.retain(|_, entries: &mut BTreeMap<String, String>| !entries.is_empty());
+    out
+}
+
+/// Packets are judged by the confirmed rules, all of them and nothing else.
+fn assert_live_confirmed(env: &Env, first_apply: bool, what: &str) {
+    static CONFIRMED: std::sync::OnceLock<BTreeMap<String, BTreeMap<String, String>>> = std::sync::OnceLock::new();
+    let confirmed = CONFIRMED.get_or_init(|| {
+        let mut env = basic();
+        env.act("apply", json!({}));
+        live_rules(&env)
+    });
+    assert_eq!(live_rules(env), if first_apply { BTreeMap::new() } else { confirmed.clone() }, "{what}: what the program reads");
+}
+
+/// The same, and the stored state agrees.
+fn assert_confirmed(env: &Env, first_apply: bool, what: &str) {
+    let st = env.state();
+    assert!(!js::truthy(&st["pending"]), "{what}: {st}");
+    assert_live_confirmed(env, first_apply, what);
+    if first_apply {
+        // Nothing was confirmed: no rules, and nothing they are bound to.
+        assert_eq!(js::array(&env.snapshot("applied")["policies"]).len(), 0, "{what}");
+        assert!(env.binding().is_null() || env.binding()["enabled"] == json!(false), "{what}: {}", env.binding());
+    } else {
+        assert_eq!(env.snapshot("applied"), env.snapshot("confirmed"), "{what}");
+        assert_eq!(env.binding()["data"]["interfaces"], json!(["eth0"]), "{what}");
+    }
+}
+
+/// How many writes an apply makes when nothing goes wrong.
+fn writes_of_an_apply(first_apply: bool) -> usize {
+    let (mut env, armed) = faulty(first_apply, Fault::OneError, usize::MAX);
+    env.act("apply", json!({}));
+    let writes = armed.lock().unwrap().1;
+    assert!(writes > 8, "{writes}");
+    writes
+}
+
+/// Cuts an apply off at every write it makes, starts the next process over
+/// what was stored, and expects the confirmed rules.
+fn cut_off_at_every_write(first_apply: bool, fault: Fault) {
+    let writes = writes_of_an_apply(first_apply);
+    for at in 0..writes {
+        let what = format!("{fault:?} at write {at} of {writes}");
+        let (mut env, armed) = faulty(first_apply, fault, at);
+        let _ = env.h.action("apply", json!({}));
+        armed.lock().unwrap().0 = false;
+        env.fake().clear_timers();
+        if fault == Fault::PowerCut {
+            env.clear_maps();
+        }
+        env.new_instance();
+        env.reconcile();
+        assert_confirmed(&env, first_apply, &what);
+        if at % 5 == 0 {
+            // It stays that way over another restart, and the draft can be
+            // applied and confirmed after it.
+            env.clear_maps();
+            env.new_instance();
+            env.reconcile();
+            assert_confirmed(&env, first_apply, &format!("{what}, restarted again"));
+            env.act("apply", json!({}));
+            env.act("confirm", json!({}));
+            assert_eq!(env.keys_of("fw_ports", env.generation()).len(), 2, "{what}");
+            assert!(live_rules(&env).contains_key("fw_gcfg"), "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_power_cut_at_any_write_of_an_apply_leaves_the_confirmed_rules() {
+    cut_off_at_every_write(false, Fault::PowerCut);
+}
+
+#[test]
+fn a_power_cut_at_any_write_of_the_first_apply_leaves_no_rules() {
+    cut_off_at_every_write(true, Fault::PowerCut);
+}
+
+#[test]
+fn a_killed_worker_at_any_write_of_an_apply_leaves_the_confirmed_rules() {
+    cut_off_at_every_write(false, Fault::Killed);
+}
+
+#[test]
+fn a_killed_worker_at_any_write_of_the_first_apply_leaves_no_rules() {
+    cut_off_at_every_write(true, Fault::Killed);
+}
+
+/// The same for a rollback: whatever it had done, the next process ends it.
+#[test]
+fn a_rollback_cut_off_at_any_write_is_finished_by_the_next_process() {
+    let applied = writes_of_an_apply(false);
+    let count = {
+        let (mut env, armed) = faulty(false, Fault::OneError, usize::MAX);
+        env.act("apply", json!({}));
+        env.act("rollback", json!({}));
+        let writes = armed.lock().unwrap().1;
+        writes - applied
+    };
+    assert!(count > 8, "{count}");
+    for fault in [Fault::PowerCut, Fault::Killed] {
+        for at in 0..count {
+            let what = format!("{fault:?} at write {at} of {count} of a rollback");
+            let (mut env, armed) = faulty(false, fault, applied + at);
+            env.act("apply", json!({}));
+            let _ = env.h.action("rollback", json!({}));
+            armed.lock().unwrap().0 = false;
+            env.fake().clear_timers();
+            if fault == Fault::PowerCut {
+                env.clear_maps();
+            }
+            env.new_instance();
+            if at > 0 {
+                // Not to be kept any more, and the page is told so.
+                assert!(env.act_err("confirm", json!({})).contains("没有完成"), "{what}");
+                assert_eq!(env.act("status", json!({}))["pending"]["installing"], json!(true), "{what}");
+            }
+            env.reconcile();
+            if fault == Fault::Killed && at == 0 {
+                // Nothing of the rollback was stored: the change still waits.
+                assert!(js::truthy(&env.state()["pending"]), "{what}");
+                env.fire("confirm_deadline");
+            } else if at > 0 {
+                assert_eq!(env.state()["rollback_reason"], json!("manual"), "{what}");
+            }
+            assert_confirmed(&env, false, &what);
+        }
+    }
+}
+
+/// The host takes back what the plugin stored in a reconcile pass when
+/// another plugin fails in it, and runs the pass again; the maps stay.
+#[test]
+fn an_undo_the_host_takes_back_with_its_pass_does_not_bring_the_unconfirmed_rules() {
+    for installing in [false, true] {
+        let what = format!("installing={installing}");
+        // Cut off at its last write, or complete and waiting.
+        let at = if installing { writes_of_an_apply(false) - 1 } else { usize::MAX };
+        let (mut env, armed) = faulty(false, Fault::PowerCut, at);
+        let _ = env.h.action("apply", json!({}));
+        armed.lock().unwrap().0 = false;
+        env.clear_maps();
+        env.new_instance();
+        env.fake().clear_timers();
+        let stored = env.state();
+        let records: Vec<(&str, &str, Value)> = [("snapshots", "applied"), ("hook_bindings", "wan-filter")]
+            .map(|(resource, key)| (resource, key, env.fake().record(resource, key).unwrap()["data"].clone()))
+            .to_vec();
+        for pass in 0..5 {
+            env.reconcile();
+            assert_live_confirmed(&env, false, &format!("{what}, pass {pass}"));
+            // It looks once more outside of the pass.
+            assert_eq!(env.timer("sync_retry").unwrap()["delay_ms"], 10000, "{what}");
+            assert!(env.timer("confirm_deadline").is_none(), "{what}, pass {pass}: {:?} {}", env.timer("confirm_deadline"), env.state());
+            env.h.fake.host().kv_set("state", &stored).unwrap();
+            for (resource, key, data) in &records {
+                env.fake().put_record(resource, key, data.clone(), true);
+            }
+        }
+        env.fire("sync_retry");
+        assert_confirmed(&env, false, &format!("{what}, after the timer"));
+    }
+}
+
+/// The look after an undo comes while the next apply waits for its
+/// confirmation, one whose own timer was lost with its worker included: that
+/// one keeps its whole time.
+#[test]
+fn the_look_after_an_undo_leaves_the_next_apply_its_time() {
+    for cut_off in [false, true] {
+        let last = writes_of_an_apply(false) - 1;
+        let (mut env, armed) = faulty(false, Fault::PowerCut, last);
+        let _ = env.h.action("apply", json!({}));
+        armed.lock().unwrap().0 = false;
+        env.reconcile();
+        assert_confirmed(&env, false, "after the undo");
+        assert!(env.timer("sync_retry").is_some());
+
+        env.act("apply", json!({}));
+        if cut_off {
+            env.h.fake.host().timer_clear("confirm_deadline").unwrap();
+            env.reconcile();
+        }
+        env.h.fake.host().timer_set_timeout("sync_retry", 10, &json!({})).unwrap();
+        env.fire("sync_retry");
+        let delay = env.timer("confirm_deadline").unwrap()["delay_ms"].as_f64().unwrap();
+        assert!(delay > 55000.0, "cut_off={cut_off}: {delay}");
+        assert_eq!(env.act("status", json!({}))["pending"]["installing"], json!(false), "cut_off={cut_off}");
+        env.act("confirm", json!({}));
+        assert!(!js::truthy(&env.state()["pending"]));
+    }
+}
+
+#[test]
+fn a_write_that_fails_during_an_apply_takes_it_back_or_leaves_its_deadline() {
+    for first_apply in [false, true] {
+        for at in 0..writes_of_an_apply(first_apply) {
+            let what = format!("first_apply={first_apply} error at write {at}");
+            let (mut env, _armed) = faulty(first_apply, Fault::OneError, at);
+            match env.h.action("apply", json!({})) {
+                // Undone at once, with the reason in the error.
+                Err(err) if at > 0 => assert!(err.to_string().contains("已回到上一次确认的规则"), "{what}: {err}"),
+                // The very first write is the mark itself: nothing changed.
+                Err(_) => assert!(!js::truthy(&env.state()["pending"]), "{what}"),
+                // A map write is retried, with the deadline running.
+                Ok(_) => {
+                    assert!(js::truthy(&env.state()["pending"]), "{what}");
+                    env.fire("confirm_deadline");
+                }
+            }
+            if at == 0 && first_apply {
+                continue;
+            }
+            assert_confirmed(&env, first_apply, &what);
+        }
+    }
+}
+
+#[test]
+fn a_rollback_that_fails_is_tried_again_and_cannot_be_confirmed_meanwhile() {
+    // The state cannot be written from the second write on: the apply fails,
+    // and so does taking it back.
+    let (mut env, armed) = faulty(false, Fault::Killed, 1);
+    let err = env.act_err("apply", json!({}));
+    assert!(err.contains("应用没有完成"), "{err}");
+    armed.lock().unwrap().0 = false;
+    assert!(env.act_err("confirm", json!({})).contains("没有完成"));
+    // A deadline whose rollback fails sets its timer again.
+    armed.lock().unwrap().0 = true;
+    env.h.fake.host().timer_set_timeout("confirm_deadline", 1000, &json!({})).unwrap_err();
+    armed.lock().unwrap().0 = false;
+    env.act("rollback", json!({}));
+    assert_confirmed(&env, false, "after the manual rollback");
+
+    // One failing write at the deadline: the timer is armed again and does it.
+    let (mut env, armed) = faulty(false, Fault::OneError, usize::MAX);
+    env.act("apply", json!({}));
+    armed.lock().unwrap().0 = false;
+    let fake = env.h.fake.clone();
+    let mut left = 1;
+    env.fake().adapter("resources.set", move |args| {
+        if left > 0 {
+            left -= 1;
+            return Err("disk full".to_string());
+        }
+        fake.call_builtin("resources.set", args)
+    });
+    assert!(env.h.fire_timer("confirm_deadline").is_err());
+    assert!(js::truthy(&env.state()["pending"]));
+    assert_eq!(env.timer("confirm_deadline").unwrap()["delay_ms"], 10000);
+    // Neither rule set is known to be in place: nothing to keep.
+    assert_eq!(env.act("status", json!({}))["pending"]["installing"], json!(true));
+    assert!(env.act_err("confirm", json!({})).contains("没有完成"));
+    env.fire("confirm_deadline");
+    assert_confirmed(&env, false, "after the second try");
+    assert_eq!(env.state()["rollback_reason"], json!("deadline"));
+
+    // An apply whose undo failed too keeps its reason for the next try.
+    let (mut env, armed) = faulty(false, Fault::Killed, 3);
+    env.act_err("apply", json!({}));
+    armed.lock().unwrap().0 = false;
+    env.h.fake.host().timer_set_timeout("confirm_deadline", 10000, &json!({})).unwrap();
+    env.fire("confirm_deadline");
+    assert_confirmed(&env, false, "after the retry");
+    assert_eq!(env.state()["rollback_reason"], json!("interrupted"));
+}
+
+/// The one-shot timer is used up when the handler runs: a state that cannot
+/// be read then must not end the rollback.
+#[test]
+fn a_deadline_that_cannot_read_the_state_is_tried_again() {
+    let (mut env, armed) = faulty(false, Fault::OneError, usize::MAX);
+    env.act("apply", json!({}));
+    armed.lock().unwrap().0 = false;
+    let (fake, broken) = (env.h.fake.clone(), Arc::new(Mutex::new(true)));
+    let failing = broken.clone();
+    env.fake().adapter("kv.get", move |args| if *failing.lock().unwrap() { Err("database is locked".to_string()) } else { fake.call_builtin("kv.get", args) });
+    assert!(env.h.fire_timer("confirm_deadline").is_err());
+    *broken.lock().unwrap() = false;
+    assert_eq!(env.timer("confirm_deadline").unwrap()["delay_ms"], 10000);
+    env.fire("confirm_deadline");
+    assert_confirmed(&env, false, "after the second try");
+}
+
+/// A rollback that cannot write the maps goes on trying for as long as
+/// packets are judged by the unconfirmed rules; a hook without an object
+/// stops after its tries.
+#[test]
+fn a_rollback_that_cannot_write_the_maps_does_not_give_up() {
+    let (mut env, armed) = faulty(false, Fault::OneError, usize::MAX);
+    env.act("apply", json!({}));
+    armed.lock().unwrap().0 = false;
+    let (fake, broken, maps) = (env.h.fake.clone(), Arc::new(Mutex::new(true)), env.maps.clone());
+    let failing = broken.clone();
+    env.fake().adapter("ebpf.mapTransaction", move |args| {
+        if *failing.lock().unwrap() {
+            return Err("cannot allocate memory".to_string());
+        }
+        for op in js::array(&args[0]["operations"]) {
+            let mut maps = maps.lock().unwrap();
+            let map = maps.entry(js::string(&op["map"])).or_default();
+            if op["op"] == json!("put") {
+                map.insert(js::string(&op["key"]), js::string(&op["value"]));
+            } else {
+                map.remove(&js::string(&op["key"]));
+            }
+        }
+        let _ = &fake;
+        Ok(Value::Null)
+    });
+    env.fire("confirm_deadline");
+    for attempt in 1..=30 {
+        let delay = env.timer("sync_retry").unwrap_or_else(|| panic!("no retry after attempt {attempt}"))["delay_ms"].clone();
+        assert_eq!(delay, json!(if attempt <= 20 { 3000 } else { 10000 }), "attempt {attempt}");
+        env.fire("sync_retry");
+    }
+    *broken.lock().unwrap() = false;
+    env.fire("sync_retry");
+    assert_confirmed(&env, false, "once the maps can be written");
+    assert!(env.timer("sync_retry").is_none());
+}
+
+#[test]
+fn a_clock_set_back_by_a_power_cut_does_not_stretch_the_deadline() {
+    let mut env = basic();
+    env.act("apply", json!({}));
+    env.act("confirm", json!({}));
+    env.set_policy("web", json!({"name": "web", "ports": ["8443"]}));
+    env.act("apply", json!({}));
+    // The deadline as a clock that starts years earlier sees it, with maps
+    // that were not in line yet.
+    let mut st = env.state();
+    st["pending"]["deadline_ms"] = json!(js::number(&st["pending"]["deadline_ms"]) + 3.0e11);
+    st["dirty"] = json!(true);
+    env.h.fake.host().kv_set("state", &st).unwrap();
+    env.clear_maps();
+    env.fake().clear_timers();
+    env.reconcile();
+    assert_eq!(env.timer("confirm_deadline").unwrap()["delay_ms"], 60000);
+    // The page counts down from there, and another pass does not start over.
+    let left = js::number(&env.act("status", json!({}))["pending"]["remaining_seconds"]);
+    assert!((59.0..=60.0).contains(&left), "{left}");
+    let deadline = env.state()["pending"]["deadline_ms"].clone();
+    env.h.fake.host().timer_set_timeout("confirm_deadline", 5000, &json!({})).unwrap();
+    env.reconcile();
+    assert_eq!(env.timer("confirm_deadline").unwrap()["delay_ms"], 5000);
+    assert_eq!(env.state()["pending"]["deadline_ms"], deadline);
+    env.fire("confirm_deadline");
+    assert_eq!(env.keys_of("fw_ports", env.generation()).len(), 1);
 }

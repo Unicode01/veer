@@ -46,7 +46,7 @@ fn embedded_kernel_xdp_plugin_dispatcher_spec_validates() {
         eprintln!("skipped: plugin-xdp-dispatcher-bpf.o was not embedded");
         return;
     }
-    let spec = CollectionSpec::from_bytes(EMBEDDED_PLUGIN_XDP_DISPATCHER_OBJECT).expect("parse the embedded dispatcher");
+    let spec = CollectionSpec::from_bytes(&EMBEDDED_PLUGIN_XDP_DISPATCHER_OBJECT.get()).expect("parse the embedded dispatcher");
     validate_kernel_xdp_plugin_dispatcher_spec(Some(&spec)).expect("validate the embedded dispatcher");
     let mut broken = spec.clone();
     broken.maps.get_mut(KERNEL_XDP_PLUGIN_CONFIG_MAP_NAME).unwrap().value_size = 8;
@@ -76,7 +76,7 @@ fn base_desired() -> Vec<KernelXDPPluginDesiredPlugin> {
             interface_indexes: vec![2u32].into(),
             ..Default::default()
         }],
-        warnings: Vec::new(),
+        ..Default::default()
     }]
 }
 
@@ -95,6 +95,39 @@ fn kernel_xdp_plugin_can_preserve_desired_requires_same_hook_topology() {
     let mut changed_mode = base.clone();
     changed_mode[0].hooks[0].mode = "observe".into();
     assert!(!kernel_xdp_plugin_can_preserve_desired(&base, &changed_mode));
+}
+
+/// The chain on eth0 is worth keeping when wg0 was made again and cannot be
+/// attached, but not when the plugin is bound to other interfaces.
+#[test]
+fn a_chain_is_kept_over_an_interface_that_was_made_again() {
+    let bound = |hooks: &[(&str, &[(&str, u32)])], waiting: &[&str]| {
+        let mut desired = base_desired();
+        let plan = desired[0].hooks[0].clone();
+        desired[0].hooks = hooks
+            .iter()
+            .map(|(id, links)| KernelXDPPluginHookPlan {
+                hook_id: id.to_string(),
+                interfaces: links.iter().map(|(name, _)| name.to_string()).collect(),
+                interface_indexes: links.iter().map(|(_, index)| *index).collect(),
+                ..plan.clone()
+            })
+            .collect();
+        desired[0].waiting = waiting.iter().map(|name| name.to_string()).collect();
+        desired
+    };
+    let keeps = |a: &[KernelXDPPluginDesiredPlugin], b: &[KernelXDPPluginDesiredPlugin]| {
+        let kept = kernel_xdp_plugin_can_preserve_desired(a, b);
+        assert_eq!(kept, kernel_xdp_plugin_can_preserve_desired(b, a));
+        kept
+    };
+    let both = bound(&[("in", &[("eth0", 2), ("wg0", 5)])], &[]);
+    assert!(keeps(&both, &bound(&[("in", &[("eth0", 2), ("wg0", 9)])], &[])), "another ifindex");
+    assert!(keeps(&both, &bound(&[("in", &[("eth0", 2)])], &["wg0"])), "gone, or back");
+    assert!(!keeps(&both, &bound(&[("in", &[("eth0", 2)])], &[])), "not wanted on wg0 any more");
+    assert!(!keeps(&both, &bound(&[("in", &[("eth0", 2), ("wg0", 5)])], &["tap0"])), "wanted on tap0 as well");
+    let split = bound(&[("a", &[("eth0", 2)]), ("b", &[("wg0", 5)])], &[]);
+    assert!(!keeps(&split, &bound(&[("a", &[("wg0", 5)]), ("b", &[("eth0", 2)])], &[])), "each on the other's");
 }
 
 // TestKernelSupportsXDPPluginReplace.
@@ -247,6 +280,55 @@ fn kernel_xdp_plugin_fingerprint_follows_the_plans() {
     assert_ne!(first, kernel_xdp_plugin_fingerprint(&moved, &BTreeMap::new()));
     let states = BTreeMap::from([("x".to_string(), PluginRuntimeState { error: "boom".into(), ..Default::default() })]);
     assert_ne!(first, kernel_xdp_plugin_fingerprint(&base, &states));
+
+    // A verified object counts by its content, an unverified one by its path.
+    let at = |path: &str, sha256: &str| {
+        let mut desired = base.clone();
+        desired[0].hooks[0].object_path = path.into();
+        desired[0].hooks[0].object_sha256 = sha256.into();
+        kernel_xdp_plugin_fingerprint(&desired, &BTreeMap::new())
+    };
+    assert_eq!(at("/old/chain.o", "aa"), at("/new/chain.o", "aa"));
+    assert_ne!(at("/old/chain.o", "aa"), at("/old/chain.o", "bb"));
+    assert_ne!(at("/old/chain.o", ""), at("/new/chain.o", ""));
+}
+
+// Not in Go, which also compared the path: every plugin update moves the
+// catalog to another directory, and the state maps went with the old one.
+#[test]
+fn the_previous_xdp_object_is_found_by_id_hash_and_state_contract() {
+    let state_maps = vec![PluginObjectStateMap { name: "fw_ct".into(), policy: PLUGIN_OBJECT_MAP_PRESERVE.into(), schema_version: 1, ..Default::default() }];
+    let refs = vec![LoadedPluginObjectRef {
+        plugin_id: "firewall".into(),
+        object_id: "firewall".into(),
+        object_path: "/old/firewall.o".into(),
+        object_sha256: "a".repeat(64),
+        state_maps: state_maps.clone(),
+        coll: Some(Arc::new(Collection::default())),
+        ..Default::default()
+    }];
+    let mut plan = KernelXDPPluginHookPlan {
+        plugin_id: "firewall".into(),
+        object_id: "firewall".into(),
+        object_path: "/new/firewall.o".into(),
+        object_sha256: "A".repeat(64),
+        object_state_maps: state_maps.clone(),
+        ..Default::default()
+    };
+    let found = |plan: &KernelXDPPluginHookPlan| {
+        let (previous, unchanged) = previous_kernel_xdp_plugin_object(&refs, plan);
+        (previous.is_some(), unchanged)
+    };
+    assert_eq!(found(&plan), (true, true));
+    plan.object_state_maps[0].schema_version = 2;
+    assert_eq!(found(&plan), (true, false), "another contract");
+    plan.object_state_maps = state_maps;
+    plan.object_sha256 = "b".repeat(64);
+    assert_eq!(found(&plan), (true, false), "another object");
+    plan.object_sha256 = String::new();
+    assert_eq!(found(&plan), (true, false), "an unverified object");
+    plan.object_id = "other".into();
+    assert_eq!(found(&plan), (false, false));
 }
 
 #[test]
@@ -297,6 +379,39 @@ fn root_sync_kernel_plugin_configs_write_bank_before_header() {
 // TestPinKernelHotRestartTailCallsKeepsChainAfterLastFD: only the pin keeps
 // a user reference to the prog array once the predecessor's fds are gone,
 // and the kernel must not clear its slots.
+// A process without the XDP plugin pipeline drops a predecessor's handoff
+// with nothing attached any more and the runtime metadata of an owner that
+// is gone; a live owner's is left alone.
+#[test]
+fn xdp_plugin_leftovers_are_dropped_without_the_pipeline() {
+    use crate::kernel_runtime_hotrestart_linux::tests::{temp_dir, HotRestartTestEnv, ENV_LOCK};
+    use crate::kernel_runtime_hotrestart_linux::{
+        kernel_hot_restart_engine_dir, kernel_hot_restart_metadata_path, kernel_runtime_metadata_path, populate_kernel_metadata_owner,
+    };
+
+    let _lock = ENV_LOCK.lock();
+    let (bpf, state) = (temp_dir("xdp-plugin-leftovers-bpf"), temp_dir("xdp-plugin-leftovers-state"));
+    let _env = HotRestartTestEnv::new(&bpf, &state);
+    let write = |path: std::path::PathBuf, meta: &KernelHotRestartMetadata| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, veer_gocompat::json::marshal(meta).unwrap()).unwrap();
+    };
+    let dead =
+        KernelHotRestartMetadata { engine: KERNEL_XDP_PLUGIN_RUNTIME_ENGINE.into(), owner_pid: 0x3fff_fff0, owner_start_ticks: 1, ..Default::default() };
+    std::fs::create_dir_all(kernel_hot_restart_engine_dir(KERNEL_XDP_PLUGIN_RUNTIME_ENGINE)).unwrap();
+    write(kernel_hot_restart_metadata_path(KERNEL_XDP_PLUGIN_RUNTIME_ENGINE), &dead);
+    write(kernel_runtime_metadata_path(KERNEL_XDP_PLUGIN_RUNTIME_ENGINE), &dead);
+    assert_eq!(release_xdp_plugin_leftovers().unwrap(), 0);
+    assert!(!kernel_hot_restart_metadata_path(KERNEL_XDP_PLUGIN_RUNTIME_ENGINE).exists());
+    assert!(!kernel_runtime_metadata_path(KERNEL_XDP_PLUGIN_RUNTIME_ENGINE).exists());
+
+    let live = populate_kernel_metadata_owner(KernelHotRestartMetadata { engine: KERNEL_XDP_PLUGIN_RUNTIME_ENGINE.into(), ..Default::default() });
+    write(kernel_runtime_metadata_path(KERNEL_XDP_PLUGIN_RUNTIME_ENGINE), &live);
+    let err = release_xdp_plugin_leftovers().unwrap_err();
+    assert!(format!("{err:#}").contains("still owns"), "{err:#}");
+    assert!(kernel_runtime_metadata_path(KERNEL_XDP_PLUGIN_RUNTIME_ENGINE).exists());
+}
+
 #[test]
 #[ignore = "needs root and VEER_TEST_BPFFS"]
 fn root_pin_kernel_hot_restart_tail_calls_keeps_chain_after_last_fd() {

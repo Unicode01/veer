@@ -337,3 +337,32 @@ fn stage_rejects_directory_count_before_zip_expansion() {
     let err = manager.stage(&mut &container[..]).unwrap_err();
     assert!(format!("{err:#}").contains("exactly two entries"), "Stage(directory count) error = {err:#}");
 }
+
+#[test]
+fn a_damaged_container_is_refused_or_holds_what_was_signed() {
+    let dir = TempDir::new();
+    let (path, archive) = (dir.join("signed.zip"), dir.join("payload"));
+    let mut taken = 0;
+    veer_plugin::testing::fuzz::run("package containers", 1_500, |fuzz| {
+        // Most faults in the directory and the signature, which are small
+        // beside the payload.
+        let tail = GO_CONTAINER.len() - 700;
+        let container = if fuzz.one_in(3) { fuzz.damaged(GO_CONTAINER) } else { [&GO_CONTAINER[..tail], &fuzz.damaged(&GO_CONTAINER[tail..])[..]].concat() };
+        std::fs::write(&path, &container).unwrap();
+        let _ = is_plugin_package_container(&path);
+        match extract_plugin_package_container(&path, &archive) {
+            Err(_) => assert!(std::fs::metadata(&archive).is_err(), "a refused container left its payload"),
+            Ok((digest, signature)) => {
+                taken += 1;
+                assert_eq!((digest, signature.signer_id), (go_signature().archive_sha256, go_signature().signer_id));
+                assert_eq!(std::fs::read(&archive).unwrap(), GO_ARCHIVE);
+                std::fs::remove_file(&archive).unwrap();
+            }
+        }
+        let mut signature = PluginPackageSignatureFile::default();
+        if decode_plugin_package_signature_file(&fuzz.damaged(GO_SIGNATURE), &mut signature).is_ok() {
+            assert_eq!(signature.signer_id, go_signature().signer_id);
+        }
+    });
+    assert!(taken > 5 || std::env::var("VEER_FUZZ_SEED").is_ok(), "{taken} containers were taken");
+}

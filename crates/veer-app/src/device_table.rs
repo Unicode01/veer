@@ -37,8 +37,18 @@ pub const DEVICE_TABLE_CAPACITY: u32 = 4095;
 pub const DEVICE_LIMIT_BURST_MS: u64 = 400;
 /// ...and never less than this many bytes.
 pub const DEVICE_LIMIT_BURST_BYTES: u64 = 65_536;
+/// In a paced direction (docs/DEVICES.md 3.6) a packet over the limit waits
+/// in fq for its turn instead of being dropped, for at most this many
+/// milliseconds at the rate: the queue the device's own traffic may build...
+pub const DEVICE_PACE_HORIZON_MS: u64 = 50;
+/// ...and no less than this many bytes (a few full-size packets at low
+/// rates).
+pub const DEVICE_PACE_HORIZON_BYTES: u64 = 16_384;
 /// The highest rate limit the API takes, in kbit/s.
 pub const DEVICE_LIMIT_MAX_KBPS: u64 = 10_000_000;
+/// The longest name a device can be given (docs/DEVICES.md 10), in
+/// characters.
+pub const DEVICE_NAME_MAX_CHARS: usize = 64;
 /// Recycled indices kept queued once every index has been used, so the
 /// index of a device just recycled is not given to the next new device at
 /// once: a download-only flow still carrying it gets time to drop it
@@ -47,6 +57,9 @@ pub const DEVICE_RECYCLE_RESERVE: usize = 16;
 
 /// `terminals` flags bit: drop every packet of the device.
 pub const TERMINAL_FLAG_BLOCKED: u32 = 0x1;
+/// `terminals` flags bit, shifted left by the direction: the direction is
+/// paced (FORWARD_TERMINAL_FLAG_PACE_UP).
+pub const TERMINAL_FLAG_PACE_UP: u32 = 0x2;
 /// Directions in `terminals` and `terminal_stats`.
 pub const TERMINAL_UP: usize = 0;
 pub const TERMINAL_DOWN: usize = 1;
@@ -138,14 +151,42 @@ impl DevicePolicy {
         self.upload_kbps != 0 || self.download_kbps != 0 || self.blocked
     }
 
-    /// The `terminals` value: both limits idle (`tat_ns` 0).
-    pub fn state(&self) -> TerminalStateValue {
-        let limit = |kbps: u64| TerminalLimit { cost_q16: limit_cost_q16(kbps), burst_ns: limit_burst_ns(kbps), tat_ns: 0 };
-        TerminalStateValue {
-            flags: if self.blocked { TERMINAL_FLAG_BLOCKED } else { 0 },
-            pad: 0,
-            limit: [limit(self.upload_kbps), limit(self.download_kbps)],
-        }
+    /// The `terminals` value: both limits idle (`tat_ns` 0). A limited
+    /// direction `pacing` paces has its flag and waits up to
+    /// [`pace_horizon_ns`] instead of the burst.
+    pub fn state(&self, pacing: &DevicePacing) -> TerminalStateValue {
+        let mut flags = if self.blocked { TERMINAL_FLAG_BLOCKED } else { 0 };
+        let mut limit = |direction: usize, kbps: u64| {
+            let paced = kbps != 0 && pacing.paces(direction);
+            if paced {
+                flags |= TERMINAL_FLAG_PACE_UP << direction;
+            }
+            let burst_ns = if paced { pace_horizon_ns(kbps) } else { limit_burst_ns(kbps) };
+            TerminalLimit { cost_q16: limit_cost_q16(kbps), burst_ns, tat_ns: 0 }
+        };
+        let limits = [limit(TERMINAL_UP, self.upload_kbps), limit(TERMINAL_DOWN, self.download_kbps)];
+        TerminalStateValue { flags, pad: 0, limit: limits }
+    }
+}
+
+/// Which directions the dataplane paces (docs/DEVICES.md 3.6).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DevicePacing {
+    /// The TC programs can pace (Linux 5.18, bpf_skb_set_tstamp).
+    pub available: bool,
+    /// By direction: fq is the root qdisc of every interface the direction
+    /// leaves by ([`interface_paces`]).
+    pub fq: [bool; 2],
+}
+
+impl DevicePacing {
+    /// Whether limits of `direction` are paced.
+    pub fn paces(&self, direction: usize) -> bool {
+        self.available && self.fq[direction]
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({"available": self.available, "upload": self.paces(TERMINAL_UP), "download": self.paces(TERMINAL_DOWN)})
     }
 }
 
@@ -168,6 +209,111 @@ pub fn limit_burst_ns(kbps: u64) -> u64 {
     let by_time = DEVICE_LIMIT_BURST_MS * 1_000_000;
     let by_bytes = DEVICE_LIMIT_BURST_BYTES * 8_000_000 / kbps;
     by_time.max(by_bytes)
+}
+
+/// How long a packet of a paced limit may wait: [`DEVICE_PACE_HORIZON_MS`],
+/// and no less than [`DEVICE_PACE_HORIZON_BYTES`] at the rate; 0 for no
+/// limit.
+pub fn pace_horizon_ns(kbps: u64) -> u64 {
+    if kbps == 0 {
+        return 0;
+    }
+    let by_time = DEVICE_PACE_HORIZON_MS * 1_000_000;
+    let by_bytes = DEVICE_PACE_HORIZON_BYTES * 8_000_000 / kbps;
+    by_time.max(by_bytes)
+}
+
+/// A link as [`interface_paces`] sees it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PaceLink {
+    pub name: String,
+    pub ifindex: i32,
+    /// The bridge it is a port of, 0 for none.
+    pub master: i32,
+    pub bridge: bool,
+    /// The link its frames go on to: a VLAN's parent, or where the plugin
+    /// hook that takes them sends them ([`follow_hook_outputs`]); 0 for none.
+    pub lower: i32,
+    /// For a veth, the other end; 0 otherwise.
+    pub peer: i32,
+    /// A hook at its egress takes the frames before its own qdisc.
+    pub taken: bool,
+}
+
+/// Where a plugin's TC hook sends the frames it takes from `interface`
+/// (`output_interface` of its binding record), such as the PPPoE client's
+/// from its local boundary to the physical port. `egress`: it runs at the
+/// interface's egress, before the qdisc there.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HookOutput {
+    pub interface: String,
+    pub output: String,
+    pub egress: bool,
+}
+
+/// Points the links whose frames a plugin hook takes at the link it sends
+/// them by. A hook at a veth's ingress takes what the other end sent, which
+/// has been through that end's qdisc.
+pub fn follow_hook_outputs(links: &mut [PaceLink], outputs: &[HookOutput]) {
+    let find = |links: &[PaceLink], name: &str| links.iter().find(|link| link.name == name).map(|link| (link.ifindex, link.peer));
+    for output in outputs {
+        let (Some((ifindex, peer)), Some((lower, _))) = (find(links, &output.interface), find(links, &output.output)) else { continue };
+        let target = if output.egress { ifindex } else { peer };
+        // Both ends have to name each other: a peer in another namespace
+        // has an ifindex that means another link here.
+        for link in links.iter_mut().filter(|link| link.ifindex == target && (output.egress || link.peer == ifindex)) {
+            link.lower = lower;
+            link.taken = output.egress;
+        }
+    }
+}
+
+/// A qdisc as [`interface_paces`] sees it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PaceQdisc {
+    pub ifindex: i32,
+    pub handle: u32,
+    pub parent: u32,
+    pub kind: String,
+}
+
+/// TC_H_ROOT.
+const QDISC_ROOT: u32 = 0xffff_ffff;
+
+/// Whether what `name` sends leaves by fq, which honours the departure
+/// time a paced limit gives a packet: fq is its root qdisc, or mq is and
+/// every queue of it has fq. A bridge's packets leave by its ports, each of
+/// which must; a link without a queue of its own (noqueue) leaves by the one
+/// below it: a VLAN by its parent, the boundary of a plugin's session by the
+/// interface the plugin's hook names. A bridge without ports and a link that is not there do not.
+pub fn interface_paces(name: &str, links: &[PaceLink], qdiscs: &[PaceQdisc]) -> bool {
+    let Some(link) = links.iter().find(|link| link.name == name) else { return false };
+    if !link.bridge {
+        return link_paces(link, links, qdiscs, 0);
+    }
+    let mut ports = links.iter().filter(|port| port.master == link.ifindex).peekable();
+    ports.peek().is_some() && ports.all(|port| link_paces(port, links, qdiscs, 0))
+}
+
+fn link_paces(link: &PaceLink, links: &[PaceLink], qdiscs: &[PaceQdisc], depth: usize) -> bool {
+    let ifindex = link.ifindex;
+    let below = || depth < 4 && links.iter().find(|lower| lower.ifindex == link.lower).is_some_and(|lower| link_paces(lower, links, qdiscs, depth + 1));
+    if link.taken {
+        return below();
+    }
+    let root = qdiscs.iter().find(|q| q.ifindex == ifindex && q.parent == QDISC_ROOT);
+    match root.map(|q| q.kind.as_str()) {
+        Some("fq") => true,
+        Some("mq") => {
+            let major = root.map_or(0, |q| q.handle & 0xffff_0000);
+            let mut queues = qdiscs.iter().filter(|q| q.ifindex == ifindex && q.parent != QDISC_ROOT && q.parent & 0xffff_0000 == major).peekable();
+            queues.peek().is_some() && queues.all(|q| q.kind == "fq")
+        }
+        // Without a queue of its own the frames queue at the link below
+        // (stacked VLANs, a PPPoE session on one: a few levels at most).
+        Some("noqueue") | None if link.lower != 0 => below(),
+        _ => false,
+    }
 }
 
 // ---- addresses ----
@@ -298,6 +444,22 @@ pub fn parse_policy_body(body: &serde_json::Value) -> Result<DevicePolicy, Devic
     Ok(DevicePolicy { upload_kbps: rate("upload_kbps")?, download_kbps: rate("download_kbps")?, blocked })
 }
 
+/// Reads the body of `PUT /api/devices/{mac}/name`: `name`, without the
+/// spaces around it; empty takes the name back.
+pub fn parse_name_body(body: &serde_json::Value) -> Result<String, DeviceTableError> {
+    let Some(name) = body.get("name").and_then(serde_json::Value::as_str) else {
+        return Err(DeviceTableError::Invalid("name is required and must be a string".into()));
+    };
+    let name = name.trim();
+    if name.chars().count() > DEVICE_NAME_MAX_CHARS {
+        return Err(DeviceTableError::Invalid(format!("name must have at most {DEVICE_NAME_MAX_CHARS} characters")));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(DeviceTableError::Invalid("name must not have line breaks or other control characters".into()));
+    }
+    Ok(name.to_string())
+}
+
 // ---- what the table runs against ----
 
 /// The three dataplane maps.
@@ -323,6 +485,11 @@ pub trait DeviceNetwork {
     fn link_index(&self, name: &str) -> Option<i32>;
     /// The entries of one interface that are devices (IPv4 and IPv6).
     fn neighbours(&self, ifindex: i32) -> Vec<DeviceNeighbour>;
+    /// Whether there are `names` and each of them [`interface_paces`], with
+    /// `outputs` followed ([`follow_hook_outputs`]).
+    fn paces(&self, _names: &[String], _outputs: &[HookOutput]) -> bool {
+        false
+    }
 }
 
 /// A network with no links (other systems, and tests that need none).
@@ -371,6 +538,8 @@ pub struct DeviceView {
     pub port: String,
     /// Whether a LAN interface has a neighbour entry for the device.
     pub online: bool,
+    /// The name it was given on the panel (docs/DEVICES.md 10).
+    pub name: String,
     /// The host name of its DHCPv4 lease, as the device sent it.
     pub hostname: String,
     pub lease: Option<DeviceLease>,
@@ -381,6 +550,10 @@ pub struct DeviceView {
     /// Its live flows in the dataplane, when the list counted them
     /// (docs/DEVICES.md 7.4): devices of the terminal table only.
     pub connections: Option<u64>,
+    /// How long its TCP connections took to open lately, when the dataplane
+    /// times them (config `tcp_latency`): devices of the terminal table
+    /// only.
+    pub tcp_latency: Option<crate::tcp_latency::TcpLatencyHistogram>,
     /// The flow entries a policy write that blocked the device removed
     /// (docs/DEVICES.md 8.2); only when it did evict.
     pub evicted: Option<u64>,
@@ -423,6 +596,7 @@ impl DeviceView {
             "port": self.port,
             "addresses": self.addresses,
             "online": self.online,
+            "name": self.name,
             "hostname": self.hostname,
             "sources": self.sources,
             "upload_bytes": c.bytes[TERMINAL_UP],
@@ -440,6 +614,9 @@ impl DeviceView {
         });
         if let Some(connections) = self.connections {
             out["connections"] = serde_json::json!(connections);
+        }
+        if let Some(latency) = &self.tcp_latency {
+            out["tcp_latency"] = latency.to_json();
         }
         if let Some(evicted) = self.evicted {
             out["evicted"] = serde_json::json!(evicted);
@@ -488,6 +665,8 @@ pub struct DeviceList {
     /// The cleanup's setting and what it would remove now (docs/DEVICES.md
     /// 9.4); only in the daemon's list.
     pub cleanup: Option<DeviceCleanupView>,
+    /// Which directions the rate limits pace (docs/DEVICES.md 3.6); with the table on.
+    pub pacing: Option<DevicePacing>,
 }
 
 /// `cleanup` of `GET /api/devices`.
@@ -512,6 +691,9 @@ impl DeviceList {
         }
         if let Some(cleanup) = self.cleanup {
             out["cleanup"] = serde_json::json!({"auto_cleanup_days": cleanup.auto_cleanup_days, "removable": cleanup.removable});
+        }
+        if let Some(pacing) = self.pacing {
+            out["pacing"] = pacing.to_json();
         }
         out
     }
@@ -617,6 +799,11 @@ struct DeviceTableState {
     /// LAN interfaces by ifindex.
     lan: BTreeMap<i32, String>,
     full_logged: bool,
+    pacing: DevicePacing,
+    /// By direction, the interfaces it leaves by.
+    pace_names: [Vec<String>; 2],
+    /// Where plugin hooks send what they take ([`TerminalTable::set_hook_outputs`]).
+    hook_outputs: Vec<HookOutput>,
 }
 
 impl DeviceTableState {
@@ -631,6 +818,9 @@ impl DeviceTableState {
             maps: None,
             lan: BTreeMap::new(),
             full_logged: false,
+            pacing: DevicePacing::default(),
+            pace_names: [Vec::new(), Vec::new()],
+            hook_outputs: Vec::new(),
         }
     }
 
@@ -707,9 +897,10 @@ impl DeviceTableState {
         };
         self.owners[index as usize] = Some(mac);
         let entry = DeviceEntry { mac, index, policy, first_seen: now, last_seen: now, ..Default::default() };
+        let state = policy.state(&self.pacing);
         let programmed = self.map_op("register", |maps| {
             maps.clear_stats(index)?;
-            maps.write_state(index, &policy.state())?;
+            maps.write_state(index, &state)?;
             maps.write_id(&mac, index)
         });
         self.devices.insert(mac, entry);
@@ -740,9 +931,34 @@ impl DeviceTableState {
     fn program_all(&self) {
         for entry in self.devices.values() {
             if let Err(err) = self.map_op("program", |maps| {
-                maps.write_state(entry.index, &entry.policy.state())?;
+                maps.write_state(entry.index, &entry.policy.state(&self.pacing))?;
                 maps.write_id(&entry.mac, entry.index)
             }) {
+                log::printf!("{}", err.message());
+            }
+        }
+    }
+
+    /// Takes `pacing` and writes the state of every device with a limit
+    /// again if it changed what applies.
+    fn apply_pacing(&mut self, pacing: DevicePacing) {
+        if self.pacing == pacing {
+            return;
+        }
+        let paced = |pacing: &DevicePacing| [pacing.paces(TERMINAL_UP), pacing.paces(TERMINAL_DOWN)];
+        let changed = paced(&self.pacing) != paced(&pacing);
+        self.pacing = pacing;
+        if !changed {
+            return;
+        }
+        let word = |on: bool| if on { "paced" } else { "dropped" };
+        log::printf!(
+            "device table: traffic over a rate limit is {} on upload, {} on download",
+            word(pacing.paces(TERMINAL_UP)),
+            word(pacing.paces(TERMINAL_DOWN))
+        );
+        for entry in self.devices.values().filter(|e| e.policy.upload_kbps != 0 || e.policy.download_kbps != 0) {
+            if let Err(err) = self.map_op("pace", |maps| maps.write_state(entry.index, &entry.policy.state(&pacing))) {
                 log::printf!("{}", err.message());
             }
         }
@@ -923,6 +1139,69 @@ impl DeviceTable {
         }
     }
 
+    /// Which directions the rate limits pace (docs/DEVICES.md 3.6).
+    pub fn pacing(&self) -> DevicePacing {
+        self.state.lock().pacing
+    }
+
+    /// Whether the dataplane can pace (`available`) and, by direction, the
+    /// interfaces the direction leaves by: upload the ones egress NAT and
+    /// egress targets send to, download the LAN interfaces. A direction is
+    /// paced when fq is at the root of all of them ([`interface_paces`]);
+    /// a change writes every device with a limit again.
+    pub fn set_pacing_interfaces(&self, available: bool, names: [Vec<String>; 2], net: &dyn DeviceNetwork) {
+        if !self.enabled {
+            return;
+        }
+        let outputs = self.state.lock().hook_outputs.clone();
+        let fq = if available { [net.paces(&names[TERMINAL_UP], &outputs), net.paces(&names[TERMINAL_DOWN], &outputs)] } else { [false; 2] };
+        let mut st = self.state.lock();
+        st.pace_names = names;
+        st.apply_pacing(DevicePacing { available, fq });
+        let stale = st.hook_outputs != outputs;
+        drop(st);
+        if stale {
+            self.refresh_pacing(net);
+        }
+    }
+
+    /// Where the plugins' hooks send the frames they take, which decides
+    /// what an interface such a hook empties leaves by.
+    pub fn set_hook_outputs(&self, outputs: Vec<HookOutput>, net: &dyn DeviceNetwork) {
+        if !self.enabled {
+            return;
+        }
+        {
+            let mut st = self.state.lock();
+            if st.hook_outputs == outputs {
+                return;
+            }
+            st.hook_outputs = outputs;
+        }
+        self.refresh_pacing(net);
+    }
+
+    /// Looks at the interfaces of [`Self::set_pacing_interfaces`] again: a
+    /// root qdisc or a bridge's ports changed.
+    pub fn refresh_pacing(&self, net: &dyn DeviceNetwork) {
+        if !self.enabled {
+            return;
+        }
+        let (pacing, names, outputs) = {
+            let st = self.state.lock();
+            (st.pacing, st.pace_names.clone(), st.hook_outputs.clone())
+        };
+        if !pacing.available {
+            return;
+        }
+        let fq = [net.paces(&names[TERMINAL_UP], &outputs), net.paces(&names[TERMINAL_DOWN], &outputs)];
+        let mut st = self.state.lock();
+        // A newer set of interfaces has been looked at meanwhile.
+        if st.pace_names == names && st.hook_outputs == outputs {
+            st.apply_pacing(DevicePacing { fq, ..pacing });
+        }
+    }
+
     /// A neighbour event (a new or changed entry that is a device, see
     /// [`neighbour_device_mac`]). A known device costs a memory update.
     pub fn note_neighbour(&self, ifindex: i32, mac: [u8; 6], now: i64) {
@@ -956,7 +1235,7 @@ impl DeviceTable {
         let sampled_at_ms = unix_now_ms();
         let totals = st.read_totals(now);
         let devices = st.devices.values().map(|entry| st.view(entry, totals.get(&entry.mac).copied().unwrap_or_default(), &neighbours)).collect();
-        Ok(DeviceList { enabled: true, devices, sampled_at_ms, ..Default::default() })
+        Ok(DeviceList { enabled: true, devices, sampled_at_ms, pacing: Some(st.pacing), ..Default::default() })
     }
 
     fn resolve(st: &DeviceTableState, net: &dyn DeviceNetwork, device: DeviceRef) -> Result<[u8; 6], DeviceTableError> {
@@ -993,7 +1272,8 @@ impl DeviceTable {
                 let was_blocked = entry.policy.blocked;
                 entry.policy = policy;
                 let index = entry.index;
-                st.map_op("write policy", |maps| maps.write_state(index, &policy.state()))?;
+                let state = policy.state(&st.pacing);
+                st.map_op("write policy", |maps| maps.write_state(index, &state))?;
                 policy.blocked && !was_blocked
             }
             None => {
@@ -1017,7 +1297,8 @@ impl DeviceTable {
         };
         entry.policy = DevicePolicy::default();
         let index = entry.index;
-        st.map_op("clear policy", |maps| maps.write_state(index, &DevicePolicy::default().state()))?;
+        let state = DevicePolicy::default().state(&st.pacing);
+        st.map_op("clear policy", |maps| maps.write_state(index, &state))?;
         self.finish_policy_change(&mut st, net, mac)
     }
 
@@ -1134,6 +1415,20 @@ pub fn host_device_network() -> Box<dyn DeviceNetwork> {
     }
 }
 
+/// Whether the TC programs pace the rate limits: the kernel lets them set a
+/// packet's departure time (Linux 5.18). The TC runtime loads them so with
+/// the table on.
+pub fn device_pacing_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::kernel_runtime_linux::kernel_terminal_pacing_available()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// Programs `coll`'s terminal maps unless the table already uses them.
 #[cfg(target_os = "linux")]
 fn attach_device_table_collection(table: &DeviceTable, coll: &veer_ebpf::Collection) {
@@ -1153,7 +1448,7 @@ fn attach_device_table_collection(table: &DeviceTable, coll: &veer_ebpf::Collect
 }
 
 impl crate::procmgr::ProcessManager {
-    fn enabled_device_table(&self) -> Option<&DeviceTable> {
+    pub(crate) fn enabled_device_table(&self) -> Option<&DeviceTable> {
         self.device_table.as_ref().filter(|table| table.enabled())
     }
 
@@ -1186,13 +1481,31 @@ impl crate::procmgr::ProcessManager {
         }
     }
 
-    /// After a dataplane reconcile: the current maps, and `lan` (the parent
+    /// After a dataplane reconcile: the current maps, `lan` (the parent
     /// interfaces of the egress NAT entries the kernel runtime runs) as the
-    /// LAN interfaces.
-    pub fn sync_device_table(&self, lan: &[String]) {
+    /// LAN interfaces, and `wan` (the interfaces those entries and the
+    /// egress targets send to) with `lan` as the interfaces the rate limits'
+    /// directions leave by.
+    pub fn sync_device_table(&self, lan: &[String], wan: &[String]) {
         let Some(table) = self.enabled_device_table() else { return };
         self.attach_device_table_maps(table);
-        table.set_lan_interfaces(lan, host_device_network().as_ref(), unix_now());
+        let net = host_device_network();
+        table.set_lan_interfaces(lan, net.as_ref(), unix_now());
+        table.set_pacing_interfaces(device_pacing_available(), [wan.to_vec(), lan.to_vec()], net.as_ref());
+    }
+
+    /// A root qdisc came, went or changed, or a link did (a bridge may have
+    /// gained or lost a port): which directions are paced may change.
+    pub fn refresh_device_pacing(&self) {
+        let Some(table) = self.enabled_device_table() else { return };
+        table.refresh_pacing(host_device_network().as_ref());
+    }
+
+    /// The hooks of `catalog` that say where they send what they take (the
+    /// PPPoE client's from its boundary to the physical port).
+    pub fn sync_device_hook_outputs(&self, outputs: Vec<HookOutput>) {
+        let Some(table) = self.enabled_device_table() else { return };
+        table.set_hook_outputs(outputs, host_device_network().as_ref());
     }
 
     /// A neighbour event from the netlink monitor.
@@ -1214,10 +1527,28 @@ impl crate::procmgr::ProcessManager {
             self.attach_device_table_maps(table);
         }
         let mut list = self.inventory_with_cleanup(true)?;
+        self.attach_device_tcp_latency(&mut list);
         if connections {
             self.attach_device_connections(&mut list);
         }
         Ok(list)
+    }
+
+    /// Gives each device of the terminal table the handshake times of its
+    /// connections, while the dataplane times them.
+    fn attach_device_tcp_latency(&self, list: &mut DeviceList) {
+        let Some(table) = self.enabled_device_table() else { return };
+        let by_device = match self.tcp_latency_snapshot() {
+            Ok(Some(snapshot)) => snapshot.by_device(),
+            Ok(None) => return,
+            Err(err) => return log::printf!("devices: read the handshake times: {err:#}"),
+        };
+        let indices = table.snapshot_indices();
+        for device in &mut list.devices {
+            if let Some(index) = indices.get(&device.mac) {
+                device.tcp_latency = Some(by_device.get(index).copied().unwrap_or_default());
+            }
+        }
     }
 
     /// Gives each device of the terminal table its live flows: the kernel
@@ -1300,6 +1631,27 @@ impl crate::procmgr::ProcessManager {
         let mut list = self.inventory_list(confirm)?;
         list.cleanup = Some(DeviceCleanupView { auto_cleanup_days: self.device_auto_cleanup_days(), removable: list.devices.iter().filter(|view| view.removable).count() });
         Ok(list)
+    }
+
+    /// `PUT /api/devices/{mac}/name` (docs/DEVICES.md 10): the name of a
+    /// device on the list, whether or not the table is on. It is kept by MAC
+    /// address, apart from the record.
+    pub fn put_device_name(&self, device: &str, name: &str) -> Result<DeviceView, DeviceTableError> {
+        let mac = match parse_device_ref(device)? {
+            DeviceRef::Mac(mac) => mac,
+            DeviceRef::Ip(_) => return Err(DeviceTableError::Invalid("give the device's MAC address: a name belongs to a device, not to an address".into())),
+        };
+        let Some(db) = &self.db else { return Err(DeviceTableError::Internal("no store for the device names".into())) };
+        if let Some(table) = self.enabled_device_table() {
+            self.attach_device_table_maps(table);
+        }
+        let list = self.inventory_list(false)?;
+        let Some(mut view) = list.devices.into_iter().find(|view| view.mac == mac) else {
+            return Err(DeviceTableError::NotFound(format!("device {} is not on the device list", format_mac(&mac))));
+        };
+        veer_store::set_device_name(db, &format_mac(&mac), name).map_err(|err| DeviceTableError::Internal(format!("store the device name: {err:#}")))?;
+        view.name = name.to_string();
+        Ok(view)
     }
 
     /// `DELETE /api/devices/{mac}` (docs/DEVICES.md 9.2): the record of an

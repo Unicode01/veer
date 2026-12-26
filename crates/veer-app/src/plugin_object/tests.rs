@@ -9,7 +9,7 @@
 
 use super::*;
 use crate::db::test_support::TempDir;
-use crate::model::{PluginManifest, PluginObjectVariant};
+use crate::model::{PluginManifest, PluginObjectStateMap, PluginObjectVariant};
 use crate::plugin_manifest::normalize_plugin_object;
 use crate::plugin_object_summary::{PluginObjectMapSummary, PluginObjectSpecSummary};
 

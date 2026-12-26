@@ -240,16 +240,6 @@ impl DirectTcState {
         clone_plugin_runtime_snapshot(&self.snapshot)
     }
 
-    /// Go `pendingTCObjects`: the candidate generations of fenced updates.
-    pub fn pending_tc_objects(&self) -> BTreeMap<String, LoadedPluginDataplane> {
-        let mut all = BTreeMap::new();
-        for (id, update) in &self.pending_tc {
-            for (key, loaded) in &update.next {
-                all.insert(format!("{id}/{key}"), loaded.clone());
-            }
-        }
-        all
-    }
 }
 
 /// Go `pluginDirectTCRuntimeState`.

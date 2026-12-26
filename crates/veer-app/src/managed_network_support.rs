@@ -73,7 +73,7 @@ fn hooks() -> ManagedNetworkTestHooks {
 
 fn repair_options() -> RepairOptions {
     let hooks = hooks();
-    RepairOptions { load_pve_configs: hooks.load_managed_network_pve_configs, link_ops: hooks.managed_network_repair_link_ops }
+    RepairOptions { load_pve_configs: hooks.load_managed_network_pve_configs, link_ops: hooks.managed_network_repair_link_ops, ..Default::default() }
 }
 
 /// Go `repairManagedNetworkHostStateWithHook`.
@@ -158,7 +158,7 @@ pub fn managed_network_pve_guest_link_candidates(binding: &ManagedNetworkPVEBrid
 
 /// Go `loadManagedNetworkPVEBridgeBindings`.
 pub fn load_managed_network_pve_bridge_bindings() -> Result<Vec<ManagedNetworkPVEBridgeBinding>> {
-    veer_managednet::load_pve_bridge_bindings(&RepairOptions { load_pve_configs: hooks().load_managed_network_pve_configs, link_ops: None })
+    veer_managednet::load_pve_bridge_bindings(&RepairOptions { load_pve_configs: hooks().load_managed_network_pve_configs, ..Default::default() })
 }
 
 /// Go `loadManagedNetworkPVEConfigsFromGlobs`.
@@ -206,7 +206,7 @@ pub fn discover_managed_network_reservation_candidates(
         &to_managed_net_managed_network_reservations(reservations),
         &CandidateDiscoveryOptions {
             load_interface_infos: Some(load),
-            repair_options: RepairOptions { load_pve_configs: hooks().load_managed_network_pve_configs, link_ops: None },
+            repair_options: RepairOptions { load_pve_configs: hooks().load_managed_network_pve_configs, ..Default::default() },
         },
     )?;
     Ok(from_managed_net_reservation_candidates(&items))

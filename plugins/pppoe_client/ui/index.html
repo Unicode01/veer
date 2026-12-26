@@ -88,7 +88,7 @@
           'section.basic.desc': '接口和认证信息',
           'section.negotiation': '协商',
           'section.negotiation.desc': 'PPP 和 WAN Core 同步',
-          'section.tunnel': '隧道 / Handoff',
+          'section.tunnel': '隧道与边界',
           'section.tunnel.desc': '物理 WAN 与本地 L3 边界之间的双向 TC 隧道',
           'field.profile': '配置',
           'profile.new': '新建配置...',
@@ -102,6 +102,16 @@
           'error.localInterfaceInvalid': '本地 L3 接口名无效（1-15 字符，不含空格、斜杠或冒号）。',
           'error.tunnelMtuRange': '隧道 MTU 必须是 576 到 1492 之间的整数。',
           'error.readOnly': '当前为只读模式，无法修改或操作 PPPoE。',
+          'failure.refused': '运营商拒绝了 PPPoE 用户名或密码。',
+          'failure.refusedWhy': '运营商拒绝了 PPPoE 用户名或密码，说明是：{{reason}}',
+          'failure.loginSilent': 'PPPoE 登录没有得到运营商的答复，或会话被它断开，请检查用户名和密码。',
+          'failure.loginEnded': 'PPPoE 登录时运营商断开了会话，请检查用户名和密码。',
+          'failure.linkSilent': '找到了 PPPoE 服务器，但链路协商没有得到应答，或会话被它断开。',
+          'failure.linkEnded': '找到了 PPPoE 服务器，但它在链路协商时断开了会话。',
+          'failure.authMethod': '运营商要求用 {{reason}} 认证，与所设的认证方式不同。',
+          'failure.noServer': '没有找到 PPPoE 服务器：请检查网线、光猫和所选的网卡。',
+          'failure.noSession': 'PPPoE 服务器没有应答会话请求。',
+          'failure.interfaceGone': '这台主机上没有网卡 {{reason}}。',
           'field.interface': '接口',
           'field.macMode': 'MAC 模式',
           'field.macAddress': '指定 MAC',
@@ -132,6 +142,7 @@
           'action.probe': '探测会话',
           'action.tunnelProbe': '隧道探测',
           'action.dial': '拨号',
+          'action.stopRedial': '停止重拨',
           'action.disconnect': '断开',
           'action.cancel': '取消',
           'action.refresh': '刷新状态',
@@ -147,7 +158,7 @@
           'busy.refresh': '刷新中',
           'hint.connectedLock': '请先断开当前 PPPoE 会话，再修改配置或执行探测。',
           'hint.readOnly': '只读模式：需要修改时在主机上运行 veer readonly off',
-          'hint.redialingLock': '自动重拨正在进行，当前操作暂不可用。',
+          'hint.redialingLock': '正在自动重拨。要修改配置或执行探测，请先停止重拨。',
           'hint.noSession': '当前没有可断开的 PPPoE 会话。',
           'hint.profileLoading': '正在加载当前会话对应的配置，请稍候。',
           'runtime.title': '当前状态',
@@ -188,7 +199,22 @@
           'stat.txTotal': '累计发送',
           'value.ok': '正常',
           'value.waiting': '等待检测',
+          'value.notChecked': '不检测',
           'value.redialing': '重拨中',
+          'redial.redial_ok': '已重新连上',
+          'redial.redial_wait': '等待重拨',
+          'redial.redial_retry': '等待重拨',
+          'redial.redialing': '重拨中',
+          'redial.handoff_error': '接入失败',
+          'trigger.ac_padt': '运营商结束了会话',
+          'trigger.ac_terminate': '运营商结束了会话',
+          'trigger.dial_failed': '拨号失败',
+          'trigger.runtime_reconcile': 'Veer 重启后恢复',
+          'trigger.keepalive_timeout': '链路检测无应答',
+          'trigger.keepalive_confirm_timeout': '链路检测无应答',
+          'trigger.keepalive_error': '链路检测出错',
+          'trigger.keepalive_confirm_error': '链路检测出错',
+          'trigger.retry': '再次尝试',
           'frames.title': '会话帧',
           'frames.index': '#',
           'frames.protocol': '协议',
@@ -205,6 +231,9 @@
           'toast.probeDone': '会话探测已完成。',
           'toast.dialed': 'PPPoE 会话已打开。',
           'toast.disconnected': 'PADT 已发送。',
+          'toast.disconnectedSilently': '已断开，但没能通知运营商。',
+          'toast.redialStopped': '已停止重拨。',
+          'toast.connectedMeanwhile': 'PPPoE 刚刚拨通了，没有断开。',
           'desc.more': 'PPPoE 拨号、会话保持、IPv4/IPv6 协商和 TC 隧道，用于接入 WAN Core / veer。',
           'help.profile': '每个配置保存一套拨号参数。切换到其他配置会载入它保存的值；有未保存的修改时先确认。',
           'help.interface': '承载 PPPoE 的物理网卡或 VLAN 子接口，1-15 个字符，如 eth0、enp3s0.100。',
@@ -292,6 +321,16 @@
           'error.localInterfaceInvalid': 'Invalid local L3 interface name (1-15 characters, no spaces, slashes, or colons).',
           'error.tunnelMtuRange': 'Tunnel MTU must be an integer between 576 and 1492.',
           'error.readOnly': 'Read-only mode is active; PPPoE changes are disabled.',
+          'failure.refused': 'The provider refused the PPPoE user name or password.',
+          'failure.refusedWhy': 'The provider refused the PPPoE user name or password and says: {{reason}}',
+          'failure.loginSilent': 'The provider did not answer the PPPoE login or ended the session. Check the user name and password.',
+          'failure.loginEnded': 'The provider ended the session at the PPPoE login. Check the user name and password.',
+          'failure.linkSilent': 'A PPPoE server was found, but it did not answer the link negotiation or ended the session.',
+          'failure.linkEnded': 'A PPPoE server was found, but it ended the session during the link negotiation.',
+          'failure.authMethod': 'The provider asks for {{reason}} authentication, but another method is set.',
+          'failure.noServer': 'No PPPoE server was found. Check the cable, the modem and the network interface.',
+          'failure.noSession': 'The PPPoE server did not answer the request for a session.',
+          'failure.interfaceGone': 'This host has no network interface {{reason}}.',
           'field.interface': 'Interface',
           'field.macMode': 'MAC Mode',
           'field.macAddress': 'Manual MAC',
@@ -322,6 +361,7 @@
           'action.probe': 'Probe Session',
           'action.tunnelProbe': 'Tunnel Probe',
           'action.dial': 'Dial',
+          'action.stopRedial': 'Stop Redialing',
           'action.disconnect': 'Disconnect',
           'action.cancel': 'Cancel',
           'action.refresh': 'Refresh State',
@@ -337,7 +377,7 @@
           'busy.refresh': 'Refreshing',
           'hint.connectedLock': 'Disconnect the active PPPoE session before changing the profile or running probes.',
           'hint.readOnly': 'Read-only mode: run veer readonly off on the host to make changes',
-          'hint.redialingLock': 'Automatic redial is in progress, so this action is temporarily unavailable.',
+          'hint.redialingLock': 'PPPoE is redialing by itself. Stop redialing before changing the profile or running probes.',
           'hint.noSession': 'There is no active PPPoE session to disconnect.',
           'hint.profileLoading': 'Loading the profile associated with the active session.',
           'runtime.title': 'Current Status',
@@ -378,7 +418,22 @@
           'stat.txTotal': 'Transmitted',
           'value.ok': 'OK',
           'value.waiting': 'Waiting',
+          'value.notChecked': 'Off',
           'value.redialing': 'Redialing',
+          'redial.redial_ok': 'Reconnected',
+          'redial.redial_wait': 'Waiting to redial',
+          'redial.redial_retry': 'Waiting to redial',
+          'redial.redialing': 'Redialing',
+          'redial.handoff_error': 'Handoff failed',
+          'trigger.ac_padt': 'Ended by the provider',
+          'trigger.ac_terminate': 'Ended by the provider',
+          'trigger.dial_failed': 'Dial failed',
+          'trigger.runtime_reconcile': 'Resumed after a restart of Veer',
+          'trigger.keepalive_timeout': 'No answer to keepalives',
+          'trigger.keepalive_confirm_timeout': 'No answer to keepalives',
+          'trigger.keepalive_error': 'Keepalive error',
+          'trigger.keepalive_confirm_error': 'Keepalive error',
+          'trigger.retry': 'Another attempt',
           'frames.title': 'Session Frames',
           'frames.index': '#',
           'frames.protocol': 'Protocol',
@@ -395,6 +450,9 @@
           'toast.probeDone': 'Session probe completed.',
           'toast.dialed': 'PPPoE session is open.',
           'toast.disconnected': 'PADT sent.',
+          'toast.disconnectedSilently': 'Disconnected, but the provider could not be told.',
+          'toast.redialStopped': 'Redialing stopped.',
+          'toast.connectedMeanwhile': 'PPPoE has just connected and stays connected.',
           'desc.more': 'PPPoE dialing, keepalive, IPv4/IPv6 negotiation and TC tunneling for WAN Core / veer integration.',
           'help.profile': 'Each profile stores one set of dial settings. Switching to another profile loads its saved values and asks first if you have unsaved edits.',
           'help.interface': 'The physical NIC or VLAN subinterface that carries PPPoE, 1-15 characters, such as eth0 or enp3s0.100.',
@@ -474,6 +532,7 @@
       function setStatus(key) {
         statusKey = key;
         status.textContent = T(key);
+        status.hidden = key === 'status.idle';
       }
       function refreshI18n() {
         textBindings.forEach((item) => {
@@ -492,6 +551,7 @@
       }
 
       const status = F.status(T('status.idle'));
+      status.hidden = true;
       const runtimeStatus = F.status(T('runtime.unknown'));
       runtimeStatus.classList.add('pppoe-runtime-status');
       runtimeStatus.dataset.state = 'unknown';
@@ -589,6 +649,32 @@
       F.onLocaleChange(refreshI18n);
       if (F.onReadOnlyChange) F.onReadOnlyChange(syncActionButtons);
 
+      // Why a dial failed, as PPPoE Client puts it, and the page's words for it.
+      const failures = [
+        [/PPPoE authentication failed: the provider refused the user name or password(?: \("(.+?)"\))?/, 'failure.refused', 'failure.refusedWhy'],
+        [/PPPoE authentication failed: no answer from the provider/, 'failure.loginSilent'],
+        [/PPPoE authentication failed: the provider ended the session/, 'failure.loginEnded'],
+        [/PPPoE link negotiation failed: no answer from the provider/, 'failure.linkSilent'],
+        [/PPPoE link negotiation failed: the provider ended the session/, 'failure.linkEnded'],
+        [/peer requires (\S+) authentication but profile auth is/, 'failure.authMethod', 'failure.authMethod'],
+        [/PADO timeout/, 'failure.noServer'],
+        [/PADS timeout/, 'failure.noSession'],
+        [/link not found: ([^\s;,]+)/, 'failure.interfaceGone', 'failure.interfaceGone']
+      ];
+      function failureText(text) {
+        text = String(text || '').trim();
+        for (const item of failures) {
+          const found = item[0].exec(text);
+          if (found) return T(found[1] ? item[2] : item[1], { reason: found[1] || '' });
+        }
+        return text;
+      }
+      function notifyFailure(e) {
+        const text = String((e && e.message) || '');
+        const words = failureText(text);
+        notifyError(words === text.trim() ? e : new Error(words));
+      }
+
       // Notices (F.notice) close with their own button and stay closed while their text is
       // the same; an older host shows the text.
       function notice(text, tone, className) {
@@ -669,6 +755,11 @@
       async function refreshProfileOptions(preferredKey) {
         const response = await F.data.list('profiles', { limit: 32 });
         const records = response && Array.isArray(response.records) ? response.records : [];
+        const unchecked = records.filter(function (record) { return record && record.data && record.data.keepalive_interval_ms === 0; }).map(function (record) { return String(record.key).trim(); });
+        if (String(unchecked) !== String(uncheckedProfiles)) {
+          uncheckedProfiles = unchecked;
+          if (lastStateRecord) renderState(lastStateRecord, lastKeepaliveRecord, lastRedialRecord);
+        }
         knownProfileKeys = records
           .filter(function (record) { return record && record.key; })
           .map(function (record) { return String(record.key).trim(); })
@@ -858,19 +949,19 @@
           });
         });
 
-        const connectionAction = active ? 'disconnect' : 'dial';
+        const connectionAction = active || redialing ? 'disconnect' : 'dial';
         const connectionBusy = pendingAction === 'dial' || pendingAction === 'disconnect';
         let connectionLabel = T(active ? 'action.disconnect' : 'action.dial');
         if (pendingAction === 'dial') connectionLabel = T('busy.dial');
         if (pendingAction === 'disconnect') connectionLabel = T('busy.disconnect');
-        if (!connectionBusy && redialing) connectionLabel = T('runtime.redialing');
+        if (!connectionBusy && redialing) connectionLabel = T('action.stopRedial');
         F.setButtonState(connectionButton, {
           label: connectionLabel,
-          busy: connectionBusy || (!pending && redialing),
+          busy: connectionBusy,
           disabled: locked || (!active && runtimeConnectionState === 'unknown') || (active && !activeProfileReady) || (pending && !connectionBusy),
-          tone: active ? 'danger' : '',
+          tone: active || redialing ? 'danger' : '',
           state: connectionAction,
-          title: locked ? readOnlyHint : (active && !activeProfileReady ? T('hint.profileLoading') : (redialing && !active ? T('hint.redialingLock') : (!active && runtimeConnectionState === 'unknown' ? T('hint.stateUnknown') : '')))
+          title: locked ? readOnlyHint : (active && !activeProfileReady ? T('hint.profileLoading') : (!active && runtimeConnectionState === 'unknown' ? T('hint.stateUnknown') : ''))
         });
         F.setButtonState(refreshButton, {
           label: T(pendingAction === 'refresh' ? 'busy.refresh' : 'action.refresh'),
@@ -883,19 +974,24 @@
         return F.data.upsert(resource, key, data, options);
       }
 
+      // For what the poll draws: changes the nodes on the page in place, so a
+      // click under way, the focus and selected text outlive the tick. An
+      // older host has no F.patch: there the part is rebuilt.
+      function redraw(parent, nodes) {
+        if (F.patch) F.patch(parent, nodes);
+        else parent.replaceChildren.apply(parent, nodes);
+      }
+
       function renderState(record, keepaliveRecord, redialRecord) {
         lastStateRecord = record || null;
         lastKeepaliveRecord = keepaliveRecord || null;
         lastRedialRecord = redialRecord || null;
-        // The 5 s redraw keeps a keyboard user on the details toggle.
-        const summaryFocused = !!(document.activeElement && document.activeElement.tagName === 'SUMMARY' && stateBody.contains(document.activeElement));
-        stateBody.replaceChildren();
         if (!record) {
           setRuntimeStatus('offline');
-          stateBody.appendChild(F.h('p', {
+          redraw(stateBody, [F.h('p', {
             className: F.classes.description,
             text: T('emptyResult')
-          }));
+          })]);
           F.requestResize();
           syncActionButtons();
           return;
@@ -910,16 +1006,18 @@
         const phase = keepaliveData && keepaliveData.phase ? keepaliveData.phase : (data.phase || '—');
         const updatedAt = keepaliveData && keepaliveData.updated_at ? keepaliveData.updated_at : data.updated_at;
         setRuntimeStatus(runtimeState, runtimeDetail(data, keepaliveData));
+        // The record of a session that ended still has its addresses; what a probe found stays.
+        const ended = waitsForRedial(data) || ['disconnected', 'deactivated', 'peer_terminated', 'handoff_error', 'keepalive_confirm_timeout', 'keepalive_confirm_error'].includes(String(data.phase || '').toLowerCase());
         const stats = [
           F.stat(T('stat.connection'), T('runtime.' + runtimeState), runtimeDetail(data, keepaliveData)),
-          F.stat(T('stat.ipv4'), data.ipcp && data.ipcp.address ? data.ipcp.address : '—'),
-          F.stat(T('stat.session'), sessionText(data)),
-          F.stat(T('stat.keepalive'), keepaliveText(active, keepaliveData), phase),
+          F.stat(T('stat.ipv4'), !ended && data.ipcp && data.ipcp.address ? data.ipcp.address : '—'),
+          F.stat(T('stat.session'), ended ? '—' : sessionText(data)),
+          F.stat(T('stat.keepalive'), keepaliveText(active, keepaliveData, data.profile_key), phase),
           F.stat(T('stat.failures'), active && keepaliveData ? failures + '/' + (threshold || '—') : '—'),
           F.stat(T('stat.interface'), data.interface || '—'),
           F.stat(T('stat.auth'), data.auth_sent ? data.auth_method : (data.auth || '—')),
-          F.stat(T('stat.ipv6'), ipv6LinkText(data), ipv6LinkDetail(data)),
-          F.stat(T('stat.pd'), delegatedPrefix(data)),
+          F.stat(T('stat.ipv6'), ended ? '—' : ipv6LinkText(data), ended ? '' : ipv6LinkDetail(data)),
+          F.stat(T('stat.pd'), ended ? '—' : delegatedPrefix(data)),
           F.stat(T('stat.tunnel'), data.tunnel && data.tunnel.mode ? data.tunnel.mode : '—',
             data.tunnel && data.tunnel.prepared_l2_note ? data.tunnel.prepared_l2_note : ''),
           F.stat(T('stat.updated'), relativeTime(updatedAt).text, relativeTime(updatedAt).title)
@@ -927,24 +1025,25 @@
         stats.push(...trafficStats(data));
         const redial = redialRecord && redialRecord.data ? redialRecord.data : null;
         if (redial) {
-          stats.push(F.stat(T('stat.lastRedial'), redial.phase || '—', redial.updated_at || ''));
-          stats.push(F.stat(T('stat.redialTrigger'), redial.trigger || '—', redial.error || ''));
+          stats.push(F.stat(T('stat.lastRedial'), codeText('redial.', redial.phase), redial.updated_at ? relativeTime(redial.updated_at).title : ''));
+          stats.push(F.stat(T('stat.redialTrigger'), codeText('trigger.', redial.trigger), failureText(redial.error)));
         }
-        stateBody.appendChild(F.h('div', { className: F.classes.grid }, stats));
+        const parts = [F.h('div', { className: F.classes.grid }, stats)];
         // The detail under each stat (phases, IPv6 lease, times) is a hover
         // title on the stat; touch screens get it here too.
         const diagnostics = stats.filter(function (node) { return node.title; }).map(function (node) {
           return [node.firstChild ? node.firstChild.textContent : '', node.title];
         });
         const errorParts = [];
-        [data.handoff_error, data.padt_error, data.message, keepaliveData && keepaliveData.redial_error,
+        [data.handoff_error, data.padt_error, data.message, runtimeState === 'redialing' && data.redial_error,
+          keepaliveData && keepaliveData.redial_error,
           keepaliveData && keepaliveData.message, data.dhcpv6_pd && data.dhcpv6_pd.last_renew_error]
           .forEach(function (msg) {
-            const text = String(msg || '').trim();
+            const text = failureText(msg);
             if (text && !errorParts.includes(text)) errorParts.push(text);
           });
         if (errorParts.length) {
-          stateBody.appendChild(notice(T('runtime.errorNotice') + ': ' + errorParts.join(' / '), 'danger', 'pppoe-error-banner'));
+          parts.push(notice(T('runtime.errorNotice') + ': ' + errorParts.join(' / '), 'danger', 'pppoe-error-banner'));
         }
         if (diagnostics.length) {
           const details = F.h('details', { className: 'pppoe-details' }, [
@@ -954,17 +1053,17 @@
               return list;
             }, []))
           ]);
-          // Redrawn every 5 s: an opened list stays open.
+          // An opened list stays open when it is drawn anew.
           details.open = detailsOpen;
-          details.addEventListener('toggle', function () {
-            detailsOpen = details.open;
+          details.ontoggle = function (event) {
+            if (!event.currentTarget.isConnected) return;
+            detailsOpen = event.currentTarget.open;
             F.requestResize();
-          });
-          stateBody.appendChild(details);
-          if (summaryFocused) details.firstChild.focus({ preventScroll: true });
+          };
+          parts.push(details);
         }
         if (Array.isArray(data.frames) && data.frames.length) {
-          stateBody.appendChild(F.card([
+          parts.push(F.card([
             F.h('h2', { className: F.classes.title, text: T('frames.title') }),
             table([T('frames.index'), T('frames.protocol'), T('frames.event'), T('frames.code')], data.frames.map((frame, index) => [
               index + 1,
@@ -975,7 +1074,7 @@
           ]));
         }
         if (Array.isArray(data.tags) && data.tags.length) {
-          stateBody.appendChild(F.card([
+          parts.push(F.card([
             F.h('h2', { className: F.classes.title, text: T('tags.title') }),
             table([T('tags.type'), T('tags.bytes'), T('tags.text')], data.tags.map((tag) => [
               tag.type,
@@ -984,6 +1083,11 @@
             ]), ['', '', 'wrap'])
           ]));
         }
+        // Where the part is rebuilt a keyboard user stays on the details toggle.
+        const onSummary = !!(document.activeElement && document.activeElement.tagName === 'SUMMARY' && stateBody.contains(document.activeElement));
+        redraw(stateBody, parts);
+        const summary = onSummary && stateBody.querySelector('summary');
+        if (summary && summary !== document.activeElement) summary.focus({ preventScroll: true });
         F.requestResize();
         syncActionButtons();
       }
@@ -1071,9 +1175,16 @@
         return !!(data && data.session_id && data.lcp_ready === true && data.padt_sent !== true && data.phase !== 'disconnected');
       }
 
+      // The redial timer has the session: PPPoE Client says so in the session
+      // record. The keepalive record may be of an earlier wait.
+      function waitsForRedial(data) {
+        return ['redial_wait', 'redialing', 'redial_retry'].includes(String(data && data.phase || '').toLowerCase());
+      }
+
       function matchingKeepalive(session, record) {
         if (!record || !record.data) return null;
         const keepalive = record.data;
+        if (waitsForRedial(keepalive) && !waitsForRedial(session)) return null;
         if (session.session_id && keepalive.session_id && Number(session.session_id) !== Number(keepalive.session_id)) return null;
         if (session.profile_key && keepalive.profile_key && session.profile_key !== keepalive.profile_key) return null;
         return record;
@@ -1088,12 +1199,13 @@
           Array.isArray(dhcpv6.addresses) && dhcpv6.addresses.length ||
           Array.isArray(dhcpv6.prefixes) && dhcpv6.prefixes.length));
         if (!session || session.padt_sent === true || ['disconnected', 'deactivated', 'peer_terminated'].includes(sessionPhase)) return 'offline';
-        if (['redial_wait', 'redialing', 'redial_retry'].includes(keepalivePhase)) return 'redialing';
+        if (waitsForRedial(session)) return 'redialing';
         if (sessionPhase === 'handoff_error' || keepalivePhase === 'handoff_error') return 'error';
+        if (!hasActiveSession(session)) return 'offline';
         if (dhcpv6 && !hasDHCPv6Binding &&
           (dhcpv6Phase.includes('retry') || dhcpv6Phase.includes('error') || dhcpv6Phase.includes('timeout'))) return 'degraded';
         if (keepalive && keepalivePhase !== 'keepalive_ok' && keepalivePhase !== 'redial_ok') return 'degraded';
-        return hasActiveSession(session) ? 'online' : 'offline';
+        return 'online';
       }
 
       function runtimeDetail(session, keepalive) {
@@ -1105,7 +1217,7 @@
         const message = keepalive && (keepalive.redial_error || keepalive.message) ||
           dhcpv6 && (dhcpv6.last_renew_error || dhcpv6.partial_reason || dhcpv6.message || dhcpv6.status_message) ||
           session && (session.handoff_error || session.message);
-        if (message) parts.push(String(message));
+        if (message) parts.push(failureText(message));
         return parts.join(' / ');
       }
 
@@ -1113,13 +1225,16 @@
         state = ['online', 'degraded', 'redialing', 'offline', 'error'].includes(state) ? state : 'unknown';
         runtimeConnectionState = state;
         runtimeStatus.dataset.state = state;
-        runtimeStatus.textContent = T('runtime.' + state);
+        if (runtimeStatus.textContent !== T('runtime.' + state)) runtimeStatus.textContent = T('runtime.' + state);
         runtimeStatus.title = detail || '';
         syncActionButtons();
       }
 
-      function keepaliveText(active, keepalive) {
+      // The profiles whose sessions are never checked (interval 0), as they are saved.
+      let uncheckedProfiles = [];
+      function keepaliveText(active, keepalive, key) {
         if (!active) return '—';
+        if (uncheckedProfiles.includes(String(key || ''))) return T('value.notChecked');
         if (!keepalive) return T('value.waiting');
         const phase = String(keepalive.phase || '').toLowerCase();
         if (phase === 'keepalive_ok' || phase === 'redial_ok') return T('value.ok');
@@ -1127,6 +1242,12 @@
         const failures = Number(keepalive.keepalive_failures || 0);
         const threshold = Number(keepalive.keepalive_failure_threshold || 0);
         return failures ? failures + '/' + (threshold || '—') : (keepalive.phase || '—');
+      }
+
+      // The page's word for a code of the plugin, or the code when there is none.
+      function codeText(prefix, code) {
+        const text = T(prefix + code);
+        return !code ? '—' : text === prefix + code ? String(code) : text;
       }
 
       function sessionText(data) {
@@ -1225,7 +1346,7 @@
           allowUnsafeOffloads.checked = !!(data.allow_unsafe_offloads || data.allow_offload_prepare_failure);
           wanCoreSync.checked = data.wan_core_sync !== false;
           wanCoreApply.checked = data.wan_core_apply !== false;
-          passwordStored = data.password === '__redacted__' || !!data.password;
+          passwordStored = data.password === '__redacted__' || !!data.password || data.password_stored === true;
           syncPasswordPlaceholder();
           updateDependentFields();
           setDirty(false);
@@ -1268,9 +1389,12 @@
         try {
           const key = requireProfileKey();
           const payload = profilePayload();
+          // The password stays in the secret store of this profile: the record that replaces it says so too.
+          const kept = passwordStored && !payload.password && key === loadedProfileKey;
+          if (kept) payload.password_stored = true;
           await F.data.upsert('profiles', key, payload);
           password.value = '';
-          passwordStored = passwordStored || !!payload.password;
+          passwordStored = kept || !!payload.password;
           syncPasswordPlaceholder();
           setDirty(false);
           await refreshProfileOptions(key);
@@ -1312,12 +1436,12 @@
           payload.profile_key = requireProfileKey();
           if (action === 'traffic_probe') payload.install_tunnel = true;
           await F.action(action, payload);
-          await loadState();
+          await loadState({ fresh: true });
           setStatus('status.completed');
           notify(action === 'discover' ? T('toast.discoveryDone') : (action === 'traffic_probe' ? T('toast.tunnelDone') : T('toast.probeDone')));
         } catch (e) {
           setStatus('status.failed');
-          notifyError(e);
+          notifyFailure(e);
         } finally {
           pendingAction = '';
           syncActionButtons();
@@ -1325,10 +1449,14 @@
         }
       }
 
+      // With `fresh` it reads after now: a refresh that is under way may have
+      // read before the action that has just ended.
       let stateRefreshPromise = null;
       function loadState(options) {
         const silent = !!(options && options.silent === true);
-        if (stateRefreshPromise) return stateRefreshPromise;
+        if (stateRefreshPromise) {
+          return options && options.fresh ? stateRefreshPromise.then(function () { return loadState(options); }) : stateRefreshPromise;
+        }
         const trafficRequest = F.action('traffic_stats', { profile_key: loadedProfileKey || '' }).then(function (response) {
           return response && response.result ? response.result : null;
         }).catch(function (error) {
@@ -1362,7 +1490,7 @@
         pendingAction = 'refresh';
         syncActionButtons();
         try {
-          await loadState({ silent: false });
+          await loadState({ silent: false, fresh: true });
         } finally {
           pendingAction = '';
           syncActionButtons();
@@ -1371,15 +1499,17 @@
       }
 
       async function runConnectionAction() {
-        if (readOnly() || pendingAction || runtimeConnectionState === 'redialing') return;
+        if (readOnly() || pendingAction) return;
+        // Nothing is up while it waits to dial again: stopping that cuts nothing off.
+        const redialing = runtimeConnectionState === 'redialing';
         const active = hasActiveSession(lastStateRecord && lastStateRecord.data);
         const activeData = lastStateRecord && lastStateRecord.data || {};
         const activeProfileKey = String(activeData.profile_key || activeData.wan_id || '').trim();
         if (active && activeProfileKey && loadedProfileKey !== activeProfileKey) return;
-        const action = active ? 'disconnect' : 'dial';
+        const action = active || redialing ? 'disconnect' : 'dial';
         let p;
         try {
-          if (active) {
+          if (active || redialing) {
             p = { profile_key: activeProfileKey || requireProfileKey(), send_padt: true };
           } else {
             p = profilePayload();
@@ -1405,18 +1535,23 @@
           }
         }
         p.send_padt = action === 'disconnect';
+        // What this page knows is some seconds old: the redial may have
+        // succeeded, and that session is not to be cut off unasked.
+        if (redialing && !active) p.redial_only = true;
         pendingAction = action;
         syncActionButtons();
         setStatus(action === 'disconnect' ? 'status.disconnecting' : 'status.dialing');
         try {
           await F.action(action, p);
           if (action === 'dial') loadedProfileKey = p.profile_key;
-          await loadState();
-          setStatus(action === 'disconnect' ? 'status.disconnected' : 'status.dialed');
-          notify(T(action === 'disconnect' ? 'toast.disconnected' : 'toast.dialed'));
+          await loadState({ fresh: true });
+          const last = lastStateRecord && lastStateRecord.data || {};
+          const connectedMeanwhile = p.redial_only && hasActiveSession(last);
+          setStatus(action === 'disconnect' && !connectedMeanwhile ? 'status.disconnected' : 'status.dialed');
+          notify(T(action === 'dial' ? 'toast.dialed' : connectedMeanwhile ? 'toast.connectedMeanwhile' : redialing ? 'toast.redialStopped' : last.padt_error ? 'toast.disconnectedSilently' : 'toast.disconnected'));
         } catch (e) {
           setStatus(action === 'disconnect' ? 'status.disconnectFailed' : 'status.dialFailed');
-          notifyError(e);
+          notifyFailure(e);
         } finally {
           pendingAction = '';
           syncActionButtons();

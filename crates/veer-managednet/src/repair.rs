@@ -53,6 +53,8 @@ pub fn parse_pve_bridge_bindings(vmid: &str, content: &str) -> Vec<PVEBridgeBind
                 vmid: nic.vmid.trim().to_string(),
                 slot: nic.slot.trim().to_string(),
                 bridge: bridge.to_string(),
+                tag: nic.tag,
+                firewall: nic.firewall,
             })
         })
         .collect()
@@ -138,7 +140,8 @@ pub fn build_repair_issue_map(items: &[ManagedNetwork], iface_parent_by_name: &H
 }
 
 /// Go `DetectDetachedPVEGuestLink`: the first existing candidate link
-/// decides; it is detached unless its parent is the bridge.
+/// decides; it is detached unless its parent is the bridge or one Proxmox VE
+/// put it in (not in Go).
 pub fn detect_detached_pve_guest_link(binding: &PVEBridgeBinding, bridge: &str, iface_parent_by_name: &HashMap<String, String>) -> (bool, String) {
     let bridge = bridge.trim();
     if bridge.is_empty() || iface_parent_by_name.is_empty() {
@@ -148,7 +151,7 @@ pub fn detect_detached_pve_guest_link(binding: &PVEBridgeBinding, bridge: &str, 
         let Some(parent) = iface_parent_by_name.get(&candidate) else {
             continue;
         };
-        if equal_fold(parent.trim(), bridge) {
+        if equal_fold(parent.trim(), bridge) || is_pve_placement(binding, bridge, parent) {
             return (false, String::new());
         }
         return (true, candidate);
@@ -156,15 +159,31 @@ pub fn detect_detached_pve_guest_link(binding: &PVEBridgeBinding, bridge: &str, 
     (false, String::new())
 }
 
+/// Whether a guest link of binding belongs in the bridge master although
+/// the guest's config names another one: its firewall bridge, or the
+/// `<bridge>v<tag>` Proxmox VE makes for a VLAN on a bridge that is not VLAN
+/// aware. Moving it would take the guest past its firewall or out of its
+/// VLAN.
+pub(crate) fn is_pve_placement(binding: &PVEBridgeBinding, bridge: &str, master: &str) -> bool {
+    let master = master.trim();
+    veer_netservice::is_pve_firewall_bridge(master) || (binding.tag > 0 && master == format!("{bridge}v{}", binding.tag))
+}
+
 /// Go `PVEGuestLinkCandidates`: `fwpr<vmid>p<slot>`, `tap<vmid>i<slot>`,
-/// `veth<vmid>i<slot>`.
+/// `veth<vmid>i<slot>`. Of a guest behind a firewall bridge only the first
+/// is a port of the bridge (not in Go): while the guest starts, its own link
+/// exists before the chain does.
 pub fn pve_guest_link_candidates(binding: &PVEBridgeBinding) -> Vec<String> {
     let vmid = binding.vmid.trim();
     let slot = binding.slot.trim();
     if vmid.is_empty() || slot.is_empty() {
         return Vec::new();
     }
-    vec![format!("fwpr{vmid}p{slot}"), format!("tap{vmid}i{slot}"), format!("veth{vmid}i{slot}")]
+    let mut names = vec![format!("fwpr{vmid}p{slot}")];
+    if !binding.firewall {
+        names.extend([format!("tap{vmid}i{slot}"), format!("veth{vmid}i{slot}")]);
+    }
+    names
 }
 
 #[cfg(test)]
@@ -180,6 +199,7 @@ mod tests {
         assert_eq!(got.len(), 2, "len(bindings)");
         assert!(got[0].vmid == "100" && got[0].slot == "0" && got[0].bridge == "vmbr1", "bindings[0] = {:?}", got[0]);
         assert!(got[1].vmid == "100" && got[1].slot == "1" && got[1].bridge == "vmbr2", "bindings[1] = {:?}", got[1]);
+        assert_eq!((got[0].firewall, got[0].tag, got[1].firewall, got[1].tag), (true, 0, false, 20));
     }
 
     #[test]
@@ -195,12 +215,38 @@ mod tests {
     fn managed_network_pve_guest_link_candidates_includes_lxc_veth() {
         let got = pve_guest_link_candidates(&PVEBridgeBinding { vmid: "101".to_string(), slot: "0".to_string(), ..Default::default() });
         assert_eq!(got, vec!["fwpr101p0", "tap101i0", "veth101i0"]);
+        // Behind a firewall bridge the guest's own link is no port of it.
+        let got = pve_guest_link_candidates(&PVEBridgeBinding { vmid: "101".to_string(), slot: "0".to_string(), firewall: true, ..Default::default() });
+        assert_eq!(got, vec!["fwpr101p0"]);
+    }
+
+    #[test]
+    fn links_where_proxmox_put_them_are_not_detached() {
+        let detect = |binding: &PVEBridgeBinding, links: &[(&str, &str)]| {
+            let parents: HashMap<String, String> = links.iter().map(|(name, parent)| (name.to_string(), parent.to_string())).collect();
+            detect_detached_pve_guest_link(binding, "vmbr1", &parents)
+        };
+        let nic = PVEBridgeBinding { vmid: "100".to_string(), slot: "0".to_string(), bridge: "vmbr1".to_string(), ..Default::default() };
+        let firewalled = PVEBridgeBinding { firewall: true, ..nic.clone() };
+        let tagged = PVEBridgeBinding { tag: 20, ..nic.clone() };
+        let attached = (false, String::new());
+        // The chain, complete and while the guest starts.
+        assert_eq!(detect(&firewalled, &[("tap100i0", "fwbr100i0"), ("fwln100i0", "fwbr100i0"), ("fwpr100p0", "vmbr1")]), attached);
+        assert_eq!(detect(&firewalled, &[("tap100i0", "")]), attached);
+        // A config that does not say so yet, or any more.
+        assert_eq!(detect(&nic, &[("tap100i0", "fwbr100i0")]), attached);
+        assert_eq!(detect(&tagged, &[("tap100i0", "vmbr1v20")]), attached);
+        // Really detached.
+        assert_eq!(detect(&firewalled, &[("tap100i0", "fwbr100i0"), ("fwpr100p0", "")]), (true, "fwpr100p0".to_string()));
+        assert_eq!(detect(&nic, &[("tap100i0", "")]), (true, "tap100i0".to_string()));
+        assert_eq!(detect(&tagged, &[("tap100i0", "vmbr1v30")]), (true, "tap100i0".to_string()));
+        assert_eq!(detect(&nic, &[("tap100i0", "vmbr1v20")]), (true, "tap100i0".to_string()));
     }
 
     #[test]
     fn detect_managed_network_detached_pve_guest_link_supports_lxc_veth() {
         let parents: HashMap<String, String> = [("veth101i0".to_string(), "vmbr9".to_string())].into_iter().collect();
-        let (detached, name) = detect_detached_pve_guest_link(&PVEBridgeBinding { vmid: "101".to_string(), slot: "0".to_string(), bridge: "vmbr1".to_string() }, "vmbr1", &parents);
+        let (detached, name) = detect_detached_pve_guest_link(&PVEBridgeBinding { vmid: "101".to_string(), slot: "0".to_string(), bridge: "vmbr1".to_string(), ..Default::default() }, "vmbr1", &parents);
         assert!(detached && name == "veth101i0", "detect = ({detached}, {name:?})");
     }
 }

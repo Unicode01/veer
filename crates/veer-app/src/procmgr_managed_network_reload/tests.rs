@@ -319,6 +319,77 @@ fn retry_schedule_backs_off_and_resets() {
     assert_eq!(pm.state.lock().managed.managed_runtime_reload_retry_delay, GoDuration(0));
 }
 
+/// The time until the pending reload is due, in seconds.
+fn due_in(pm: &ProcessManager) -> f64 {
+    GoTime::until(&pm.state.lock().managed.managed_runtime_reload_due_at).0 as f64 / 1e9
+}
+
+// A guest that starts while a failed reload waits to be tried again must
+// not wait with it: its DHCP and router solicitations go unanswered until
+// the reload that takes up its new ports.
+#[test]
+fn a_link_change_does_not_wait_for_the_retry_of_a_failed_reload() {
+    let pm = ProcessManager::bare();
+    {
+        let mut st = pm.state.lock();
+        st.managed.managed_network_interfaces = set(&["vmbr0"]);
+        st.managed.ipv6_assignments_configured = true;
+    }
+    let err = anyhow!("partial");
+    for _ in 0..5 {
+        pm.state.lock().managed.managed_runtime_reload_pending = false;
+        pm.schedule_managed_network_runtime_retry(Some(&err));
+    }
+    assert!(due_in(&pm) > 55.0, "the retry is due in {} s", due_in(&pm));
+    assert!(pm.request_managed_network_runtime_reload_for_relevant_interfaces("link_change", &strings(&["fwpr202p0", "vmbr0"])));
+    assert!(due_in(&pm) <= 1.0, "the link change waits {} s", due_in(&pm));
+    let status = pm.snapshot_managed_network_runtime_reload_status();
+    assert_eq!((status.last_request_source.as_str(), status.last_request_summary.as_str()), ("link_change", "fwpr202p0,vmbr0"));
+    // Further events are debounced as before, and the next retry goes on
+    // from the backoff there was.
+    std::thread::sleep(Duration::from_millis(20));
+    let first = pm.state.lock().managed.managed_runtime_reload_due_at.clone();
+    assert!(pm.request_managed_network_runtime_reload_for_relevant_interfaces("link_change", &strings(&["tap202i0"])));
+    assert!(pm.state.lock().managed.managed_runtime_reload_due_at.after(&first));
+    assert_eq!(pm.state.lock().managed.managed_runtime_reload_retry_delay, MANAGED_NETWORK_RELOAD_RETRY_MAX);
+    // A retry never puts off what was asked for.
+    pm.request_managed_network_runtime_reload_with_source(GoDuration::from_secs(60), "retry", &[]);
+    assert!(due_in(&pm) <= 1.0 && pm.snapshot_managed_network_runtime_reload_status().last_request_source == "link_change");
+}
+
+#[test]
+fn a_dropped_link_change_gives_the_retry_its_place_back() {
+    let _guards = loop_test_guards();
+    let pm = ProcessManager::bare();
+    pm.schedule_managed_network_runtime_retry(Some(&anyhow!("partial")));
+    let harness = LoopHarness::start(pm);
+    harness.pm.suppress_managed_network_runtime_reload_for_interfaces(GoDuration::from_secs(60), &strings(&["vmbr1"]));
+    harness.pm.request_managed_network_runtime_reload_with_source(GoDuration(0), "link_change", &strings(&["vmbr1"]));
+    harness.wait_for(Duration::from_secs(2), "the retry to be queued again", |pm| {
+        let status = pm.snapshot_managed_network_runtime_reload_status();
+        status.pending && status.last_request_source == "retry"
+    });
+    assert!(due_in(&harness.pm) > 3.0 && harness.pm.snapshot_managed_network_runtime_reload_status().last_started_at.is_zero());
+}
+
+// The same through the loop, with a runtime that goes on failing.
+#[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
+fn reload_loop_takes_up_a_new_guest_during_the_backoff() {
+    let _guards = loop_test_guards();
+    let managed = Arc::new(FakeManagedRuntime { reconcile_err: Some("still failing".into()), ..Default::default() });
+    let (_db, pm) = loop_pm(auto_repair(Some(false)), managed.clone(), Arc::new(FakeIpv6Runtime::default()));
+    pm.state.lock().managed.managed_runtime_reload_retry_delay = MANAGED_NETWORK_RELOAD_RETRY_MAX;
+    let harness = LoopHarness::start(pm);
+    harness.pm.request_managed_network_runtime_reload(GoDuration(0), &[]);
+    harness.wait_for(Duration::from_secs(2), "the failed reload and its retry", |pm| {
+        calls(&managed.reconcile_calls) == 1 && pm.snapshot_managed_network_runtime_reload_status().pending
+    });
+    assert!(due_in(&harness.pm) > 55.0);
+    assert!(harness.pm.request_managed_network_runtime_reload_for_relevant_interfaces("link_change", &strings(&["fwpr202p0", "vmbr1"])));
+    harness.wait_for(Duration::from_secs(4), "the reload for the new port", |_| calls(&managed.reconcile_calls) == 2);
+}
+
 #[test]
 fn fingerprint_follows_the_effective_state() {
     let network = ManagedNetwork { id: 1, bridge: "vmbr1".into(), enabled: true, ..Default::default() };
@@ -545,6 +616,7 @@ fn reload_loop_drops_a_reload_whose_interfaces_are_all_suppressed() {
 
 // TestManagedRuntimeReloadLoopAppliesQueuedReload.
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn reload_loop_applies_queued_reload() {
     let _guards = loop_test_guards();
     let (managed, ipv6) = (Arc::new(FakeManagedRuntime::default()), Arc::new(FakeIpv6Runtime::default()));
@@ -603,6 +675,7 @@ fn reload_loop_drops_queued_suppressed_link_change_reload() {
 
 // TestManagedRuntimeReloadLoopMarksPartialWhenManagedRuntimeReconcileFails.
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn reload_loop_marks_partial_when_managed_runtime_reconcile_fails() {
     let _guards = loop_test_guards();
     let managed = Arc::new(FakeManagedRuntime { reconcile_err: Some("apply failed".into()), ..Default::default() });
@@ -621,6 +694,7 @@ fn reload_loop_marks_partial_when_managed_runtime_reconcile_fails() {
 
 // TestManagedRuntimeReloadLoopMarksPartialWhenInterfaceInventoryUnavailable.
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn reload_loop_marks_partial_when_interface_inventory_unavailable() {
     let _guards = loop_test_guards();
     set_load_interface_infos_for_egress_nat_tests(Some(Arc::new(|| Err(anyhow!("inventory failed")))));
@@ -726,6 +800,7 @@ fn reload_loop_addr_change_skips_auto_repair() {
 
 // TestManagedRuntimeReloadLoopAddrChangeSkipsUnchangedEffectiveState.
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn reload_loop_addr_change_skips_unchanged_effective_state() {
     let _guards = loop_test_guards();
     set_managed_network_addr_reload_skip_check(Some(Arc::new(|_: &[ManagedNetwork], _: &[ManagedNetworkReservation]| true)));
@@ -752,6 +827,7 @@ fn reload_loop_addr_change_skips_unchanged_effective_state() {
 
 // TestReloadManagedNetworkRuntimeOnlyPreservesIPv6RuntimeWhenHostInventoryFails.
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn reload_only_preserves_ipv6_runtime_when_host_inventory_fails() {
     let _guards = loop_test_guards();
     crate::ipv6_assignment::set_load_host_network_interfaces_for_ipv6_assignment_tests(Some(Arc::new(|| Err(anyhow!("inventory unavailable")))));
@@ -836,6 +912,7 @@ fn redistribute_seeds_managed_runtime_reload_fingerprint_for_addr_change_skip() 
 
 // TestReloadManagedNetworkRuntimeOnlyAddrChangeDoesNotSkipDynamicSourceEgressRefresh.
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn reload_addr_change_does_not_skip_dynamic_source_egress_refresh() {
     let _guards = loop_test_guards();
     let addrs = Arc::new(Mutex::new(vec!["198.51.100.10".to_string()]));
@@ -954,6 +1031,7 @@ fn retained_on_tc(rt: &StubIncrementalKernelRuntime) -> Vec<Rule> {
 
 // TestReloadManagedNetworkRuntimeOnlyRetainsKernelRulesWhileRefreshingManagedAutoEgressNAT.
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn reload_managed_network_runtime_only_retains_kernel_rules_while_refreshing_managed_auto_egress_nat() {
     let _guards = loop_test_guards();
     let _reset = ResetHooks;
@@ -1123,7 +1201,7 @@ fn reconcile_managed_network_auto_egress_nats_retains_whole_negative_owner(name:
     assert!(new_rules.is_empty(), "{name}: an attachment was fabricated for the missing tap: {new_rules:?}");
     let plan = pm.state.lock().plans.egress_nat_plans.get(&competing.id).cloned().unwrap_or_default();
     assert!(
-        plan.effective_engine == crate::dataplane::RULE_ENGINE_USERSPACE && plan.fallback_reason.contains("capacity"),
+        plan.effective_engine == crate::dataplane::RULE_ENGINE_FALLBACK && plan.fallback_reason.contains("capacity"),
         "{name}: the retained entries did not consume the fixed capacity: {plan:?}"
     );
 }
@@ -1182,6 +1260,7 @@ fn ipv6_rotation_pm(managed: Arc<FakeManagedRuntime>, ipv6: Arc<FakeIpv6Runtime>
 
 // TestReloadManagedNetworkRuntimeOnlyAddrChangeDoesNotSkipIPv6ParentPrefixRotation.
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn reload_managed_network_runtime_only_addr_change_does_not_skip_ipv6_parent_prefix_rotation() {
     let _guards = loop_test_guards();
     let _reset = ResetHooks;
@@ -1215,6 +1294,7 @@ fn reload_managed_network_runtime_only_addr_change_does_not_skip_ipv6_parent_pre
 
 // TestDetectManagedNetworkRuntimeDriftQueuesReloadWhenIPv6ParentPrefixRotates.
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn detect_managed_network_runtime_drift_queues_reload_when_ipv6_parent_prefix_rotates() {
     let _guards = loop_test_guards();
     let _reset = ResetHooks;

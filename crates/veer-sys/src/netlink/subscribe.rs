@@ -348,8 +348,9 @@ pub fn route_subscribe_with_options(tx: mpsc::Sender<RouteUpdate>, options: Subs
 }
 
 /// Qdisc notifications (`RTNLGRP_TC`): every qdisc added, changed or
-/// deleted on any link, `clsact` and child qdiscs included; the class and
-/// filter messages of the same group are skipped. Not in Go.
+/// deleted on any link, `clsact` and child qdiscs included, and the filters
+/// on qdiscs other than `clsact` and `ingress` (`QdiscUpdate::is_filter`);
+/// the class messages of the same group are skipped. Not in Go.
 pub fn qdisc_subscribe_with_options(tx: mpsc::Sender<QdiscUpdate>, options: SubscribeOptions<'_>) -> Result<Subscription> {
     let s = open_subscription(&[nl::RTNLGRP_TC], &options)?;
     if options.list_existing {

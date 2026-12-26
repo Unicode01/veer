@@ -36,7 +36,7 @@
     --overlay: rgba(28,28,26,.42);
     --shadow-pop: 0 16px 48px rgba(28,28,26,.16);
     --font-ui: 'IBM Plex Sans', 'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei UI', 'Noto Sans SC', system-ui, sans-serif;
-    --font-mono: 'IBM Plex Mono', 'JetBrains Mono', 'Cascadia Mono', 'SF Mono', Consolas, monospace;
+    --font-mono: 'IBM Plex Mono', 'JetBrains Mono', 'Cascadia Mono', 'SF Mono', Consolas, 'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei UI', 'Noto Sans SC', monospace;
     --fs-xs: 11px;
     --fs-sm: 12px;
     --fs-md: 13px;
@@ -50,7 +50,7 @@
     --r-lg: 10px;
     --r-pill: 999px;
     --h-ctl: 32px;
-    --h-row: 44px;
+    --h-row: 60px;
     --ease: cubic-bezier(.2,.7,.2,1);
     --z-header: 20;
     --z-backdrop: 50;

@@ -10,11 +10,12 @@
 #         blocking (docs/DEVICES.md)
 #   bpftime bpftime.sh: what the terminal table costs per packet (kernel
 #         program statistics; QOS_BASE_VEER names an older daemon to
-#         compare with)
+#         compare with; QOS_AB_VARIANTS="marks flows" for the marks of
+#         docs/plugins/qos/DESIGN.md, section 5)
 #
 # Staged next to this file:
 #
-#   inner.sh sqm.sh limit.sh bpftime.sh
+#   inner.sh sqm.sh limit.sh bpftime.sh pppoe.sh
 #                            this directory's files
 #   netns_wrap.sh            crates/veer-app/tests/gocompat/netns_wrap.sh
 #   veer                     the daemon (static musl build, with its eBPF
@@ -26,6 +27,9 @@
 #   plugins/qos/
 #   wakeups_tree.py          sqm: scripts/dns-core-box/wakeups_tree.py
 #
+# QOS_WAN=pppoe needs PPP modules and accel-ppp on the machine:
+# ppp-setup.sh, once.
+#
 # The machine needs tc (iproute2), python3 and curl; api needs sch_cake as
 # a module for the "no sch_cake" check (it is skipped when cake is built
 # in): that check points kernel.modprobe at /bin/false for one call and
@@ -35,10 +39,12 @@
 #
 # usage: run.sh [api|sqm|limit|bpftime] ["parts"]
 #   api parts: api (default)
-#   sqm parts: base sqm fair path rate state idle (default: all, about 8
+#   sqm parts: base sqm fair up class path rate state idle (default: all, about 9
 #              minutes); QOS_WAN=pppoe runs it over PPPoE
-#   limit parts: list counters down up info block delete restart off
-#              (default: all, about 4 minutes)
+#   limit parts: list counters down up info block drops delete restart
+#              pace paceplugin off (default: all, about 8 minutes);
+#              QOS_WAN=pppoe with drops, pace or paceplugin runs them over
+#              PPPoE (drops: also with the optional kernel module loaded)
 # The log is run-<run>.log in this directory; run-<run>.done holds the exit
 # status once the run has finished. The last line of the log is
 # "RESULT pass=N fail=N".

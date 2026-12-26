@@ -140,6 +140,10 @@ pub struct Settings {
     pub lines: Vec<Line>,
     /// LAN Core status record id -> percent of the download.
     pub lan_shares: BTreeMap<String, u64>,
+    /// Packets over a device's rate limit wait instead of being dropped: fq
+    /// on the ports they leave by (docs/DEVICES.md 3.6). Also without
+    /// shaping.
+    pub pace_limits: bool,
 }
 
 /// A whole number, also when JSON wrote it as 100.0.
@@ -286,7 +290,7 @@ impl Settings {
         if data.is_null() {
             return Ok(Settings::default());
         }
-        check_fields(data, &["enabled", "lines", "lan_shares"], "settings")?;
+        check_fields(data, &["enabled", "lines", "lan_shares", "pace_limits"], "settings")?;
         let mut lines = Vec::new();
         match g(data, "lines") {
             Value::Null => {}
@@ -329,6 +333,6 @@ impl Settings {
             }
             _ => bail!("lan_shares must be an object of LAN id -> percent"),
         }
-        Ok(Settings { enabled: flag(data, "enabled", "")?, lines, lan_shares })
+        Ok(Settings { enabled: flag(data, "enabled", "")?, lines, lan_shares, pace_limits: flag(data, "pace_limits", "")? })
     }
 }

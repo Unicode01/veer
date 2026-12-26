@@ -30,6 +30,24 @@ struct FakeState {
     open_maps: Vec<String>,
     /// onLocalTimer runs: only the worker's methods answer.
     local_handler: bool,
+    interrupt: Interrupt,
+    /// The method of the first call that failed for it.
+    interrupted: String,
+}
+
+/// Where calls are to fail, counted down from the call they were set at.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Interrupt {
+    #[default]
+    None,
+    /// After so many more calls every call fails.
+    Cut(usize),
+    /// After so many more calls one call fails.
+    FailOnce(usize),
+    /// It has happened, and calls still fail.
+    WasCut,
+    /// It has happened, and calls work again.
+    Failed,
 }
 
 /// The methods a plugin worker serves itself in onLocalTimer
@@ -64,6 +82,8 @@ pub struct FakeHost {
     state: Mutex<FakeState>,
     adapters: Mutex<HashMap<String, Adapter>>,
     runtime_updates: Mutex<HashMap<String, String>>,
+    /// `max_record_bytes` of the resources that have one.
+    record_limits: Mutex<HashMap<String, usize>>,
     features: Mutex<Vec<String>>,
     /// `plugin.host()`'s `read_only` and `read_only_paused_until`.
     read_only: Mutex<(bool, i64)>,
@@ -75,6 +95,7 @@ impl FakeHost {
             state: Mutex::new(FakeState { clock_ms: 1_700_000_000_000, ..FakeState::default() }),
             adapters: Mutex::new(HashMap::new()),
             runtime_updates: Mutex::new(HashMap::new()),
+            record_limits: Mutex::new(HashMap::new()),
             features: Mutex::new(Vec::new()),
             read_only: Mutex::new((false, 0)),
         })
@@ -111,6 +132,41 @@ impl FakeHost {
 
     pub fn calls_to(&self, method: &str) -> Vec<Value> {
         self.state.lock().unwrap().calls.iter().filter(|(name, _)| name == method).map(|(_, args)| args.clone()).collect()
+    }
+
+    /// Lets `calls` more host calls through and fails every one after them,
+    /// until [`Harness::restart`]: what a handler leaves behind that the host
+    /// stopped there, or whose worker died.
+    pub fn cut_after(&self, calls: usize) {
+        self.state.lock().unwrap().interrupt = Interrupt::Cut(calls);
+    }
+
+    /// Lets `calls` more host calls through and fails the one after them.
+    pub fn fail_after(&self, calls: usize) {
+        self.state.lock().unwrap().interrupt = Interrupt::FailOnce(calls);
+    }
+
+    /// Ends what cut_after or fail_after began, and whether it got there:
+    /// a handler that made fewer calls ran to its end.
+    pub fn take_interrupt(&self) -> bool {
+        matches!(std::mem::take(&mut self.state.lock().unwrap().interrupt), Interrupt::WasCut | Interrupt::Failed)
+    }
+
+    /// Whether the call that is being made fails.
+    fn interrupted(&self, method: &str) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if matches!(state.interrupt, Interrupt::Cut(0) | Interrupt::FailOnce(0)) {
+            state.interrupted = method.to_string();
+        }
+        let (next, fails) = match state.interrupt {
+            Interrupt::Cut(0) | Interrupt::WasCut => (Interrupt::WasCut, true),
+            Interrupt::Cut(calls) => (Interrupt::Cut(calls - 1), false),
+            Interrupt::FailOnce(0) => (Interrupt::Failed, true),
+            Interrupt::FailOnce(calls) => (Interrupt::FailOnce(calls - 1), false),
+            other => (other, false),
+        };
+        state.interrupt = next;
+        fails
     }
 
     pub fn clear_calls(&self) {
@@ -225,6 +281,14 @@ impl FakeHost {
         self.state.lock().unwrap().dataplane_reconciles
     }
 
+    /// The host takes no record over the limit of its resource.
+    fn check_record_size(&self, resource: &str, data: &Value) -> Result<(), String> {
+        match self.record_limits.lock().unwrap().get(resource) {
+            Some(limit) if data.to_string().len() > *limit => Err("data exceeds resource max_record_bytes".to_string()),
+            _ => Ok(()),
+        }
+    }
+
     fn store(state: &mut FakeState, resource: &str, key: &str, data: Value, enabled: bool) {
         state.clock_ms += 1;
         let clock = state.clock_ms;
@@ -263,6 +327,7 @@ impl FakeHost {
             "resources.set" => {
                 let resource = js::text(&arg(0));
                 let enabled = !js::is_false(&arg(3));
+                self.check_record_size(&resource, &arg(2))?;
                 Self::store(&mut state, &resource, &key_of(1), arg(2), enabled);
                 if js::is_true(&arg(4)) {
                     state.pending_applies.push(resource);
@@ -292,6 +357,10 @@ impl FakeHost {
                     match js::lower(js::get(operation, "op")).as_str() {
                         "set" => {
                             let enabled = !js::is_false(js::get(operation, "enabled"));
+                            if let Err(err) = self.check_record_size(&resource, js::get(operation, "data")) {
+                                state.resources = backup;
+                                return Err(err);
+                            }
                             Self::store(&mut state, &resource, &key, js::get(operation, "data").clone(), enabled)
                         }
                         "delete" => {
@@ -429,6 +498,9 @@ impl HostBackend for FakeHost {
             Value::Array(items) => items.clone(),
             _ => Vec::new(),
         };
+        if self.interrupted(method) {
+            return Err(format!("{method}: interrupted by the test"));
+        }
         self.state.lock().unwrap().calls.push((method.to_string(), args));
         if let Some(result) = self.worker_call(method, &list) {
             return serde_json::to_vec(&result?).map_err(|err| err.to_string());
@@ -493,6 +565,9 @@ impl<P: Plugin> Harness<P> {
                 .lock()
                 .unwrap()
                 .insert(js::text(js::get(&resource, "id")), js::text(js::get(&resource, "runtime_update")));
+            if let Some(limit) = js::get(&resource, "max_record_bytes").as_u64() {
+                fake.record_limits.lock().unwrap().insert(js::text(js::get(&resource, "id")), limit as usize);
+            }
         }
         let host = fake.host();
         let config = json!({"plugin": {"id": manifest["id"], "name": manifest["name"], "version": manifest["version"]}, "root": "", "instance": 1});
@@ -524,7 +599,7 @@ impl<P: Plugin> Harness<P> {
         outcome
     }
 
-    fn apply_resource(&mut self, resource: &str) -> crate::Result<()> {
+    pub fn apply_resource(&mut self, resource: &str) -> crate::Result<()> {
         let update = self.fake.runtime_updates.lock().unwrap().get(resource).cloned().unwrap_or_default();
         match update.as_str() {
             // The host reconciles the dataplane (objects, hooks, rings) while
@@ -545,6 +620,27 @@ impl<P: Plugin> Harness<P> {
     pub fn reconcile(&mut self) -> crate::Result<Outcome> {
         let ctx = self.context("reconcile", json!({}));
         self.run(MsgKind::Reconcile, "onReconcile", ctx)
+    }
+
+    /// The next instance of the plugin over what this one stored and did,
+    /// the way the host starts one after a stopped handler, a dead worker or
+    /// a restart: no timers, no map handles, then onReconcile and an apply of
+    /// every runtime_apply resource. Ends cut_after and fail_after.
+    pub fn restart(&mut self) -> crate::Result<()> {
+        self.fake.take_interrupt();
+        self.fake.clear_timers();
+        self.fake.reset_worker();
+        self.fake.take_pending_applies();
+        self.fake.state.lock().unwrap().posts.clear();
+        let config = json!({"plugin": {"id": self.manifest["id"], "name": self.manifest["name"], "version": self.manifest["version"]}, "root": "", "instance": 1});
+        self.plugin = P::create(&self.host, &config)?;
+        let mut result = self.reconcile().map(|_| ());
+        for resource in js::array(self.manifest.pointer("/control/register/resources").unwrap_or(&Value::Null)) {
+            if resource["runtime_update"] == "runtime_apply" {
+                result = result.and(self.apply_resource(&js::text(js::get(&resource, "id"))));
+            }
+        }
+        result
     }
 
     pub fn deactivate(&mut self) -> crate::Result<Outcome> {
@@ -658,5 +754,34 @@ impl<P: Plugin> Harness<P> {
             delivered += 1;
         }
         Ok(delivered)
+    }
+}
+
+/// Runs `step` over and over, each time over a fresh `start` and interrupted
+/// one host call later than before, until a run is not interrupted any more.
+/// First as if the plugin was killed there, with the next instance started
+/// after it, then with an error of that one call. `check` gets what `start`
+/// returned, the plugin after it and where it was.
+pub fn interrupt_everywhere<P: Plugin, W>(start: impl Fn() -> (W, Harness<P>), step: impl Fn(&mut Harness<P>), check: impl Fn(&W, &mut Harness<P>, &str)) {
+    for killed in [true, false] {
+        for calls in 0.. {
+            let (world, mut harness) = start();
+            if killed {
+                harness.fake.cut_after(calls);
+            } else {
+                harness.fake.fail_after(calls);
+            }
+            step(&mut harness);
+            if !harness.fake.take_interrupt() {
+                assert!(calls > 0, "the step makes no host call");
+                break;
+            }
+            let method = harness.fake.state.lock().unwrap().interrupted.clone();
+            let at = format!("{} at call {calls}, {method}", if killed { "killed" } else { "an error" });
+            if killed {
+                harness.restart().unwrap_or_else(|err| panic!("{at}: restart: {err}"));
+            }
+            check(&world, &mut harness, &at);
+        }
     }
 }

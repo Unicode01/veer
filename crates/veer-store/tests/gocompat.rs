@@ -19,6 +19,9 @@
 //!    definition, duplicates blocking two unique indexes) is reconciled by
 //!    Go and by Rust into the same schema with the same log lines.
 
+// Go has SQLite only.
+#![cfg(feature = "store-sqlite")]
+
 mod common;
 
 use std::io::Write;

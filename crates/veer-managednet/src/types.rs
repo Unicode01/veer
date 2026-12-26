@@ -83,6 +83,10 @@ pub struct PVEBridgeBinding {
     pub vmid: String,
     pub slot: String,
     pub bridge: String,
+    /// The VLAN tag, 0 for none.
+    pub tag: u16,
+    /// Proxmox VE puts a firewall bridge between the guest and the bridge.
+    pub firewall: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -93,6 +97,8 @@ pub struct PVEGuestNIC {
     pub config_key: String,
     pub bridge: String,
     pub mac_address: String,
+    pub tag: u16,
+    pub firewall: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -149,6 +155,8 @@ pub type LoadInterfaceInfosFn = Arc<dyn Fn() -> Result<Vec<InterfaceInfo>> + Sen
 pub struct RepairOptions {
     pub load_pve_configs: Option<LoadPVEConfigsFn>,
     pub link_ops: Option<Arc<dyn RepairLinkOps>>,
+    /// Whether Proxmox VE runs its nftables firewall.
+    pub pve_nftables_firewall: Option<bool>,
 }
 
 /// Go `CandidateDiscoveryOptions`.

@@ -59,6 +59,8 @@ pub const MAX_SETS: u32 = 255; // ids 1..255; 0xfff0 holds the bogon prefixes
 pub const SET_BOGON: u32 = 0xfff0;
 const MAX_SET_ELEMENTS: usize = 4096; // static elements of one set
 const SET_STATIC_CAPACITY: usize = 32768;
+// max_entries: every kind together. The unit tests fill a smaller map.
+pub const SET_CAPACITY: usize = if cfg!(test) { 4096 } else { 65536 };
 pub const SET_KIND_STATIC: u32 = 1; // from the sets resource
 pub const SET_KIND_API: u32 = 2; // added with the set_add action
 pub const SET_KIND_POLICY: u32 = 3; // added by a policy's add_to_set
@@ -363,6 +365,11 @@ pub fn parse_cidr_str(raw: &str) -> Result<Cidr> {
     }
     let text = format!("{}/{}", format_address(family, &bytes), prefix);
     Ok(Cidr { family, bytes, prefix, text })
+}
+
+/// Whether outer holds every address of inner.
+fn cidr_contains(outer: &Cidr, inner: &Cidr) -> bool {
+    outer.prefix <= inner.prefix && cidr_overlap(outer, inner)
 }
 
 pub fn cidr_overlap(a: &Cidr, b: &Cidr) -> bool {
@@ -912,18 +919,21 @@ pub struct Warning {
     pub id: String,
     pub policy: Option<String>,
     pub message: String,
+    /// What the message says besides the policy, for a page in another language.
+    pub params: Value,
 }
 
 impl Warning {
     pub fn to_value(&self) -> Value {
-        json!({"id": self.id, "policy": self.policy, "message": self.message})
+        json!({"id": self.id, "policy": self.policy, "message": self.message, "params": self.params})
     }
 }
 
 /// Rule sets that are valid but likely to cut off more than intended. Only
 /// policies that drop unlisted sources can: one deciding a management port
 /// with no trusted source (a port policy covering it, else a catch-all
-/// policy), or one covering ports that replies to outbound connections use.
+/// policy, which also judges the addresses the port's policies do not name),
+/// or one covering ports that replies to outbound connections use.
 /// Without connection tracking a reply is just another packet from an
 /// unlisted source; with it, TCP replies and those of UDP flows from
 /// unprotected ports pass, and tcp_new_only lets every TCP reply through
@@ -940,7 +950,7 @@ pub fn find_warnings(policies: &[Policy], trusted: &[Cidr], ct: bool) -> Vec<War
         if trusted.is_empty() && (p.any || p.matches.contains_key(&PROTO_TCP)) {
             let hit: Vec<&(u32, &str)> = MANAGEMENT_PORTS
                 .iter()
-                .filter(|(port, _)| if !p.any { tcp_port(p, *port) } else { !policies.iter().any(|other| !other.any && tcp_port(other, *port)) })
+                .filter(|(port, _)| if !p.any { tcp_port(p, *port) } else { !policies.iter().any(|other| !other.any && other.destinations.is_empty() && tcp_port(other, *port)) })
                 .collect();
             if !hit.is_empty() {
                 let ports = hit.iter().map(|(port, name)| format!("{port}（{name}）")).collect::<Vec<_>>().join("、");
@@ -949,6 +959,7 @@ pub fn find_warnings(policies: &[Policy], trusted: &[Cidr], ct: bool) -> Vec<War
                     id: format!("lockout:{}", p.key),
                     policy: Some(p.key.clone()),
                     message: format!("{label} 默认丢弃 tcp {ports}，且没有信任来源：只有放行的来源还能连上。{new_only}"),
+                    params: json!({"ports": hit.iter().map(|(port, _)| *port).collect::<Vec<_>>(), "new_only": p.new_only}),
                 });
             }
         }
@@ -962,6 +973,7 @@ pub fn find_warnings(policies: &[Policy], trusted: &[Cidr], ct: bool) -> Vec<War
                 message: format!(
                     "{label} 是默认丢弃的全部流量策略，但没开连接跟踪：本机和经 Veer 出站的连接，回包都按来源判断，对端不在放行列表里时被丢弃。开启连接跟踪后回包自动放行。"
                 ),
+                params: json!({}),
             });
             continue;
         }
@@ -996,6 +1008,7 @@ pub fn find_warnings(policies: &[Policy], trusted: &[Cidr], ct: bool) -> Vec<War
                 id: format!("reply_ports:{}", p.key),
                 policy: Some(p.key.clone()),
                 message: format!("{label} 的端口 {}{tail}", parts.join("，")),
+                params: json!({"nat": nat.map(port_text), "ephemeral": ephemeral.map(port_text), "tracking": ct}),
             });
         }
     }
@@ -1123,7 +1136,40 @@ pub struct Compiled {
 struct Class {
     id: u32,
     any_policy: u32,
-    scoped: Vec<usize>,
+    /// Destinations with a policy of their own: address, slot.
+    scoped: Vec<(Cidr, u32)>,
+}
+
+impl Class {
+    fn new(id: u32, covering: &[usize], policies: &[Policy]) -> Class {
+        let mut class = Class { id, any_policy: 0, scoped: Vec::new() };
+        for policy in covering.iter().map(|index| &policies[*index]) {
+            if policy.destinations.is_empty() {
+                class.any_policy = policy.slot;
+            } else {
+                class.scoped.extend(policy.destinations.iter().map(|cidr| (cidr.clone(), policy.slot)));
+            }
+        }
+        class
+    }
+
+    /// The program looks at one class per packet, so a port whose policies
+    /// all name destinations has to say itself who judges the others: the
+    /// catch-all policies. A destination of a catch-all that lies inside one
+    /// of the class stays out: the longest prefix would take that address
+    /// away from the policy that names it.
+    fn fall_back_to(&mut self, catch_all: &Class) {
+        if self.any_policy != 0 {
+            return;
+        }
+        self.any_policy = catch_all.any_policy;
+        let own = self.scoped.len();
+        for (cidr, slot) in &catch_all.scoped {
+            if !self.scoped[..own].iter().any(|(named, _)| cidr_contains(named, cidr)) {
+                self.scoped.push((cidr.clone(), *slot));
+            }
+        }
+    }
 }
 
 /// Compiles normalized policies (each with a slot) and trusted source CIDRs
@@ -1152,14 +1198,7 @@ pub fn compile_generation(policies: &[Policy], trusted: &[Cidr], generation: u32
         if classes.len() >= MAX_CLASSES {
             bail!("端口划分过细：端口类超过 {MAX_CLASSES} 个");
         }
-        let mut class = Class { id: classes.len() as u32 + 1, any_policy: 0, scoped: Vec::new() };
-        for &index in covering {
-            if policies[index].destinations.is_empty() {
-                class.any_policy = policies[index].slot;
-            } else {
-                class.scoped.push(index);
-            }
-        }
+        let class = Class::new(classes.len() as u32 + 1, covering, policies);
         let class_id = class.id;
         class_index.insert(id, classes.len());
         classes.push(class);
@@ -1207,6 +1246,8 @@ pub fn compile_generation(policies: &[Policy], trusted: &[Cidr], generation: u32
         bail!("端口前缀超过容量 {PORT_PREFIX_CAPACITY}");
     }
     // The catch-all policies share one class: packets no other class takes.
+    // They also judge what the other classes leave: destinations none of
+    // their policies name.
     let catch_all: Vec<usize> = (0..policies.len()).filter(|i| policies[*i].any).collect();
     let any_class = if catch_all.is_empty() {
         0
@@ -1214,7 +1255,12 @@ pub fn compile_generation(policies: &[Policy], trusted: &[Cidr], generation: u32
         // JavaScript sorted the slots as strings here.
         let mut slots: Vec<String> = catch_all.iter().map(|i| policies[*i].slot.to_string()).collect();
         slots.sort();
-        class_for(format!("any:{}", slots.join(",")), &catch_all, &mut classes)?
+        let any_class = class_for(format!("any:{}", slots.join(",")), &catch_all, &mut classes)?;
+        let fallback = Class::new(any_class, &catch_all, policies);
+        for class in classes.iter_mut().filter(|class| class.id != any_class) {
+            class.fall_back_to(&fallback);
+        }
+        any_class
     };
 
     let mut arrays: BTreeMap<&'static str, BTreeMap<u32, String>> = ARRAY_MAPS.iter().map(|name| (*name, BTreeMap::new())).collect();
@@ -1231,12 +1277,9 @@ pub fn compile_generation(policies: &[Policy], trusted: &[Cidr], generation: u32
             .get_mut("fw_class")
             .unwrap()
             .insert(generation * CLASSES_PER_GEN + class.id, u16le(class.any_policy as u64) + &u8h(if class.scoped.is_empty() { 0 } else { 1 }) + "00");
-        for &index in &class.scoped {
-            let policy = &policies[index];
-            for cidr in &policy.destinations {
-                let map = if cidr.family == 4 { "fw_dst4" } else { "fw_dst6" };
-                lpm.get_mut(map).unwrap().push(LpmEntry { key: addr_key(generation, class.id, cidr), value: u32le(policy.slot as u64) });
-            }
+        for (cidr, slot) in &class.scoped {
+            let map = if cidr.family == 4 { "fw_dst4" } else { "fw_dst6" };
+            lpm.get_mut(map).unwrap().push(LpmEntry { key: addr_key(generation, class.id, cidr), value: u32le(*slot as u64) });
         }
     }
     let mut proto2 = false;

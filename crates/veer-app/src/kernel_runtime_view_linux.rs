@@ -113,6 +113,11 @@ pub struct KernelRuntimeMapCountSnapshot {
     pub nat_entries_v6: i64,
     pub nat_peer_entries: i64,
     pub nat_shared_ports: i64,
+    /// Every entry of the active nat_ports maps: the exclusive ports and
+    /// the shared ones, whether a mapping still uses them or not (see
+    /// `kernel_nat_ports_crowded`).
+    pub nat_ports_map_entries_v4: i64,
+    pub nat_ports_map_entries_v6: i64,
 }
 
 impl KernelRuntimeMapCountSnapshot {
@@ -408,6 +413,7 @@ impl LinuxKernelRuleRuntime {
             ipv6_wanted,
             &st.degraded_source,
         );
+        let memory_hold = kernel_runtime_degraded_memory_hold(st.coll.as_deref(), &actual, &degraded, true);
         st.observability.update_degraded(degraded.active, &now);
         let obs = st.observability.snapshot();
 
@@ -416,7 +422,8 @@ impl LinuxKernelRuleRuntime {
             available,
             available_reason: reason,
             degraded: degraded.active,
-            degraded_reason: degraded.reason,
+            degraded_reason: kernel_runtime_degraded_reason_with_memory(degraded.reason, memory_hold.as_ref()),
+            map_growth_memory_pressure: memory_hold.is_some(),
             loaded: st.coll.is_some(),
             ipv6_maps: st.coll.as_deref().and_then(kernel_collection_ipv6_maps_sized).unwrap_or(false),
             ipv6_maps_growth_ready: kernel_runtime_ipv6_maps_growth_ready(st.coll.as_deref(), &actual, ipv6_wanted),
@@ -756,6 +763,12 @@ pub fn kernel_attachment_program_label(handle: u32, priority: u16) -> String {
         "flow_cache".to_string()
     } else if handle == h(crate::kernel_nptv6_linux::KERNEL_NPTV6_FILTER_HANDLE) && priority == crate::kernel_nptv6_linux::KERNEL_NPTV6_FILTER_PRIO {
         "nptv6".to_string()
+    } else if handle == h(crate::kernel_local_listener_linux::KERNEL_LOCAL_LISTENER_FILTER_HANDLE)
+        && priority == crate::kernel_local_listener_linux::KERNEL_LOCAL_LISTENER_FILTER_PRIO
+    {
+        "local_listener_reply".to_string()
+    } else if handle == h(crate::kernel_device_v6_linux::KERNEL_DEVICE_V6_FILTER_HANDLE) && priority == crate::kernel_device_v6_linux::KERNEL_DEVICE_V6_FILTER_PRIO {
+        "device_v6".to_string()
     } else if handle == h(KERNEL_FORWARD_FILTER_HANDLE) || priority == KERNEL_FORWARD_FILTER_PRIO {
         "forward".to_string()
     } else if handle == h(KERNEL_FORWARD_FILTER_HANDLE_V6) || priority == KERNEL_FORWARD_FILTER_PRIO_V6 {
@@ -809,23 +822,6 @@ pub fn expected_kernel_attachments(plans: &[KernelAttachmentPlan<'_>]) -> Vec<Ke
 /// Go `kernelAttachmentKeys`.
 pub fn kernel_attachment_keys(expected: &[KernelAttachmentExpectation]) -> Vec<KernelAttachmentKey> {
     expected.iter().map(|item| item.key).collect()
-}
-
-/// Go `expectedKernelAttachmentsForRuleSets`: the expectations of the
-/// plans for `sets`. `complete` is the runtime's
-/// `completeAttachmentPrograms` (called with a collection only).
-pub fn expected_kernel_attachments_for_rule_sets(
-    coll: Option<&Collection>,
-    prepared: &[PreparedKernelRule],
-    sets: &KernelAttachmentRuleSets,
-    mode: KernelTCAttachmentProgramMode,
-    complete: &dyn Fn(&mut KernelAttachmentPrograms<'_>, &Collection),
-) -> Vec<KernelAttachmentExpectation> {
-    let mut programs = kernel_attachment_programs_for_prepared_rules(coll, prepared, mode, mode == KernelTCAttachmentProgramMode::PipelineV4);
-    if let Some(coll) = coll {
-        complete(&mut programs, coll);
-    }
-    expected_kernel_attachments(&desired_kernel_attachment_plans_for_rule_sets(sets, &programs))
 }
 
 /// Go `kernelAttachmentObservationMatchesExpectation`: present, BPF,
@@ -1229,15 +1225,21 @@ pub struct KernelNATFamilyCounts {
     pub mappings: i64,
     pub peers: i64,
     pub shared_ports: i64,
+    /// Every entry of the active bank's nat_ports map (not in Go).
+    pub active_ports: i64,
 }
 
-/// Go `countKernelNATFamily`.
+/// Go `countKernelNATFamily`: `ports` and `peers` hold the active bank's
+/// map first.
 pub fn count_kernel_nat_family<K: Pod, PK: Pod>(ports: &[Option<&Map>], peers: &[Option<&Map>]) -> Result<KernelNATFamilyCounts> {
     let mut out = KernelNATFamilyCounts::default();
-    for &m in ports {
+    for (bank, &m) in ports.iter().enumerate() {
         let counts = count_kernel_nat_port_modes::<K>(m)?;
         out.mappings += counts.exclusive;
         out.shared_ports += counts.shared;
+        if bank == 0 {
+            out.active_ports = counts.exclusive + counts.shared;
+        }
     }
     for &m in peers {
         let count = count_kernel_runtime_map_entries_exact::<PK, TcNATPeerValue>(m)?;
@@ -1263,6 +1265,8 @@ pub fn count_kernel_runtime_nat_entry_details(refs: &KernelRuntimeMapRefs<'_>, c
     counts.nat_entries_v6 = v6.mappings;
     counts.nat_peer_entries = v4.peers + v6.peers;
     counts.nat_shared_ports = v4.shared_ports + v6.shared_ports;
+    counts.nat_ports_map_entries_v4 = v4.active_ports;
+    counts.nat_ports_map_entries_v6 = v6.active_ports;
     if refs.has_nat() {
         counts.nat_entries = v4.mappings + v6.mappings;
     }
@@ -1507,6 +1511,8 @@ pub fn count_tc_kernel_runtime_map_entry_details(
         counts.nat_entries_v6 = 0;
         counts.nat_peer_entries = 0;
         counts.nat_shared_ports = 0;
+        counts.nat_ports_map_entries_v4 = 0;
+        counts.nat_ports_map_entries_v6 = 0;
     }
 
     if exact {
@@ -1774,7 +1780,8 @@ pub mod pending {
     // ---- 3b-5: pressure, degraded state, diagnostics (ported; re-exported here) ----
 
     pub use crate::kernel_runtime_degraded_linux::{
-        kernel_map_growth_waits, kernel_runtime_ipv6_maps_growth_ready, tc_kernel_runtime_degraded_state, KernelRuntimeDegradedState,
+        kernel_map_growth_waits, kernel_runtime_degraded_memory_hold, kernel_runtime_degraded_reason_with_memory, kernel_runtime_ipv6_maps_growth_ready,
+        tc_kernel_runtime_degraded_state, KernelRuntimeDegradedState,
     };
     pub use crate::kernel_runtime_diag_linux::{apply_kernel_runtime_diag_view, snapshot_kernel_runtime_diag_from_map, KernelRuntimeDiagSnapshot};
     pub use crate::kernel_runtime_pressure::KernelRuntimePressureLevel;

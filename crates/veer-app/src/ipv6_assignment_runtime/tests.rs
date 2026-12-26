@@ -628,6 +628,7 @@ impl Ipv6AssignmentRuntime for FakeIpv6AssignmentRuntime {
 // TestRedistributeWorkersReconcilesIPv6Assignments (procmgr.go's
 // redistributeWorkers).
 #[test]
+#[cfg_attr(not(feature = "managed-net"), ignore = "needs managed networks")]
 fn redistribute_workers_reconciles_ipv6_assignments() {
     let db = crate::db::test_support::open_test_db();
     let add = |parent: &str, target: &str, prefix: &str, assigned: &str, enabled: bool| {

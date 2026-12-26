@@ -6,6 +6,23 @@ license.workspace = true
 publish.workspace = true
 description = "Loads Veer native plugins and connects them to the Veer host"
 
+[lib]
+name = "veer_plugin_worker"
+path = "src/lib.rs"
+
+[[bin]]
+name = "veer-plugin-worker"
+path = "src/main.rs"
+required-features = ["libraries"]
+
+[features]
+default = ["libraries"]
+# Plugins are shared libraries, loaded with dlopen: the worker process.
+libraries = []
+# Plugins are linked into the host's binary (crates/veer-builtin-plugins)
+# and served from its own process (serve_linked).
+static = ["veer-plugin/static"]
+
 [dependencies]
 veer-plugin = { path = "../rust/veer-plugin" }
 # net.icmp.ping, the same probes as the host's.
@@ -16,3 +33,7 @@ serde_json = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+# Random and damaged input, the same on every run (testing::fuzz).
+veer-plugin = { path = "../rust/veer-plugin", features = ["testing"] }

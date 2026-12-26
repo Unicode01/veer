@@ -214,6 +214,7 @@ const apiFixtures = new Map([
   ['/api/egress-nats', []],
   ['/api/ipv6-assignments', []],
   ['/api/devices', { enabled: false, capacity: 0, sampled_at_ms: 0, devices: [] }],
+  ['/api/kernel/runtime', { available: true, default_engine: 'auto', configured_order: ['tc'], traffic_stats: true, engines: [] }],
   ['/api/plugins', pluginCatalog],
   ['/api/workers', { binary_hash: '0123456789abcdef', workers: [] }]
 ]);
@@ -344,7 +345,83 @@ function bundledPluginEntry(pluginId) {
   return { ...manifest, status: 'active', enabled: true, ui, resources: ui.resources.map((entry) => ({ id: entry.resource, methods: entry.methods })), actions: ui.actions.map((id) => ({ id, runtime_update: byId.get(id).runtime_update, read_only: byId.get(id).read_only || '' })), control: { ...manifest.control, resource_access: ui.resource_access }, asset_base_path: '/api/plugins/' + pluginId + '/assets/', runtime: { mode: 'control' } };
 }
 
+// The locale a test page uses: Chinese on the desktop project, English on the phone one.
+const localeOf = (testInfo) => testInfo.project.name.startsWith('mobile') ? 'en-US' : 'zh-CN';
+
+// Serves one bundled plugin's page; every other call goes to handler(call),
+// which returns the JSON body, {status, json} or undefined for "no fixture".
+// Calls to the plugins in `providers` (status lists the page reads) carry their id in call.plugin.
+async function openPlugin(page, testInfo, id, handler, locale, providers) {
+  await openDashboard(page, testInfo);
+  if (locale) await page.evaluate((locale) => window.VeerApp.setLocale(locale), locale);
+  const plugin = bundledPluginEntry(id);
+  const calls = [];
+  const queries = new Set((plugin.actions || []).filter((action) => action.runtime_update === 'runtime_query').map((action) => action.id));
+  const provider = (pid) => ({ id: pid, name: pid, version: '1.0.0', kind: 'control', status: 'active', enabled: true, resources: [{ id: 'status', methods: ['list', 'get'] }], actions: [], runtime: { mode: 'control' } });
+  // The catalog fixture's nf_counter page is also called firewall.
+  const others = pluginCatalog.plugins.filter((item) => !(item.ui && item.ui.page === plugin.ui.page));
+  await page.route('**/api/plugins', (route) => route.fulfill({ json: { ...pluginCatalog, plugins: [...others, ...(providers || []).map(provider), plugin] } }));
+  await page.route('**/api/plugins/*/**', async (route) => {
+    const url = new URL(route.request().url());
+    const [pid, ...rest] = url.pathname.split('/api/plugins/')[1].split('/');
+    if (pid !== id && !(providers || []).includes(pid)) return route.fallback();
+    const endpoint = rest.join('/');
+    if (pid === id && endpoint.startsWith('assets/')) {
+      const file = path.resolve(__dirname, '../../../plugins', id, 'ui', endpoint.slice('assets/'.length));
+      return route.fulfill({ contentType: file.endsWith('.css') ? 'text/css' : file.endsWith('.js') ? 'application/javascript' : 'text/html; charset=utf-8', body: fs.readFileSync(file, 'utf8') });
+    }
+    const method = route.request().method();
+    let body = null;
+    try { body = route.request().postDataJSON(); } catch (_) { body = null; }
+    const parts = endpoint.split('/');
+    const call = { plugin: pid, method, endpoint, body, kind: parts[0], name: parts[1], key: parts[2] ? decodeURIComponent(parts[2]) : '', payload: body && body.payload };
+    calls.push(call);
+    const out = await handler(call);
+    if (out === undefined) {
+      // The browser logs only the status; this names the call that has no fixture.
+      console.log('missing fixture: ' + method + ' ' + pid + '/' + endpoint);
+      return route.fulfill({ status: 404, json: { error: 'missing fixture: ' + method + ' ' + pid + '/' + endpoint } });
+    }
+    if (out && out.status >= 400) return route.fulfill({ status: out.status, json: out.json });
+    // The daemon hands on the result of a query only.
+    if (pid === id && call.kind === 'actions' && !queries.has(call.name)) return route.fulfill({ json: { ...out, result: undefined } });
+    return route.fulfill({ json: out });
+  });
+  await page.evaluate(async () => { await window.VeerApp.loadPlugins(); window.VeerApp.stopPolling(); });
+  await navigatePage(page, 'plugin-' + plugin.ui.page);
+  const frame = page.frameLocator('#tab-plugin-' + plugin.ui.page + ' iframe');
+  await expect(frame.locator('main')).toBeVisible();
+  return { frame, panel: page.locator('#tab-plugin-' + plugin.ui.page), header: page.locator('#tab-plugin-' + plugin.ui.page + ' .plugin-header-actions'), calls };
+}
+
+async function holdPolling(page) {
+  await page.evaluate(() => window.VeerApp.stopPolling());
+  await expect.poll(() => page.evaluate(() => window.VeerApp.state.pollRefreshInFlight === null)).toBe(true);
+}
+// What a refresh does once it runs, past the pause: the active page's data
+// and the plugin list (which redraws the plugin tabs).
+const redrawLikeAPoll = (page) => page.evaluate(async () => {
+  const app = window.VeerApp;
+  await app.refreshDashboard({ activeTabOnly: true, activeTab: app.state.activeTab });
+  await app.loadPlugins();
+});
+
+// A plugin page is a frame in a process of its own: right after a long scroll the
+// browser may still send the mouse to where things were, and a click that comes
+// at once goes to another place. The button is pressed once the mouse is on it.
+async function clickFar(target) {
+  await expect(async () => {
+    await target.hover();
+    expect(await target.evaluate((el) => el.matches(':hover'))).toBe(true);
+  }).toPass();
+  await target.click();
+}
+
 module.exports = {
+  localeOf,
+  openPlugin,
+  holdPolling,
+  redrawLikeAPoll,
   pluginPageHTML,
   netfilterDropper,
   netfilterCounter,
@@ -362,4 +439,5 @@ module.exports = {
   staleLocaleStrings,
   navigatePage,
   bundledPluginEntry,
+  clickFar,
 };

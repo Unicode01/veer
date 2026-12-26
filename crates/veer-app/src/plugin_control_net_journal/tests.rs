@@ -674,6 +674,7 @@ fn recovery_preserves_same_plugin_newer_lease() {
 /// re-asserts routes, rules and neighbours every tick. Once they hold, the
 /// pass must not touch the kernel or the store: no journal row, no lease
 /// write. A slot that drifted still goes through the journal.
+#[cfg(feature = "store-sqlite")] // counts the writes with triggers
 #[test]
 fn replace_that_changes_nothing_writes_nothing() {
     use crate::plugin_control_runtime::test_support::TempDir;
@@ -759,6 +760,7 @@ fn neigh_match_ignores_the_transaction_guard() {
 /// that already held what the plugin asks before the plugin ever claimed it
 /// gets a lease that the release drops at once; re-asserting it writes
 /// nothing either.
+#[cfg(feature = "store-sqlite")] // counts the writes with triggers
 #[test]
 fn replace_of_an_entry_that_already_existed_writes_nothing() {
     use crate::plugin_control_runtime::test_support::TempDir;

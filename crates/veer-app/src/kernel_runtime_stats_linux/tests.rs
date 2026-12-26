@@ -276,6 +276,54 @@ fn delete_reasons_cover_invalid_entries_and_the_configured_tcp_timeout() {
     assert!(kernel_flow_should_delete_v6(&key6, &TcFlowValueV6 { last_seen_ns: 0, ..seen6 }, 11, true));
 }
 
+/// Full cone maps a client's port once for all servers, so the end of one
+/// connection must not close the port to the others.
+#[test]
+fn a_full_cone_mapping_outlives_a_closed_connection() {
+    let key = TcFlowKeyV4 { proto: IPPROTO_TCP, ..Default::default() };
+    let closed = KERNEL_FLOW_FLAG_REPLY_SEEN | KERNEL_FLOW_FLAG_FRONT_CLOSING | KERNEL_FLOW_FLAG_REPLY_CLOSING;
+    let one = TcFlowValueV4 { rule_id: 1, flags: closed, last_seen_ns: 500, front_close_seen_ns: 10, ..Default::default() };
+    let shared = TcFlowValueV4 { flags: closed | KERNEL_FLOW_FLAG_FULL_CONE, ..one };
+    let grace = 10 + KERNEL_TCP_CLOSING_GRACE_NS + 1;
+    assert_eq!(kernel_flow_delete_reason(&key, &one, grace, true), "tcp_closing_grace_expired");
+    assert_eq!(kernel_flow_delete_reason(&key, &shared, grace, true), "");
+    let quiet = 500 + KERNEL_TCP_HALF_OPEN_TIMEOUT;
+    assert_eq!(kernel_flow_delete_reason(&key, &shared, quiet, true), "");
+    assert_eq!(kernel_flow_delete_reason(&key, &shared, quiet + 1, true), "tcp_full_cone_closed", "a minute after its last packet");
+
+    // Data between the FINs of the two sides takes the first mark off. The
+    // client's own FIN is left then; one from outside can come from anybody.
+    for (mark, reason) in [(KERNEL_FLOW_FLAG_FRONT_CLOSING, "tcp_full_cone_closed"), (KERNEL_FLOW_FLAG_REPLY_CLOSING, "")] {
+        let half = TcFlowValueV4 { flags: KERNEL_FLOW_FLAG_REPLY_SEEN | KERNEL_FLOW_FLAG_FULL_CONE | mark, ..one };
+        let quiet = 500 + KERNEL_TCP_HALF_CLOSED_TIMEOUT;
+        assert_eq!(kernel_flow_delete_reason(&key, &half, quiet, true), "");
+        assert_eq!(kernel_flow_delete_reason(&key, &half, quiet + 1, true), reason);
+        let alone = TcFlowValueV4 { flags: half.flags & !KERNEL_FLOW_FLAG_FULL_CONE, ..half };
+        assert_eq!(kernel_flow_delete_reason(&key, &alone, quiet + 1, true), "", "a connection of its own waits for the other side");
+    }
+}
+
+#[test]
+fn a_half_open_flow_goes_after_a_minute() {
+    let key = TcFlowKeyV4 { proto: IPPROTO_TCP, ..Default::default() };
+    let open = TcFlowValueV4 { rule_id: 1, flags: KERNEL_FLOW_FLAG_REPLY_SEEN, last_seen_ns: 10, ..Default::default() };
+    let half = TcFlowValueV4 { flags: open.flags | KERNEL_FLOW_FLAG_HALF_OPEN, ..open };
+    let end = 10 + KERNEL_TCP_HALF_OPEN_TIMEOUT;
+    assert_eq!(kernel_flow_delete_reason(&key, &half, end, true), "");
+    assert_eq!(kernel_flow_delete_reason(&key, &half, end + 1, true), "tcp_half_open_timeout");
+    assert_eq!(kernel_flow_delete_reason(&key, &open, end + 1, true), "", "the client has answered");
+    assert_eq!(kernel_flow_delete_reason_with_tcp_idle_timeout(&key, &half, 10 + 31, true, 30), "tcp_idle_timeout", "a shorter idle timeout still counts");
+    let udp = TcFlowKeyV4 { proto: IPPROTO_UDP, ..key };
+    assert_eq!(kernel_flow_delete_reason(&udp, &half, end + 1, true), "");
+
+    let key6 = TcFlowKeyV6 { proto: IPPROTO_TCP, ..Default::default() };
+    let open6 = TcFlowValueV6 { rule_id: 1, flags: KERNEL_FLOW_FLAG_REPLY_SEEN, last_seen_ns: 10, ..Default::default() };
+    let half6 = TcFlowValueV6 { flags: open6.flags | KERNEL_FLOW_FLAG_HALF_OPEN, ..open6 };
+    assert!(!kernel_flow_should_delete_v6(&key6, &half6, end, true));
+    assert!(kernel_flow_should_delete_v6(&key6, &half6, end + 1, true));
+    assert!(!kernel_flow_should_delete_v6(&key6, &open6, end + 1, true));
+}
+
 #[test]
 fn orphan_front_candidates_follow_go() {
     let key = TcFlowKeyV4 { proto: IPPROTO_TCP, ..Default::default() };
@@ -1055,15 +1103,17 @@ fn root_orphan_fronts_are_deleted_on_the_second_pass() {
     let nat_key = TcNATPortKeyV4 { if_index: 9, nat_addr: 3, nat_port: 30000, proto: IPPROTO_TCP, ..Default::default() };
     nat.put(&nat_key, &TcNATPortValue { rule_id: 5, session_id: 77, ..Default::default() }).unwrap();
     let refs = KernelRuntimeMapRefs { rules_v4: Some(&rules), flows_v4: Some(&flows), nat_v4: Some(&nat), ..Default::default() };
+    // Not the machine's own clock: it may have started less than that ago.
+    let clock = (front.last_seen_ns + KERNEL_TCP_ORPHAN_FRONT_IDLE_TIMEOUT + 1, true);
+    let prune = |orphans: &KernelFlowOrphanBankSnapshot, active, old| prune_orphan_kernel_flow_front_banks_at(&refs, orphans, active, old, clock);
 
     let live = snapshot_kernel_live_state_from_runtime_map_refs(&refs, true).unwrap();
     assert_eq!(live.orphan_fronts_by_bank.active_v4.as_ref().map(HashSet::len), Some(1));
-    let (active, old, deleted, result) =
-        prune_orphan_kernel_flow_front_banks(&refs, &live.orphan_fronts_by_bank, KernelFlowPruneState::default(), KernelFlowPruneState::default());
+    let (active, old, deleted, result) = prune(&live.orphan_fronts_by_bank, KernelFlowPruneState::default(), KernelFlowPruneState::default());
     result.unwrap();
     assert_eq!(deleted, 0, "the first pass only notes the candidate");
     assert!(active.orphan_fronts_v4.is_some() && old.orphan_fronts_v4.is_none());
-    let (active, _, deleted, result) = prune_orphan_kernel_flow_front_banks(&refs, &live.orphan_fronts_by_bank, active, old);
+    let (active, _, deleted, result) = prune(&live.orphan_fronts_by_bank, active, old);
     result.unwrap();
     assert_eq!(deleted, 1);
     assert!(active.orphan_fronts_v4.is_none());

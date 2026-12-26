@@ -1,13 +1,16 @@
 name: Release
 
-# Every push packages the release assets so packaging breaks surface before a
-# tag does; a v* tag also publishes them. Tag only commits that passed the
-# plugin release gates.
+# A push to main packages the release assets so packaging breaks surface
+# before a tag does; a v* tag also publishes them. Pushes to dev do not run
+# this (the LTO builds take about 16 minutes): the plugin release gates'
+# nightly run starts it on dev, and `gh workflow run release.yml --ref dev`
+# packages dev on demand (the release rehearsal's candidate). The builds
+# start from a clean target directory, without a cache. Tag only commits
+# that passed the full plugin release gates.
 on:
   push:
-    branches: [main, dev]
+    branches: [main]
     tags: ["v*"]
-  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -20,8 +23,8 @@ concurrency:
 jobs:
   package:
     runs-on: ubuntu-latest
-    # Most of it is the two release builds of veer (LTO, one codegen unit):
-    # about 14 minutes each on 8 cores, one core for the last stretch.
+    # Most of it is the two release builds of veer: with LTO, and veer-app,
+    # the largest crate, in 16 codegen units (Cargo.toml).
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
@@ -43,7 +46,7 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustup target add x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-gnu aarch64-unknown-linux-musl
-          python3 -m pip install --user ziglang==0.15.2 cargo-zigbuild==0.24.1
+          python3 -m pip install --user ziglang==0.15.2 cargo-zigbuild==0.25.1
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Build binaries with kernel helper support
         # The .ko must match each host's kernel; bootstrap builds it there.

@@ -304,6 +304,57 @@ pub fn decode_cake_options(b: &[u8]) -> Result<CakeOptions> {
     Ok(o)
 }
 
+// ---- linux/pkt_sched.h: fq ----
+
+pub const TCA_FQ_PLIMIT: u16 = 1;
+pub const TCA_FQ_FLOW_PLIMIT: u16 = 2;
+pub const TCA_FQ_ORPHAN_MASK: u16 = 10;
+
+/// The fq settings Veer reads and sets. [`Default`] is what an fq added
+/// without options has (`fq_init` in net/sched/sch_fq.c).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FqOptions {
+    /// `TCA_FQ_PLIMIT`: packets in the queue.
+    pub limit: u32,
+    /// `TCA_FQ_FLOW_PLIMIT`: packets of one flow.
+    pub flow_limit: u32,
+    /// `TCA_FQ_ORPHAN_MASK`: how many bits of the hash tell the flows of
+    /// packets without a local socket (forwarded ones) apart. Two in one
+    /// flow share their waiting: a packet behind one with a later departure
+    /// time waits too.
+    pub orphan_mask: u32,
+}
+
+impl Default for FqOptions {
+    fn default() -> Self {
+        FqOptions { limit: 10_000, flow_limit: 100, orphan_mask: 1023 }
+    }
+}
+
+/// The `TCA_OPTIONS` nest that sets every option of `o`.
+pub fn fq_options_attr(o: &FqOptions) -> RtAttr {
+    let mut a = RtAttr::new(TCA_OPTIONS, Vec::new());
+    a.add_rt_attr(TCA_FQ_PLIMIT, put_u32(o.limit));
+    a.add_rt_attr(TCA_FQ_FLOW_PLIMIT, put_u32(o.flow_limit));
+    a.add_rt_attr(TCA_FQ_ORPHAN_MASK, put_u32(o.orphan_mask));
+    a
+}
+
+/// The fq options of a dump's `TCA_OPTIONS` payload (`fq_dump`).
+pub fn decode_fq_options(b: &[u8]) -> Result<FqOptions> {
+    let mut o = FqOptions::default();
+    for attr in parse_attrs(b)? {
+        let v = &attr.value;
+        match attr.ty & nl::NLA_TYPE_MASK {
+            TCA_FQ_PLIMIT => o.limit = nl::native_u32(v),
+            TCA_FQ_FLOW_PLIMIT => o.flow_limit = nl::native_u32(v),
+            TCA_FQ_ORPHAN_MASK => o.orphan_mask = nl::native_u32(v),
+            _ => {}
+        }
+    }
+    Ok(o)
+}
+
 /// The generic counters of `TCA_STATS2`: `struct gnet_stats_basic`
 /// (`TCA_STATS_BASIC`, packets from `TCA_STATS_PKT64` when present) and
 /// `struct gnet_stats_queue` (`TCA_STATS_QUEUE`).
@@ -462,8 +513,10 @@ pub fn qdisc_deserialize(m: &[u8]) -> Result<Qdisc> {
     Ok(q)
 }
 
-/// A qdisc notification of the `RTNLGRP_TC` group: `ty` is
-/// `RTM_NEWQDISC` (added or changed) or `RTM_DELQDISC`.
+/// A notification of the `RTNLGRP_TC` group about a qdisc (`ty` is
+/// `RTM_NEWQDISC`, added or changed, or `RTM_DELQDISC`) or about a filter on
+/// a qdisc (`RTM_NEWTFILTER`, `RTM_DELTFILTER`; `qdisc` then holds the
+/// filter's handle and kind, and the qdisc's handle as the parent).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QdiscUpdate {
     pub ty: u16,
@@ -473,17 +526,27 @@ pub struct QdiscUpdate {
 impl QdiscUpdate {
     /// The root qdisc of its link (not a child, `clsact` or `ingress`).
     pub fn is_root(&self) -> bool {
-        self.qdisc.parent == TC_H_ROOT
+        !self.is_filter() && self.qdisc.parent == TC_H_ROOT
+    }
+
+    /// A filter on a qdisc other than `clsact` and `ingress`.
+    pub fn is_filter(&self) -> bool {
+        matches!(self.ty, nl::RTM_NEWTFILTER | nl::RTM_DELTFILTER)
     }
 }
 
 /// The update one message of the `RTNLGRP_TC` group carries, or None for a
-/// message about a class or a filter (the group delivers those too).
+/// message about a class, or about a filter of `clsact` or `ingress` (the
+/// group delivers those too).
 pub fn qdisc_update(ty: u16, data: &[u8]) -> Option<Result<QdiscUpdate>> {
-    if ty != nl::RTM_NEWQDISC && ty != nl::RTM_DELQDISC {
-        return None;
+    match ty {
+        nl::RTM_NEWQDISC | nl::RTM_DELQDISC => Some(qdisc_deserialize(data).map(|qdisc| QdiscUpdate { ty, qdisc })),
+        // The handles of clsact and ingress, and a shared block's, have
+        // this major; Veer's own programs hang there.
+        nl::RTM_NEWTFILTER | nl::RTM_DELTFILTER if Tcmsg::deserialize(data).parent & TC_H_MAJ_MASK == TC_H_MAJ_MASK => None,
+        nl::RTM_NEWTFILTER | nl::RTM_DELTFILTER => Some(qdisc_deserialize(data).map(|qdisc| QdiscUpdate { ty, qdisc })),
+        _ => None,
     }
-    Some(qdisc_deserialize(data).map(|qdisc| QdiscUpdate { ty, qdisc }))
 }
 
 fn tcmsg_data(ifindex: i32, handle: u32, parent: u32) -> RequestData {
@@ -495,8 +558,14 @@ fn tcmsg_data(ifindex: i32, handle: u32, parent: u32) -> RequestData {
 /// one). The kernel changes a root of the same kind in place (only the
 /// attributes the message has) and replaces a root of another kind.
 pub fn qdisc_replace_request(ifindex: i32, kind: &str, options: Option<RtAttr>) -> NetlinkRequest {
+    qdisc_replace_at_request(ifindex, TC_H_ROOT, kind, options)
+}
+
+/// [`qdisc_replace_request`] for the qdisc of a class (`parent`): of a
+/// queue of an `mq` root, `<major>:<queue + 1>`.
+pub fn qdisc_replace_at_request(ifindex: i32, parent: u32, kind: &str, options: Option<RtAttr>) -> NetlinkRequest {
     let mut req = NetlinkRequest::new(nl::RTM_NEWQDISC, nl::NLM_F_CREATE | nl::NLM_F_REPLACE | nl::NLM_F_ACK);
-    req.add_data(tcmsg_data(ifindex, 0, TC_H_ROOT));
+    req.add_data(tcmsg_data(ifindex, 0, parent));
     req.add_attr(RtAttr::new(TCA_KIND, nl::zero_terminated(kind)));
     if let Some(options) = options {
         req.add_attr(options);
@@ -596,6 +665,43 @@ mod tests {
             8, 0, 18, 0, 0, 0, 0, 0,                      // FWMARK 0
         ];
         assert_eq!(wire, want);
+    }
+
+    /// fq for the second queue of the mq root 8001: on ifindex 3, byte for
+    /// byte (little endian).
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn fq_request_bytes() {
+        let o = FqOptions { limit: 10_000, flow_limit: 1_000, orphan_mask: 65_535 };
+        let mut req = qdisc_replace_at_request(3, 0x8001_0002, "fq", Some(fq_options_attr(&o)));
+        req.seq = 1;
+        #[rustfmt::skip]
+        let want: Vec<u8> = vec![
+            72, 0, 0, 0, 36, 0, 0x05, 0x05, 1, 0, 0, 0, 0, 0, 0, 0,
+            // tcmsg: family 0, ifindex 3, handle 0, parent 8001:2, info 0
+            0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0x02, 0, 0x01, 0x80, 0, 0, 0, 0,
+            // TCA_KIND "fq\0"
+            7, 0, 1, 0, b'f', b'q', 0, 0,
+            // TCA_OPTIONS
+            28, 0, 2, 0,
+            8, 0, 1, 0, 0x10, 0x27, 0, 0,     // PLIMIT 10000
+            8, 0, 2, 0, 0xe8, 0x03, 0, 0,     // FLOW_PLIMIT 1000
+            8, 0, 10, 0, 0xff, 0xff, 0, 0,    // ORPHAN_MASK 65535
+        ];
+        assert_eq!(req.serialize(), want);
+    }
+
+    #[test]
+    fn fq_options_round_trip() {
+        for o in [FqOptions::default(), FqOptions { limit: 1, flow_limit: u32::MAX, orphan_mask: 1 }] {
+            let b = fq_options_attr(&o).serialize();
+            assert_eq!(decode_fq_options(&b[4..]).unwrap(), o);
+        }
+        // Attributes Veer does not set (TCA_FQ_QUANTUM) change nothing.
+        let mut b = u32a(3, 3028);
+        b.extend(u32a(TCA_FQ_PLIMIT, 50));
+        assert_eq!(decode_fq_options(&b).unwrap(), FqOptions { limit: 50, ..Default::default() });
+        assert!(decode_fq_options(&[8, 0, 1, 0]).is_err(), "an attribute longer than the payload");
     }
 
     #[test]
@@ -765,8 +871,16 @@ mod tests {
         // clsact and ingress hang below their own parent, not the root.
         let clsact = qdisc_update(nl::RTM_NEWQDISC, &message(0xFFFF_0000, 0xFFFF_FFF1, b"clsact\0")).unwrap().unwrap();
         assert!(!clsact.is_root());
-        for ty in [40u16, 41, 44, 45] {
+        for ty in [40u16, 41] {
             assert!(qdisc_update(ty, &cake).is_none(), "message type {ty}");
+        }
+        // A filter on the cake, but none of clsact's.
+        assert_eq!((nl::RTM_NEWTFILTER, nl::RTM_DELTFILTER), (44, 45));
+        for ty in [44u16, 45] {
+            let filter = qdisc_update(ty, &message(1, 0x8001_0000, b"bpf\0")).unwrap().unwrap();
+            assert!(filter.is_filter() && !filter.is_root());
+            assert_eq!((filter.qdisc.ifindex, filter.qdisc.parent, filter.qdisc.kind.as_str()), (7, 0x8001_0000, "bpf"));
+            assert!(qdisc_update(ty, &message(1, 0xFFFF_FFF2, b"bpf\0")).is_none());
         }
         assert!(qdisc_update(nl::RTM_NEWQDISC, &[0u8; 4]).unwrap().is_err());
     }

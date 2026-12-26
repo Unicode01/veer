@@ -71,7 +71,7 @@ pub fn run_plugin_package_cli(args: &[String], stdout: &mut dyn Write, stderr: &
         "verify" => run_plugin_package_verify_cli(rest, stdout, stderr),
         "repository" => crate::plugin_repository_cli::run_plugin_repository_cli(rest, stdout, stderr),
         "preflight" => crate::plugin_preflight::run_plugin_preflight_cli(rest, stdout, stderr),
-        sub if crate::api_cli::PLUGIN_API_COMMANDS.contains(&sub) => crate::api_cli::run_plugin_api_cli(sub, rest, stdout),
+        sub if crate::api_cli::PLUGIN_API_COMMANDS.contains(&sub) || crate::api_cli::PLUGIN_INSTALL_COMMANDS.contains(&sub) => crate::api_cli::run_plugin_api_cli(sub, rest, stdout),
         "help" | "-h" | "--help" => {
             write_plugin_package_cli_usage(stdout);
             Ok(())
@@ -109,12 +109,41 @@ pub const PLUGIN_PACKAGE_CLI_USAGE: &str = concat!(
 );
 
 /// The `veer plugin` usage: Go's text, then the commands that go through the
-/// daemon.
+/// daemon. Plugins are installed, updated, rolled back and removed only
+/// here: the panel and the network API use and control installed plugins.
 pub fn plugin_cli_usage() -> String {
     format!(
-        "{PLUGIN_PACKAGE_CLI_USAGE}\nWith the daemon running (as root on the host, through its local API socket;\n--install-dir DIR, --socket PATH and --json apply to all of them):\n{}",
-        crate::api_cli::PLUGIN_API_USAGE
+        "{PLUGIN_PACKAGE_CLI_USAGE}\nWith the daemon running (as root on the host, through its local API socket;\n--install-dir DIR, --socket PATH and --json apply to all of them):\n{}{}",
+        crate::api_cli::PLUGIN_API_USAGE,
+        crate::api_cli::PLUGIN_INSTALL_USAGE
     )
+}
+
+/// `veer plugin ...` of a build without a plugin host: the commands that go
+/// through the daemon.
+pub fn run_linked_plugin_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> (bool, Result<()>) {
+    if args.first().map(String::as_str) != Some("plugin") {
+        return (false, Ok(()));
+    }
+    let usage = |w: &mut dyn Write| {
+        let _ = write!(w, "Veer plugin tools (as root on the host, through the daemon's local API socket;\n--install-dir DIR, --socket PATH and --json apply to all of them):\n{}", crate::api_cli::PLUGIN_API_USAGE);
+    };
+    let result = match args.get(1).map(String::as_str) {
+        Some(sub) if crate::api_cli::PLUGIN_API_COMMANDS.contains(&sub) => crate::api_cli::run_plugin_api_cli(sub, &args[2..], stdout),
+        Some("help" | "-h" | "--help") => {
+            usage(stdout);
+            Ok(())
+        }
+        Some(other) => {
+            usage(stderr);
+            Err(anyhow!("plugin subcommand {}: {}", veer_gocompat::fmt::quote(other), crate::edition::NO_PLUGIN_HOST))
+        }
+        None => {
+            usage(stderr);
+            Err(anyhow!("plugin subcommand is required"))
+        }
+    };
+    (true, result)
 }
 
 /// Go `writePluginPackageCLIUsage`, with the daemon commands.

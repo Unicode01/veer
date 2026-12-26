@@ -1,5 +1,5 @@
 //! Handler tests against the fake host. `net.qdisc.*` is modelled on the
-//! host's rules (docs/PLUGIN.md "接口队列"): every interface has a root
+//! host's rules (docs/PLUGIN.md "Interface queues"): every interface has a root
 //! qdisc, the kernel's default until the plugin replaces it; a root
 //! someone else set is refused; delete only touches the plugin's own.
 
@@ -11,7 +11,7 @@ use veer_plugin::MsgKind;
 
 use super::*;
 use crate::config::{AckFilter, Line, Link};
-use crate::plan::{build, lan_bandwidths, options_match, PPPOE_UPLOAD_OVERHEAD_ADJUST};
+use crate::plan::{build, lan_bandwidths, options_match};
 
 #[derive(Default)]
 struct World {
@@ -25,6 +25,14 @@ struct World {
     lan_core: bool,
     /// The kernel has no sch_cake.
     no_cake: bool,
+    /// The host knows cake's `veer_nat`; the kernel cannot do it.
+    veer_nat: bool,
+    no_classifier: bool,
+    /// The host's `net.qdisc` has fq; the kernel has none.
+    fq: bool,
+    no_fq: bool,
+    /// Links as `net.link.list` reports them.
+    links: Vec<Value>,
     engine_order: Vec<&'static str>,
 }
 
@@ -64,8 +72,21 @@ fn fixture() -> (Harness<Qos>, Shared) {
         let request = &args[0];
         let interface = js::text(g(request, "interface"));
         let mut world = w.lock().unwrap();
-        if world.no_cake {
+        let kind = js::text(g(request, "kind"));
+        if kind == "fq" && !world.fq {
+            return Err("net.qdisc.replace: unsupported qdisc kind \"fq\" (supported: cake)".into());
+        }
+        if kind == "fq" && world.no_fq {
+            return Err("net.qdisc.replace: the kernel has no fq qdisc (module sch_fq is not available)".into());
+        }
+        if kind == "cake" && world.no_cake {
             return Err("net.qdisc.replace: the kernel has no cake qdisc (module sch_cake is not available)".into());
+        }
+        match &request["options"]["veer_nat"] {
+            Value::Null => {}
+            _ if !world.veer_nat => return Err("net.qdisc.replace: unsupported cake option \"veer_nat\"".into()),
+            on if *on == true && world.no_classifier => return Err("net.qdisc.replace: cake veer_nat: attach the classifier: no such file or directory".into()),
+            _ => {}
         }
         let Some(item) = world.qdiscs.get_mut(&interface) else {
             return Err(format!("net.qdisc.replace: link {interface} not found"));
@@ -73,7 +94,7 @@ fn fixture() -> (Harness<Qos>, Shared) {
         if !js::is_true(g(item, "owned")) && js::text(g(item, "handle")) != "0:" {
             return Err(format!("net.qdisc.replace: {interface} has a root qdisc {} {} that this plugin did not set; refusing to replace it", js::text(g(item, "kind")), js::text(g(item, "handle"))));
         }
-        *item = json!({"namespace": "host", "interface": interface, "ifindex": 1, "kind": "cake", "handle": "8001:", "owned": true, "options": request["options"]});
+        *item = json!({"namespace": "host", "interface": interface, "ifindex": 1, "kind": kind, "handle": "8001:", "owned": true, "options": request["options"]});
         Ok(item.clone())
     });
     let w = world.clone();
@@ -105,11 +126,18 @@ fn fixture() -> (Harness<Qos>, Shared) {
     });
     let w = world.clone();
     fake.adapter("plugins.resources.list", move |args| {
-        assert_eq!((js::text(&args[0]), js::text(&args[1])), ("lan_core".to_string(), "status".to_string()));
-        Ok(Value::Array(w.lock().unwrap().lan.clone()))
+        assert_eq!(js::text(&args[1]), "status");
+        let world = w.lock().unwrap();
+        Ok(Value::Array(if js::text(&args[0]) == "wan_core" { world.wan.values().cloned().collect() } else { world.lan.clone() }))
     });
     let w = world.clone();
-    fake.adapter("plugin.host", move |_| Ok(json!({"os": "linux", "kernel_engine_order": w.lock().unwrap().engine_order, "features": []})));
+    fake.adapter("net.link.list", move |_| Ok(Value::Array(w.lock().unwrap().links.clone())));
+    let w = world.clone();
+    fake.adapter("plugin.host", move |_| {
+        let world = w.lock().unwrap();
+        let features: Vec<&str> = [(world.veer_nat, VEER_NAT_FEATURE), (world.fq, FQ_FEATURE)].into_iter().filter(|(has, _)| *has).map(|(_, name)| name).collect();
+        Ok(json!({"os": "linux", "kernel_engine_order": world.engine_order, "features": [], "available_features": features}))
+    });
     let h = Harness::load(concat!(env!("CARGO_MANIFEST_DIR"), "/plugin.json"), fake);
     (h, world)
 }
@@ -175,18 +203,18 @@ fn each_line_type_sets_its_overhead_mpu_and_link_layer() {
         (Link::Vdsl2Pppoe, "", json!([30, 0, "ptm", false])),
         (Link::AdslPppoe, "", json!([40, 0, "atm", false])),
         (Link::Raw, "", json!([0, 0, "none", true])),
-        // Veer's own PPPoE: the frames on the interface carry the PPPoE
-        // header, cake counts its 8 bytes itself (measured, DESIGN.md 3.7).
-        (Link::Auto, "pppoe", json!([38, 84, "none", false])),
-        (Link::Pppoe, "pppoe", json!([38, 84, "none", false])),
-        (Link::Vdsl2Pppoe, "pppoe", json!([22, 0, "ptm", false])),
+        // Veer's own PPPoE: cake counts from the IP packet inside the
+        // frames on the interface too (measured, DESIGN.md 3.7).
+        (Link::Auto, "pppoe", json!([46, 84, "none", false])),
+        (Link::Pppoe, "pppoe", json!([46, 84, "none", false])),
+        (Link::Vdsl2Pppoe, "pppoe", json!([30, 0, "ptm", false])),
         (Link::Raw, "pppoe", json!([0, 0, "none", true])),
         (Link::Auto, "dhcp", json!([38, 84, "none", false])),
         (Link::Auto, "", json!([38, 84, "none", false])),
     ];
     for (link, driver, want) in cases {
         let settings = Settings { enabled: true, lines: vec![plain_line(19_000, 0, link)], ..Default::default() };
-        let plan = build(&settings, &[up("eth0", driver)], &[], &present(&["eth0"]), false);
+        let plan = build(&settings, &[up("eth0", driver)], &[], &present(&["eth0"]), HostView::default());
         let o = &plan.shapers[0].options;
         assert_eq!(json!([o["overhead"], o["mpu"], o["link_layer"], o["raw"]]), want, "{link:?} {driver:?}");
         let resolved = if link == Link::Auto { if driver == "pppoe" { "pppoe" } else { "ethernet" } } else { link.as_str() };
@@ -197,26 +225,25 @@ fn each_line_type_sets_its_overhead_mpu_and_link_layer() {
     custom.overhead = Some(-4);
     custom.mpu = Some(64);
     custom.link_layer = Some("atm");
-    let plan = build(&Settings { enabled: true, lines: vec![custom], ..Default::default() }, &[up("eth0", "")], &[], &present(&["eth0"]), false);
+    let plan = build(&Settings { enabled: true, lines: vec![custom], ..Default::default() }, &[up("eth0", "")], &[], &present(&["eth0"]), HostView::default());
     let o = &plan.shapers[0].options;
     assert_eq!(json!([o["overhead"], o["mpu"], o["link_layer"], o["raw"]]), json!([-4, 64, "atm", false]));
     let mut tuned = plain_line(19_000, 0, Link::Ethernet);
     tuned.overhead = Some(42);
-    let plan = build(&Settings { enabled: true, lines: vec![tuned], ..Default::default() }, &[up("eth0", "")], &[], &present(&["eth0"]), false);
+    let plan = build(&Settings { enabled: true, lines: vec![tuned], ..Default::default() }, &[up("eth0", "")], &[], &present(&["eth0"]), HostView::default());
     assert_eq!(json!([plan.shapers[0].options["overhead"], plan.shapers[0].options["mpu"]]), json!([42, 84]));
     // The line's own overhead counts from the IP packet too.
     let mut tuned = plain_line(19_000, 0, Link::Custom);
     tuned.overhead = Some(44);
-    let plan = build(&Settings { enabled: true, lines: vec![tuned], ..Default::default() }, &[up("eth0", "pppoe")], &[], &present(&["eth0"]), false);
-    assert_eq!(plan.shapers[0].options["overhead"], 44 + PPPOE_UPLOAD_OVERHEAD_ADJUST);
-    assert_eq!(PPPOE_UPLOAD_OVERHEAD_ADJUST, -8);
+    let plan = build(&Settings { enabled: true, lines: vec![tuned], ..Default::default() }, &[up("eth0", "pppoe")], &[], &present(&["eth0"]), HostView::default());
+    assert_eq!(plan.shapers[0].options["overhead"], 44);
 }
 
 #[test]
 fn upload_and_download_get_the_decided_cake_settings() {
     let settings = Settings { enabled: true, lines: vec![plain_line(19_000, 95_000, Link::Auto)], ..Default::default() };
     let lans = [Lan { id: "lan".into(), bridge: "br-lan".into() }];
-    let plan = build(&settings, &[up("eth0", "pppoe")], &lans, &present(&["eth0", "br-lan"]), false);
+    let plan = build(&settings, &[up("eth0", "pppoe")], &lans, &present(&["eth0", "br-lan"]), HostView::default());
     assert_eq!(plan.shapers.len(), 2);
     let upload = &plan.shapers[0].options;
     assert_eq!(plan.shapers[0].interface, "eth0");
@@ -227,9 +254,9 @@ fn upload_and_download_get_the_decided_cake_settings() {
         json!([download["bandwidth_bps"], download["diffserv"], download["flow_mode"], download["ingress"], download["ack_filter"]]),
         json!([95_000_000, "besteffort", "dual-dsthost", true, "off"])
     );
-    // The download uses the line's compensation, without the upload's PPPoE adjustment.
+    // Both use the line's compensation.
     assert_eq!(json!([download["overhead"], download["mpu"], download["raw"]]), json!([46, 84, false]));
-    assert_eq!(json!([upload["overhead"], upload["mpu"], upload["raw"]]), json!([38, 84, false]));
+    assert_eq!(json!([upload["overhead"], upload["mpu"], upload["raw"]]), json!([46, 84, false]));
     // Every option net.qdisc.list reports is there, so a replace sets the whole state.
     assert_eq!(upload.as_object().unwrap().len(), 16);
     assert!(options_match(upload, upload));
@@ -243,7 +270,7 @@ fn the_ack_filter_follows_the_line_asymmetry_unless_forced() {
     let ack = |upload: u64, download: u64, mode: AckFilter| {
         let mut line = plain_line(upload, download, Link::Ethernet);
         line.ack_filter = mode;
-        let plan = build(&Settings { enabled: true, lines: vec![line], ..Default::default() }, &[up("eth0", "")], &[], &present(&["eth0"]), false);
+        let plan = build(&Settings { enabled: true, lines: vec![line], ..Default::default() }, &[up("eth0", "")], &[], &present(&["eth0"]), HostView::default());
         js::text(&plan.shapers[0].options["ack_filter"])
     };
     assert_eq!(ack(19_000, 95_000, AckFilter::Auto), "off", "5 times");
@@ -267,8 +294,8 @@ fn lans_split_the_download_by_their_shares() {
     // Nothing left: the smallest rate.
     assert_eq!(lan_bandwidths(&lans(&["a", "b"]), &shares(&[("a", 100)]), 100_000), [100_000, 100]);
 
-    let settings = Settings { enabled: true, lines: vec![plain_line(0, 100_000, Link::Ethernet)], lan_shares: shares(&[("a", 100)]) };
-    let plan = build(&settings, &[up("eth0", "")], &lans(&["a", "b"]), &present(&["eth0", "br-a", "br-b"]), false);
+    let settings = Settings { enabled: true, lines: vec![plain_line(0, 100_000, Link::Ethernet)], lan_shares: shares(&[("a", 100)]), ..Default::default() };
+    let plan = build(&settings, &[up("eth0", "")], &lans(&["a", "b"]), &present(&["eth0", "br-a", "br-b"]), HostView::default());
     assert_eq!(plan.warnings.iter().map(|w| w.code).collect::<Vec<_>>(), ["lan_shares"]);
     assert_eq!(plan.shapers.iter().map(|s| s.options["bandwidth_bps"].clone()).collect::<Vec<_>>(), [json!(100_000_000), json!(100_000)]);
 }
@@ -281,7 +308,7 @@ fn usable_lines_sum_their_download_and_lines_on_one_interface_share_an_upload_sh
     let settings = Settings { enabled: true, lines: lines.clone(), ..Default::default() };
     let lans = [Lan { id: "lan".into(), bridge: "br-lan".into() }];
     // Two PPPoE sessions on one NIC: one upload shaper with both rates.
-    let plan = build(&settings, &[up("eth0", "pppoe"), up("eth0", "pppoe")], &lans, &present(&["eth0", "br-lan"]), false);
+    let plan = build(&settings, &[up("eth0", "pppoe"), up("eth0", "pppoe")], &lans, &present(&["eth0", "br-lan"]), HostView::default());
     assert_eq!(plan.shapers.len(), 2);
     assert_eq!(plan.shapers[0].options["bandwidth_bps"], 24_000_000);
     assert_eq!(plan.entries[0].lines, ["wan", "wan2"]);
@@ -290,19 +317,19 @@ fn usable_lines_sum_their_download_and_lines_on_one_interface_share_an_upload_sh
     assert_eq!(plan.shapers[1].options["bandwidth_bps"], 145_000_000);
     // Separate interfaces: separate shapers; a line that is down gives no download.
     let down = LineView { usable: false, reason: "WAN wan2 is not usable".into(), ..Default::default() };
-    let plan = build(&settings, &[up("eth0", "pppoe"), down], &lans, &present(&["eth0", "eth1", "br-lan"]), false);
+    let plan = build(&settings, &[up("eth0", "pppoe"), down], &lans, &present(&["eth0", "eth1", "br-lan"]), HostView::default());
     assert_eq!(plan.shapers.iter().map(|s| (s.interface.as_str(), s.options["bandwidth_bps"].as_u64().unwrap())).collect::<Vec<_>>(), [("eth0", 19_000_000), ("br-lan", 95_000_000)]);
     assert_eq!((plan.entries[0].state, plan.entries[0].message.as_str()), ("waiting", "WAN wan2 is not usable"));
-    let plan = build(&settings, &[up("eth0", "pppoe"), up("eth1", "dhcp")], &lans, &present(&["eth0", "eth1", "br-lan"]), false);
+    let plan = build(&settings, &[up("eth0", "pppoe"), up("eth1", "dhcp")], &lans, &present(&["eth0", "eth1", "br-lan"]), HostView::default());
     assert_eq!(plan.shapers.iter().map(|s| s.interface.as_str()).collect::<Vec<_>>(), ["eth0", "eth1", "br-lan"]);
 }
 
 #[test]
 fn the_xdp_engine_is_warned_about() {
     let settings = Settings { enabled: true, ..Default::default() };
-    let plan = build(&settings, &[], &[], &present(&[]), true);
+    let plan = build(&settings, &[], &[], &present(&[]), HostView { xdp: true, ..Default::default() });
     assert_eq!(plan.warnings[0].code, "xdp_engine");
-    assert!(build(&settings, &[], &[], &present(&[]), false).warnings.is_empty());
+    assert!(build(&settings, &[], &[], &present(&[]), HostView::default()).warnings.is_empty());
 }
 
 // ---- settings ---------------------------------------------------------
@@ -341,7 +368,7 @@ fn the_manifest_schema_matches_the_settings_fields_and_grants_what_the_plugin_ca
     let schema = &resources.iter().find(|r| r["id"] == "settings").unwrap()["schema"];
     let mut top: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
     top.sort();
-    assert_eq!(top, ["enabled", "lan_shares", "lines"]);
+    assert_eq!(top, ["enabled", "lan_shares", "lines", "pace_limits"]);
     let mut line_fields: Vec<&String> = schema["properties"]["lines"]["items"]["properties"].as_object().unwrap().keys().collect();
     line_fields.sort();
     assert_eq!(line_fields, ["ack_filter", "download_kbps", "interface", "link", "link_layer", "mpu", "overhead", "upload_kbps", "wan"]);
@@ -498,6 +525,58 @@ fn a_root_qdisc_someone_else_set_and_a_kernel_without_cake_are_reported() {
     assert_eq!(states, [json!("unsupported"), json!("unsupported")]);
 }
 
+/// With a host that can tell the devices behind the NAT apart, the upload is
+/// shared between devices; without one the option is not sent.
+#[test]
+fn the_upload_is_shared_between_devices_where_the_host_can() {
+    let (mut h, world) = home();
+    write(&mut h, json!({"enabled": true, "lines": [line(19_000, 95_000)]})).unwrap();
+    let options = |world: &Shared, interface: &str| root(world, interface)["options"].clone();
+    assert_eq!(options(&world, "eth0")["flow_mode"], "triple-isolate");
+    assert!(options(&world, "eth0")["veer_nat"].is_null() && options(&world, "br-lan")["veer_nat"].is_null());
+
+    // The daemon was updated: the next reconcile moves the upload over.
+    world.lock().unwrap().veer_nat = true;
+    h.reconcile().unwrap();
+    assert_eq!(json!([options(&world, "eth0")["flow_mode"], options(&world, "eth0")["veer_nat"]]), json!(["dual-srchost", true]));
+    assert_eq!(json!([options(&world, "br-lan")["flow_mode"], options(&world, "br-lan")["veer_nat"]]), json!(["dual-dsthost", false]));
+    assert_eq!(status(&h)["warnings"], json!([]));
+    h.fake.clear_calls();
+    h.reconcile().unwrap();
+    assert!(h.fake.calls_to("net.qdisc.replace").is_empty());
+}
+
+/// A kernel that cannot hold the classifier: the lines are shaped all the
+/// same, shared between connections, with a notice and no retry timer.
+#[test]
+fn a_kernel_without_the_classifier_shapes_per_flow() {
+    let (mut h, world) = home();
+    wan(&world, "wan2", true, "eth1", "dhcp");
+    world.lock().unwrap().veer_nat = true;
+    world.lock().unwrap().no_classifier = true;
+    let lines = json!([line(19_000, 95_000), {"wan": "wan2", "upload_kbps": 8000, "download_kbps": 0}]);
+    write(&mut h, json!({"enabled": true, "lines": lines})).unwrap();
+    for interface in ["eth0", "eth1"] {
+        let options = root(&world, interface)["options"].clone();
+        assert_eq!(json!([options["flow_mode"], options["veer_nat"]]), json!(["triple-isolate", false]), "{interface}");
+    }
+    assert!(js::array(&status(&h)["interfaces"]).iter().all(|entry| entry["state"] == "active"), "{}", status(&h));
+    assert_eq!(status(&h)["warnings"], json!([{"code": "upload_per_flow", "message": "net.qdisc.replace: cake veer_nat: attach the classifier: no such file or directory"}]));
+    assert!(h.fake.timers().is_empty());
+    // Asked once, not at every reconcile.
+    assert_eq!(h.fake.calls_to("net.qdisc.replace").len(), 4);
+    h.fake.clear_calls();
+    h.reconcile().unwrap();
+    assert!(h.fake.calls_to("net.qdisc.replace").is_empty());
+    assert_eq!(status(&h)["warnings"][0]["code"], "upload_per_flow");
+
+    // Saving again tries again.
+    world.lock().unwrap().no_classifier = false;
+    write(&mut h, json!({"enabled": true, "lines": lines})).unwrap();
+    assert_eq!(root(&world, "eth1")["options"]["flow_mode"], "dual-srchost");
+    assert_eq!(status(&h)["warnings"], json!([]));
+}
+
 #[test]
 fn disabling_and_deactivating_remove_every_shaper_of_the_plugin() {
     let (mut h, world) = home();
@@ -574,6 +653,118 @@ fn status_changes_of_other_plugins_and_link_events_on_named_interfaces_arm_one_r
 
     h.emit("net.link", json!({"operation": "resync", "reason": "overrun"})).unwrap();
     assert!(h.fake.timer(EVENT_TIMER).is_some());
+}
+
+// ---- pacing of the device limits ---------------------------------------
+
+/// `home` with its links: the bridge has two ports, one a VLAN of eth3.
+fn paced_home() -> (Harness<Qos>, Shared) {
+    let (h, world) = home();
+    {
+        let mut world = world.lock().unwrap();
+        world.fq = true;
+        for name in ["eth2", "eth3", "eth3.7", "eth4"] {
+            world.qdiscs.insert(name.into(), default_root(name));
+        }
+        world.links = vec![
+            json!({"name": "eth0", "ifindex": 2, "kind": "device", "parent": "", "master_name": ""}),
+            json!({"name": "br-lan", "ifindex": 9, "kind": "bridge", "parent": "", "master_name": ""}),
+            json!({"name": "eth2", "ifindex": 4, "kind": "device", "parent": "", "master_name": "br-lan"}),
+            json!({"name": "eth3", "ifindex": 5, "kind": "device", "parent": "", "master_name": ""}),
+            json!({"name": "eth3.7", "ifindex": 6, "kind": "vlan", "parent": "eth3", "master_name": "br-lan"}),
+            json!({"name": "eth4", "ifindex": 7, "kind": "device", "parent": "", "master_name": ""}),
+        ];
+    }
+    (h, world)
+}
+
+/// Interface -> (ports, state) of the status's rows for the device limits.
+fn paced(h: &Harness<Qos>) -> BTreeMap<String, (Vec<String>, String)> {
+    js::array(&status(h)["interfaces"])
+        .iter()
+        .filter(|row| row["role"] == "pace")
+        .map(|row| (js::text(&row["interface"]), (js::array(&row["ports"]).iter().map(js::text).collect(), js::text(&row["state"]))))
+        .collect()
+}
+
+#[test]
+fn pacing_puts_fq_on_every_port_the_limited_packets_leave_by() {
+    let (mut h, world) = paced_home();
+    write(&mut h, json!({"pace_limits": true})).unwrap();
+    assert_eq!(status(&h)["enabled"], false, "nothing is shaped");
+    let row = |ports: &[&str], state: &str| (ports.iter().map(|port| port.to_string()).collect::<Vec<_>>(), state.to_string());
+    assert_eq!(paced(&h), BTreeMap::from([("br-lan".to_string(), row(&["eth2", "eth3"], "active")), ("eth0".to_string(), row(&["eth0"], "active"))]));
+    for port in ["eth0", "eth2", "eth3"] {
+        let root = root(&world, port);
+        assert_eq!((&root["kind"], &root["options"]), (&json!("fq"), &plan::fq_options()), "{port}");
+    }
+    // Neither the bridge nor the VLAN queues anything itself.
+    for other in ["br-lan", "eth3.7", "eth4", "eth1"] {
+        assert_eq!(root(&world, other)["kind"], "noqueue", "{other}");
+    }
+
+    // Nothing changed: nothing is sent again.
+    h.fake.clear_calls();
+    h.reconcile().unwrap();
+    assert!(h.fake.calls_to("net.qdisc.replace").is_empty() && h.fake.calls_to("net.qdisc.delete").is_empty());
+
+    // A port that joins the bridge gets its own.
+    h.emit("net.link", json!({"operation": "update", "name": "eth4", "master_index": 3})).unwrap();
+    assert!(h.fake.timer(EVENT_TIMER).is_none(), "a port of another bridge");
+    world.lock().unwrap().links[5]["master_name"] = json!("br-lan");
+    h.emit("net.link", json!({"operation": "update", "name": "eth4", "master_index": 9})).unwrap();
+    h.fire_timer(EVENT_TIMER).unwrap();
+    assert_eq!(root(&world, "eth4")["kind"], "fq");
+
+    // Off: everything goes back.
+    write(&mut h, json!({"pace_limits": false})).unwrap();
+    assert!(world.lock().unwrap().qdiscs.values().all(|item| item["kind"] == "noqueue"));
+    assert_eq!(status(&h), json!({"enabled": false, "interfaces": [], "warnings": []}));
+}
+
+#[test]
+fn pacing_and_shaping_share_the_interfaces() {
+    let (mut h, world) = paced_home();
+    write(&mut h, json!({"enabled": true, "pace_limits": true, "lines": [line(19_000, 95_000)]})).unwrap();
+    // The upload shaper stays where it is; the download shaper sits on the
+    // bridge and its ports hold the paced packets.
+    assert_eq!((root(&world, "eth0")["kind"].clone(), root(&world, "br-lan")["kind"].clone(), root(&world, "eth2")["kind"].clone()), (json!("cake"), json!("cake"), json!("fq")));
+    let rows = paced(&h);
+    assert_eq!((rows["eth0"].1.as_str(), rows["br-lan"].1.as_str()), ("shaped", "active"));
+    // Without the upload shaper the port paces.
+    write(&mut h, json!({"enabled": true, "pace_limits": true, "lines": [line(0, 95_000)]})).unwrap();
+    assert_eq!(root(&world, "eth0")["kind"], "fq");
+    assert_eq!(paced(&h)["eth0"].1, "active");
+}
+
+#[test]
+fn an_fq_that_is_there_already_stays_and_what_cannot_be_set_is_said() {
+    let (mut h, world) = paced_home();
+    {
+        let mut world = world.lock().unwrap();
+        // The distribution's default is fq; a card with several queues has
+        // one on each; eth3 has something of the administrator's.
+        world.qdiscs.get_mut("eth0").unwrap()["kind"] = json!("fq");
+        let eth2 = world.qdiscs.get_mut("eth2").unwrap();
+        (eth2["kind"], eth2["leaf"], eth2["handle"]) = (json!("mq"), json!("fq"), json!("1:"));
+        let eth3 = world.qdiscs.get_mut("eth3").unwrap();
+        (eth3["kind"], eth3["handle"]) = (json!("htb"), json!("1:"));
+    }
+    write(&mut h, json!({"pace_limits": true})).unwrap();
+    let asked: Vec<Value> = h.fake.calls_to("net.qdisc.replace").iter().map(|args| args[0]["interface"].clone()).collect();
+    assert_eq!(asked, [json!("eth3")]);
+    assert_eq!((paced(&h)["eth0"].1.as_str(), paced(&h)["br-lan"].1.as_str()), ("active", "conflict"));
+    assert_eq!(timer_names(&h), [RETRY_TIMER], "until the administrator's is gone");
+
+    // A kernel without fq; a Veer without it, which no retry changes.
+    world.lock().unwrap().qdiscs.insert("eth0".into(), default_root("eth0"));
+    world.lock().unwrap().no_fq = true;
+    h.reconcile().unwrap();
+    assert_eq!(paced(&h)["eth0"].1, "unsupported");
+    world.lock().unwrap().fq = false;
+    h.reconcile().unwrap();
+    assert_eq!(paced(&h)["eth0"].1, "unsupported");
+    assert!(timer_names(&h).is_empty());
 }
 
 #[test]
@@ -714,9 +905,9 @@ fn hardening_rejects_bad_ids_and_interfaces_disables_broken_records_and_retries_
     // Duplicate bridge warning in plan::build + safe handling of truncated views slice.
     let settings = Settings { enabled: true, lines: vec![plain_line(0, 100_000, Link::Ethernet)], ..Default::default() };
     let dup_lans = vec![Lan { id: "a".into(), bridge: "br0".into() }, Lan { id: "b".into(), bridge: "br0".into() }];
-    let p = build(&settings, &[up("eth0", "")], &dup_lans, &present(&["eth0", "br0"]), false);
+    let p = build(&settings, &[up("eth0", "")], &dup_lans, &present(&["eth0", "br0"]), HostView::default());
     assert!(p.warnings.iter().any(|w| w.code == "duplicate_bridge"));
-    let empty_views_plan = build(&settings, &[], &dup_lans, &present(&["eth0", "br0"]), false);
+    let empty_views_plan = build(&settings, &[], &dup_lans, &present(&["eth0", "br0"]), HostView::default());
     assert!(empty_views_plan.shapers.is_empty());
 
     // Disabling an invalid settings record still cleanly disables QoS and removes shapers.

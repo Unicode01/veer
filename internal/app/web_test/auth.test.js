@@ -75,7 +75,8 @@ const dictionary = {
   'auth.error.rateLimited': 'slow-down {{seconds}}',
   'auth.error.passwordRequired': 'need-password',
   'auth.realm.system': 'System account',
-  'auth.realm.token': 'Access token',
+  'auth.realm.token': 'API Key',
+  'auth.realm.keySession': 'Key session',
   'auth.identityLabel': 'Signed in as',
   'auth.sessionEnds': 'ends {{time}}'
 };
@@ -107,8 +108,10 @@ function createHarness(options) {
   const documentListeners = {};
   const document = {
     activeElement: null,
-    addEventListener(type, handler) { (documentListeners[type] = documentListeners[type] || []).push(handler); }
+    addEventListener(type, handler) { (documentListeners[type] = documentListeners[type] || []).push(handler); },
+    querySelectorAll(selector) { return selector === '[data-part]' ? parts : []; }
   };
+  const parts = ['sites', 'sites', 'managed-networks', 'ipv6-assignments'].map((part) => ({ hidden: false, dataset: { part } }));
   const elements = {};
   elementIds.forEach((id) => { elements[id] = createElement(document, id); });
   elements.loginRealmSystem.dataset.realm = 'system';
@@ -129,7 +132,6 @@ function createHarness(options) {
     closeDropdowns() {},
     notify(type, message) { calls.notify.push({ type, message }); },
     confirmAction: async () => true,
-    clearPluginAdminToken() { calls.pluginAdminCleared = true; }
   };
   const context = vm.createContext({
     window: { VeerApp: app, location: { host: 'router.example:8889' } },
@@ -154,7 +156,7 @@ function createHarness(options) {
     Object
   });
   vm.runInContext(authSource, context, { filename: 'auth.js' });
-  return { app, elements, storage, requests, calls, document, documentListeners };
+  return { app, elements, parts, storage, requests, calls, document, documentListeners };
 }
 
 test('a token saved by the old panel is exchanged for a session and deleted', async () => {
@@ -175,8 +177,8 @@ test('a token saved by the old panel is exchanged for a session and deleted', as
   assert.equal(h.app.state.session.csrf, 'csrf-123');
   assert.equal(h.elements.sessionIdentity.hidden, false);
   // The token has no user: the sidebar names the method instead.
-  assert.equal(h.elements.sessionIdentityName.textContent, 'Access token');
-  assert.equal(h.elements.sessionIdentityRealm.textContent, 'web_token');
+  assert.equal(h.elements.sessionIdentityName.textContent, 'API Key');
+  assert.equal(h.elements.sessionIdentityRealm.textContent, 'Key session');
   assert.equal(h.elements.sessionAvatar.dataset.realm, 'token');
 });
 
@@ -223,6 +225,39 @@ test('writes carry the CSRF token and background polls do not keep the session a
   for (const handler of h.documentListeners.keydown) handler({});
   assert.equal(h.app.authHeaders('GET', {}, { background: true })['X-Veer-Background'], undefined);
   assert.equal(h.app.authHeaders('GET', {}, { background: true })['X-Veer-Background'], '1');
+});
+
+// Only the sign-in answers with the token: whoever serves another port of this
+// host gets the cookie too, but not what this page keeps in localStorage.
+test('the CSRF token of the sign-in is kept for later page loads and tabs', async () => {
+  const h = createHarness({
+    respond(request) {
+      if (request.url === '/api/auth/login') return jsonResponse(200, signedIn('root@system', 'system'));
+      const known = (request.headers || {})['X-Veer-CSRF'] === 'csrf-123';
+      return jsonResponse(200, known ? signedIn('root@system', 'system') : sessionView());
+    }
+  });
+  assert.equal(await h.app.restoreSession(), false);
+  h.elements.loginUsername.value = 'root';
+  h.elements.loginPassword.value = 'secret';
+  await h.elements.loginForm.dispatch('submit');
+  assert.equal(h.storage.get('veer_csrf'), 'csrf-123');
+  assert.equal(await h.app.restoreSession(), true);
+  assert.equal(h.requests.at(-1).headers['X-Veer-CSRF'], 'csrf-123');
+
+  // Another tab signed in again: its token is the one that counts now.
+  h.storage.set('veer_csrf', 'csrf-456');
+  assert.equal(h.app.authHeaders('POST', {})['X-Veer-CSRF'], 'csrf-456');
+  assert.equal(await h.app.logout(), true);
+  assert.equal(h.storage.has('veer_csrf'), false);
+});
+
+test('a session whose CSRF token this browser does not know has to sign in again', async () => {
+  const withoutToken = Object.assign(signedIn('root@system', 'system'), { csrf_token: undefined });
+  const h = createHarness({ respond: () => jsonResponse(200, withoutToken) });
+  assert.equal(await h.app.restoreSession(), false);
+  assert.equal(h.app.isAuthenticated(), false);
+  assert.equal(h.elements.tokenModal.classList.contains('active'), true);
 });
 
 test('read-only mode follows the session view and the API response header', async () => {
@@ -373,8 +408,33 @@ test('signing out ends the session on the server and forgets local credentials',
   assert.equal(logout.method, 'POST');
   assert.equal(logout.headers['X-Veer-CSRF'], 'csrf-123');
   assert.equal(h.app.isAuthenticated(), false);
-  assert.equal(h.calls.pluginAdminCleared, true);
   assert.equal(h.elements.tokenModal.classList.contains('active'), true);
   assert.equal(h.elements.loginStatus.textContent, 'signed-out');
   assert.equal(h.storage.has('veer_token'), false);
+});
+
+test('the session names the parts this build lacks, and their pages go away', () => {
+  const h = createHarness({ respond() { throw new Error('no request expected'); } });
+  const opened = [];
+  h.app.activateTab = (tab) => { opened.push(tab); h.app.state.activeTab = tab; };
+  h.app.state.activeTab = 'sites';
+
+  // A full build names none: nothing changes.
+  h.app.setMissingParts(undefined);
+  assert.deepEqual([h.app.hasPart('sites'), h.app.hasPart('userspace-forward')], [true, true]);
+  assert.deepEqual([h.parts.map((item) => item.hidden), opened], [[false, false, false, false], []]);
+
+  h.app.setMissingParts(['userspace-forward', 'sites']);
+  assert.deepEqual([h.app.hasPart('sites'), h.app.hasPart('userspace-forward')], [false, false]);
+  assert.deepEqual([h.parts.map((item) => item.hidden), opened], [[true, true, false, false], ['rules']]);
+
+  // Without managed networks their two pages go, wherever the panel is.
+  h.app.state.activeTab = 'ipv6-assignments';
+  h.app.setMissingParts(['managed-networks', 'ipv6-assignments']);
+  assert.deepEqual([h.app.hasPart('managed-networks'), h.app.hasPart('sites')], [false, true]);
+  assert.deepEqual([h.parts.map((item) => item.hidden), opened], [[false, false, true, true], ['rules', 'rules']]);
+
+  // The panel stays open while the daemon is replaced by a full build.
+  h.app.setMissingParts([]);
+  assert.deepEqual([h.app.hasPart('sites'), h.parts.map((item) => item.hidden)], [true, [false, false, false, false]]);
 });

@@ -643,6 +643,11 @@ fn file_and_interface_requests_are_validated() {
         (PluginBinaryRequest { interface: String::new(), source_ip: String::new(), resolvers: vec!["1.1.1.1".to_string()].into(), ..release.clone() }, "resolvers need interface"),
         (PluginBinaryRequest { resolvers: vec!["dns.example".to_string()].into(), ..release.clone() }, "must be an IP address with an optional port"),
         (PluginBinaryRequest { resolvers: vec!["1.1.1.1".to_string(), "1.1.1.1:53".to_string()].into(), ..release.clone() }, "resolver 1.1.1.1:53 is listed twice"),
+        (PluginBinaryRequest { proxy: "https://192.0.2.1:3128".into(), ..release.clone() }, "over TLS (https://) is not supported"),
+        (PluginBinaryRequest { proxy: "http://192.0.2.1".into(), ..release.clone() }, "port"),
+        (PluginBinaryRequest { proxy: "http://192.0.2.1:3128".into(), interface: String::new(), source_ip: String::new(), ..release.clone() }, "proxy needs interface"),
+        (PluginBinaryRequest { proxy_username: "me".into(), ..release.clone() }, "proxy_username and proxy_password need a proxy"),
+        (PluginBinaryRequest { proxy: "http://192.0.2.1:3128".into(), ..file.clone() }, "cannot be combined with download fields"),
         (PluginBinaryRequest { resolvers: (1..=5).map(|i| format!("192.0.2.{i}")).collect::<Vec<_>>().into(), ..release.clone() }, "resolvers may list at most 4 servers"),
     ] {
         let err = format!("{:#}", validate_plugin_binary_request(&req).unwrap_err());
@@ -653,6 +658,55 @@ fn file_and_interface_requests_are_validated() {
     validate_plugin_binary_request(&listed).unwrap();
     assert_eq!(PluginBinaryRoute::of(&listed).resolvers, vec![("1.1.1.1".parse().unwrap(), 53), ("8.8.8.8".parse().unwrap(), 5353)]);
     assert!(PluginBinaryRoute::of(&release).resolvers.is_empty());
+    let proxied = PluginBinaryRequest { proxy: "socks5://192.0.2.1:1080".into(), proxy_username: "me".into(), proxy_password: "secret".into(), ..release };
+    validate_plugin_binary_request(&proxied).unwrap();
+    let proxy = PluginBinaryRoute::of(&proxied).proxy.unwrap();
+    assert_eq!((proxy.address().as_str(), proxy.password.as_str()), ("192.0.2.1:1080", "secret"));
+}
+
+/// The sources are the host's, the proxy on the way to them the plugin's
+/// choice: it has to be where the plugin may send HTTP.
+#[test]
+fn the_proxy_of_a_download_is_held_against_net_access() {
+    use crate::model::{LoadedPlugin, PluginControl, PluginNetAccess};
+    let db = crate::db::test_support::open_test_db();
+    let dir = TempDir::new();
+    let cfg = Arc::new(crate::plugin_control_runtime::test_support::plugins_enabled_test_config(Config { plugins_dir: dir.0.to_string_lossy().into_owned(), ..Default::default() }));
+    let rt = crate::plugin_control_runtime::test_support::new_test_runtime(&db, &cfg);
+    let access = |interface: &str, cidrs: &[&str], ports: &[i64]| PluginNetAccess {
+        interfaces: vec![interface.to_string()].into(),
+        operations: vec!["http".to_string()].into(),
+        remote_cidrs: cidrs.iter().map(|cidr| cidr.to_string()).collect::<Vec<_>>().into(),
+        remote_ports: ports.to_vec().into(),
+        ..Default::default()
+    };
+    let mut plugin = LoadedPlugin::default();
+    plugin.plugin_manifest_id = "one".into();
+    let control = PluginControl {
+        permissions: vec!["exec".to_string()].into(),
+        net_access: vec![access("eth0", &["0.0.0.0/0", "::/0"], &[]), access("eth1", &["192.0.2.0/24"], &[3128]), access("lo", &["127.0.0.1/32"], &[39090])].into(),
+        ..Default::default()
+    };
+    plugin.plugin_manifest__control = Some(Box::new(control));
+    let host = crate::plugin_control_runtime::test_support::runtime_test_host(&rt, &plugin, true);
+    let check = |interface: &str, proxy: &str| {
+        let req = PluginBinaryRequest { interface: interface.into(), proxy: proxy.into(), ..Default::default() };
+        host.require_binary_proxy_access(&req).map_err(|err| format!("{err:?}"))
+    };
+    for (interface, proxy) in [("eth0", "http://192.0.2.1:3128"), ("eth0", "socks5://proxy.example:1080"), ("eth0", "http://[2001:db8::1]:3128"), ("eth1", "http://192.0.2.1:3128"), ("eth1", "")] {
+        assert_eq!(check(interface, proxy), Ok(()), "{interface} {proxy}");
+    }
+    for (interface, proxy, want) in [
+        ("eth1", "http://198.51.100.1:3128", "outside remote_cidrs"),
+        ("eth1", "http://192.0.2.1:22", "is not declared"),
+        ("eth1", "http://proxy.example:3128", "must be given by its address"),
+        ("lo", "http://127.0.0.1:22", "is not declared"),
+        ("wg0", "http://192.0.2.1:3128", "is not declared"),
+    ] {
+        let err = check(interface, proxy).unwrap_err();
+        assert!(err.contains(want), "{interface} {proxy}: {err}");
+    }
+    rt.close_runtime().unwrap();
 }
 
 /// A fetcher that cannot bind an interface refuses a routed download

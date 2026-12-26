@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const domStub = require('./dom_stub.js');
 const vm = require('node:vm');
 
 function makeNode(tagName, opts = {}) {
@@ -120,9 +121,6 @@ function createHarness() {
     pluginUITitle: makeNode('h3'),
     pluginUIMeta: makeNode('p'),
     pluginUIFrame: makeNode('iframe'),
-    pluginUpdateSelectionBar: makeNode('div'),
-    pluginUpdateSelectionMeta: makeNode('span'),
-    applyPluginUpdateBtn: makeNode('button'),
     pluginsPagination: makeNode('div')
   };
   const translations = {
@@ -151,6 +149,10 @@ function createHarness() {
     'common.actions': 'Actions',
     'common.dash': '-',
     'common.disable': 'Disable',
+    'settings.listSeparator': ', ',
+    'plugins.disable.title': 'Disable {{name}}?',
+    'plugins.disable.message': 'What it set up on the network is taken back at once.',
+    'plugins.disable.others': 'These plugins need it and stop with it: {{names}}',
     'common.enable': 'Enable',
     'common.no': 'No',
     'common.noMatches': 'No matches.',
@@ -199,21 +201,9 @@ function createHarness() {
     'plugins.catalog.updateAvailable': 'Update available',
     'plugins.catalog.lastCheck': 'Checked',
     'plugins.catalog.lastReload': 'Applied',
-    'plugins.catalog.fingerprint': 'Fingerprint',
     'plugins.catalog.appliedFingerprint': 'Applied',
     'plugins.catalog.detectedFingerprint': 'Pending',
-    'plugins.update.apply': 'Apply Update',
-    'plugins.update.applySelected': 'Apply Updates ({{count}})',
-    'plugins.update.applying': 'Applying',
-    'plugins.update.applied': 'Plugin update applied',
-    'plugins.update.appliedSelected': 'Applied {{count}} plugin updates',
-    'plugins.update.failed': 'Plugin update failed: {{message}}',
-    'plugins.update.detail': 'Applied {{applied}}; pending {{detected}}',
-    'plugins.update.selected': '{{count}} selected',
-    'plugins.update.selectModified': 'Update',
-    'plugins.update.selectAdded': 'Add',
-    'plugins.update.selectRemoved': 'Remove',
-    'plugins.update.rowDetail': 'Current {{applied}}; pending {{detected}}',
+    'plugins.update.rowDetail': 'Current {{applied}}, on disk {{detected}}: apply it on the host with veer plugin reload {{id}}',
     'plugins.runtime.attachable': 'Attachable',
     'plugins.runtime.attached': 'Attached',
     'plugins.runtime.attachments': 'Attachments',
@@ -257,7 +247,6 @@ function createHarness() {
     'plugins.link.direction': 'Direction',
     'plugins.link.type': 'Type',
     'plugins.link.scope': 'Scope',
-    'plugins.link.steps': 'Steps',
     'plugins.link.step': '#{{index}}',
     'plugins.link.stepIndex': 'Step',
     'plugins.link.flags': 'Flags',
@@ -270,6 +259,7 @@ function createHarness() {
   };
 
   const app = {
+    ...domStub,
     el: elements,
     __enablePluginTests: true,
     state: {
@@ -482,9 +472,9 @@ function attachPluginHostChildFrame(app) {
       const handlers = childListeners.message || [];
       handlers.forEach((handler) => handler({ source: parentWindow, data: message }));
     },
-    setTimeout(fn) {
+    setTimeout(fn, delay) {
       timerID += 1;
-      timers.set(timerID, fn);
+      timers.set(timerID, { fn, delay: delay || 0 });
       return timerID;
     },
     clearTimeout(id) {
@@ -507,9 +497,16 @@ function attachPluginHostChildFrame(app) {
   childDocumentElement.offsetHeight = 0;
 
   const childDocumentListeners = {};
+  // What the browser says about its own tab.
+  const browserTab = { hidden: false };
   const childContext = vm.createContext({
     window: childWindow,
+    Document: { prototype: { get hidden() { return browserTab.hidden; } } },
+    Event: class TestEvent { constructor(type) { this.type = type; } },
     document: {
+      dispatchEvent(event) {
+        (childDocumentListeners[event.type] || []).forEach((handler) => handler(event));
+      },
       head: childHead,
       body: childBody,
       documentElement: childDocumentElement,
@@ -539,13 +536,16 @@ function attachPluginHostChildFrame(app) {
   vm.runInContext(extractVeerPluginHostScript(app.el.pluginUIFrame.srcdoc), childContext, { filename: 'veer-plugin-host.js' });
   app.__child = {
     document: childContext.document,
-    fire(type) {
-      (childDocumentListeners[type] || []).forEach((handler) => handler({ target: childContext.document.activeElement }));
+    Date: vm.runInContext('Date', childContext),
+    browserTab,
+    fire(type, trusted = true) {
+      (childDocumentListeners[type] || []).forEach((handler) => handler({ isTrusted: trusted, target: childContext.document.activeElement }));
     },
-    runTimers() {
-      const due = Array.from(timers.entries());
-      timers.clear();
-      due.forEach(([, fn]) => fn());
+    // Runs the timers set for at most this long.
+    runTimers(within = Infinity) {
+      const due = Array.from(timers.entries()).filter(([, timer]) => timer.delay <= within);
+      due.forEach(([id]) => timers.delete(id));
+      due.forEach(([, timer]) => timer.fn());
     }
   };
   return childContext.window.VeerPluginHost;
@@ -663,12 +663,14 @@ test('renderPluginsTable renders builtin and external plugin details', () => {
   assert.deepEqual(app.lastTableVisibility, { tableId: 'pluginsTable', visible: true });
 });
 
+// A change on disk is applied on the host (veer plugin reload): the panel
+// shows it and offers nothing to apply it with.
 test('plugin catalog exposes a pending update without applying it', () => {
   const app = createHarness();
   app.state.plugins.catalog = {
     external_plugins_enabled: true,
     directory: 'plugins',
-    runtime: { remote_install_enabled: true },
+    runtime: { remote_install_enabled: false },
     hot_reload: {
       enabled: true,
       update_available: true,
@@ -691,37 +693,22 @@ test('plugin catalog exposes a pending update without applying it', () => {
 
   app.renderPluginsTable();
 
-  assert.equal(app.el.pluginUpdateSelectionBar.hidden, true);
-  assert.equal(app.el.applyPluginUpdateBtn.hidden, true);
-  const checkboxes = findNodes(app.el.pluginsBody, (node) => String(node.className || '').includes('plugin-update-checkbox'));
-  assert.equal(checkboxes.length, 1);
-  assert.equal(checkboxes[0].dataset.pluginId, 'packet_observer');
-  const updateChoices = findNodes(app.el.pluginsBody, (node) => String(node.className || '').split(/\s+/).includes('plugin-update-choice'));
-  assert.equal(updateChoices.length, 1);
-  assert.equal(String(updateChoices[0].className).includes('is-selected'), false);
-  assert.equal(findNodes(updateChoices[0], (node) => String(node.className || '').split(/\s+/).includes('plugin-update-check')).length, 1);
-  assert.equal(findNodes(updateChoices[0], (node) => String(node.className || '').split(/\s+/).includes('plugin-update-choice-label')).length, 1);
-  app.togglePluginUpdateSelection('packet_observer', true);
-  const selectedChoices = findNodes(app.el.pluginsBody, (node) => String(node.className || '').split(/\s+/).includes('plugin-update-choice'));
-  assert.equal(selectedChoices.length, 1);
-  assert.equal(String(selectedChoices[0].className).includes('is-selected'), true);
-  assert.equal(app.el.pluginUpdateSelectionBar.hidden, false);
-  assert.equal(app.el.applyPluginUpdateBtn.hidden, false);
-  assert.equal(app.el.applyPluginUpdateBtn.disabled, false);
-  assert.equal(app.el.applyPluginUpdateBtn.textContent, 'Apply Updates (1)');
-  assert.equal(app.el.applyPluginUpdateBtn.title, 'packet_observer');
-  assert.equal(app.el.pluginUpdateSelectionMeta.textContent, '1 selected');
+  assert.equal(findNodes(app.el.pluginsBody, (node) => String(node.className || '').includes('plugin-update')).length, 0);
+  assert.equal(app.applyPluginUpdate, undefined);
+  const version = findNodes(app.el.pluginsBody, (node) => node.textContent === '1.0.0 -> 1.1.0');
+  assert.equal(version.length, 1);
+  assert.equal(version[0].title, 'Current 1.0.0, on disk 1.1.0: apply it on the host with veer plugin reload packet_observer');
   assert.match(collectText(app.el.pluginsCatalogMeta), /Update monitor Update available/);
   assert.match(collectText(app.el.pluginsCatalogMeta), /Applied aaaaaaaaaaaa/);
   assert.match(collectText(app.el.pluginsCatalogMeta), /Pending bbbbbbbbbbbb/);
 });
 
-test('plugin catalog renders a pending addition as a selectable table row', () => {
+test('plugin catalog renders a pending addition as a table row', () => {
   const app = createHarness();
   app.state.plugins.catalog = {
     external_plugins_enabled: true,
     directory: 'plugins',
-    runtime: { remote_install_enabled: true },
+    runtime: { remote_install_enabled: false },
     hot_reload: {
       enabled: true,
       update_available: true,
@@ -740,11 +727,57 @@ test('plugin catalog renders a pending addition as a selectable table row', () =
 
   assert.match(collectText(app.el.pluginsBody), /new_plugin/);
   assert.match(collectText(app.el.pluginsBody), /Pending add/);
-  assert.match(collectText(app.el.pluginsBody), /Add/);
-  const checkboxes = findNodes(app.el.pluginsBody, (node) => String(node.className || '').includes('plugin-update-checkbox'));
-  assert.equal(checkboxes.length, 1);
-  assert.equal(checkboxes[0].dataset.pluginId, 'new_plugin');
-  assert.equal(app.el.pluginUpdateSelectionBar.hidden, true);
+  assert.equal(findNodes(app.el.pluginsBody, (node) => String(node.className || '').includes('plugin-update-checkbox')).length, 0);
+});
+
+test('every bundled plugin has its place in the sidebar, other plugins follow by page', () => {
+  const app = createHarness();
+  const root = path.join(__dirname, '..', '..', '..', 'plugins');
+  const bundled = fs.readdirSync(root).filter((name) => fs.existsSync(path.join(root, name, 'plugin.json'))).map((name) => {
+    const manifest = JSON.parse(fs.readFileSync(path.join(root, name, 'plugin.json'), 'utf8'));
+    return { id: manifest.id, name: manifest.name, status: 'active', ui: manifest.control.register.ui, asset_base_path: '/x/' };
+  }).filter((plugin) => plugin.ui);
+  const other = (id, page) => ({ id, name: id, status: 'active', ui: { entry: 'index.html', page }, asset_base_path: '/x/' });
+  app.state.plugins.data = [other('second', 'b'), ...bundled, other('first', 'a')];
+  assert.deepEqual(Array.from(app.__pluginPagesForTest(), (page) => page.pluginID), [
+    'router_wizard', 'wan_core', 'pppoe_client', 'multiwan', 'lan_core', 'dns_core', 'firewall', 'vpn_core',
+    'qos', 'upnp', 'ddns', 'vtolocal', 'packet_observer', 'first', 'second'
+  ]);
+});
+
+test('reading the plugins notes when, also when it fails', async () => {
+  const app = createHarness();
+  app.noteListLoad = () => false;
+  for (const answer of [async () => ({ plugins: [] }), async () => { throw new Error('unauthorized'); }]) {
+    app.state.plugins.readAt = 0;
+    app.apiCall = answer;
+    await app.loadPlugins();
+    assert.ok(Date.now() - app.state.plugins.readAt < 5000, String(app.state.plugins.readAt));
+  }
+});
+
+test('PLUGIN.md lists exactly the style variables a plugin page gets', () => {
+  const app = createHarness();
+  app.__context.window.getComputedStyle = () => ({ getPropertyValue: () => 'x' });
+  app.__context.document.documentElement = {};
+  const given = Object.keys(app.__pluginHostThemeForTest().variables).sort();
+  assert.ok(given.length > 40, String(given.length));
+  for (const file of ['PLUGIN.md', 'PLUGIN.zh-CN.md']) {
+    const text = fs.readFileSync(path.join(__dirname, '..', '..', '..', 'docs', file), 'utf8');
+    const rows = text.split(/^#### /m).find((part) => part.split('\n')[0].includes('`--veer-*`')).split('\n').filter((line) => line.startsWith('| `'));
+    const listed = new Set(Array.from(rows.join('\n').matchAll(/`(--veer-[a-z0-9-]+)`/g), (match) => match[1]));
+    assert.deepEqual(Array.from(listed).sort(), given, file);
+  }
+});
+
+test('webui.d.ts has every member of the page bridge', () => {
+  const app = createHarness();
+  const script = extractVeerPluginHostScript(app.__decoratePluginHTMLForTest({ id: 'demo', ui: {} }, '<main></main>'));
+  const members = Array.from(new Set(Array.from(script.matchAll(/^\s*host\.([A-Za-z]\w*) = /gm), (match) => match[1])));
+  assert.ok(members.includes('patch') && members.length > 20, members.join(' '));
+  const types = fs.readFileSync(path.join(__dirname, '..', '..', '..', 'sdk', 'plugin', 'webui.d.ts'), 'utf8');
+  const bridge = types.slice(types.indexOf('interface VeerPluginHostBridge {'));
+  assert.deepEqual(members.filter((name) => !new RegExp('^    (readonly )?' + name + '\\??[(:<]', 'm').test(bridge)), []);
 });
 
 test('plugin page panel creates its refresh control without row state dependencies', () => {
@@ -756,8 +789,9 @@ test('plugin page panel creates its refresh control without row state dependenci
     entry: 'index.html'
   });
   const refresh = findNodes(panel, (node) => String(node.className || '').includes('btn-reload-plugin-page'));
-  assert.equal(refresh.length, 1);
-  assert.equal(refresh[0].dataset.pluginTab, 'plugin-observe');
+  // One in the header, one in the notice shown when the page's records could not be read.
+  assert.equal(refresh.length, 2);
+  assert.ok(refresh.every((node) => node.dataset.pluginTab === 'plugin-observe'));
 });
 
 test('plugin page ignores a duplicate load while its first request is pending', async () => {
@@ -805,42 +839,6 @@ test('plugin page ignores a duplicate load while its first request is pending', 
   assert.equal(panel.dataset.loaded, '1');
 });
 
-test('applyPluginUpdate posts the pending catalog and reports completion', async () => {
-  const app = createHarness();
-  const calls = [];
-  app.state.plugins.catalog = {
-    external_plugins_enabled: true,
-    directory: 'plugins',
-    runtime: { remote_install_enabled: true },
-    hot_reload: {
-      enabled: true,
-      update_available: true,
-      updates: [{ plugin_id: 'packet_observer', change: 'modified', applied_version: '1.0.0', detected_version: '1.1.0' }]
-    }
-  };
-  app.state.plugins.data = [{ id: 'packet_observer', name: 'Packet Observer', version: '1.0.0', status: 'active' }];
-  app.apiCall = async (method, path, body) => {
-    calls.push({ method, path, body });
-    return {
-      external_plugins_enabled: true,
-      directory: 'plugins',
-      runtime: { remote_install_enabled: true },
-      hot_reload: { enabled: true, update_available: false, last_reload_result: 'success' },
-      plugins: []
-    };
-  };
-
-  app.renderPluginsTable();
-  app.togglePluginUpdateSelection('packet_observer', true);
-  await app.applyPluginUpdate();
-
-  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ method: 'POST', path: '/api/plugins/reload', body: { plugin_ids: ['packet_observer'] } }]);
-  assert.equal(app.state.plugins.applyingUpdate, false);
-  assert.equal(app.state.plugins.catalog.hot_reload.update_available, false);
-  assert.equal(app.el.applyPluginUpdateBtn.hidden, true);
-  assert.deepEqual(app.__notifications, [{ type: 'success', message: 'Applied 1 plugin updates' }]);
-});
-
 test('togglePluginEnabled updates persisted plugin state and refreshes catalog', async () => {
   const app = createHarness();
   const calls = [];
@@ -869,7 +867,36 @@ test('togglePluginEnabled updates persisted plugin state and refreshes catalog',
   app.loadPlugins = async function loadPluginsForToggleTest() {
     calls.push({ method: 'LOAD_PLUGINS' });
   };
+  // Disabling asks first, and names what stops with it.
+  const questions = [];
+  let answer = false;
+  app.confirmAction = async function confirmAction(options) {
+    questions.push(options);
+    return answer;
+  };
+  const needs = (id, optional) => ({ id, version: '>=1.0.0', ...(optional ? { optional: true } : {}) });
+  app.state.plugins.data = [
+    { id: 'packet_observer', name: 'Packet Observer', enabled: true, status: 'active' },
+    { id: 'direct', name: 'Direct', enabled: true, status: 'active', dependencies: [needs('packet_observer')] },
+    { id: 'indirect', enabled: true, status: 'active', dependencies: [needs('direct')] },
+    { id: 'can_do_without', name: 'Optional', enabled: true, status: 'active', dependencies: [needs('packet_observer', true)] },
+    { id: 'off', name: 'Off', enabled: false, status: 'disabled', dependencies: [needs('packet_observer')] },
+    { id: 'broken', name: 'Broken', enabled: true, status: 'error', dependencies: [needs('packet_observer')] },
+    { id: 'other', name: 'Other', enabled: true, status: 'active' }
+  ];
 
+  await app.togglePluginEnabled('packet_observer', false);
+  assert.deepEqual(calls, []);
+  assert.equal(renderCount, 0);
+  assert.equal(questions.length, 1);
+  assert.equal(questions[0].title, 'Disable Packet Observer?');
+  assert.equal(questions[0].danger, true);
+  assert.match(questions[0].message, /stop with it: Direct, indirect$/);
+
+  await app.togglePluginEnabled('other', false);
+  assert.doesNotMatch(questions[1].message, /stop with it/);
+
+  answer = true;
   await app.togglePluginEnabled('packet_observer', false);
 
   assert.deepEqual(JSON.parse(JSON.stringify(calls[0])), {
@@ -1453,6 +1480,131 @@ test('plugin host delegates bounded confirmations to the visible parent modal', 
   );
 });
 
+test('a plugin confirmation waits for the answer, other requests give up after 30 seconds', async () => {
+  const app = createHarness();
+  app.state.plugins.data = [{
+    id: 'sample',
+    name: 'Sample',
+    asset_base_path: '/api/plugins/sample/assets/',
+    resources: [{ id: 'rows', methods: ['list'] }],
+    ui: { entry: 'index.html', resources: [{ resource: 'rows', methods: ['list'] }] }
+  }];
+  app.__context.fetch = pluginUIHTMLFetch();
+  let answer;
+  app.confirmAction = () => new Promise((resolve) => { answer = resolve; });
+  app.apiCall = () => new Promise(() => {});
+  await app.openPluginUI('sample');
+  const host = attachPluginHostChildFrame(app);
+
+  const confirmed = host.confirm({ message: 'Delete it?' });
+  const listed = host.data.list('rows');
+  await new Promise((resolve) => setImmediate(resolve));
+  app.__child.runTimers(3600 * 1000);
+  await assert.rejects(listed, (error) => error.status === 504);
+  answer(true);
+  assert.equal(await confirmed, true);
+});
+
+test('a plugin page is hidden while its panel tab is, and says so when that changes', async () => {
+  const app = createHarness();
+  app.state.plugins.data = [{ id: 'sample', name: 'Sample', asset_base_path: '/api/plugins/sample/assets/', ui: { entry: 'index.html' } }];
+  app.__context.fetch = pluginUIHTMLFetch();
+  await app.openPluginUI('sample');
+  attachPluginHostChildFrame(app);
+  const { document, browserTab } = app.__child;
+  const frame = app.el.pluginUIFrame;
+  let drawn = true;
+  frame.getClientRects = () => (drawn ? [{}] : []);
+  const seen = [];
+  document.addEventListener('visibilitychange', () => seen.push(document.visibilityState));
+
+  assert.equal(document.visibilityState, 'visible');
+  assert.equal(document.hidden, false);
+  app.syncPluginVisibility();
+  assert.deepEqual(seen, [], 'nothing changed');
+  drawn = false;
+  app.syncPluginVisibility();
+  app.syncPluginVisibility();
+  assert.deepEqual(seen, ['hidden']);
+  assert.equal(document.hidden, true);
+  // Back in the panel, but the browser shows another tab.
+  browserTab.hidden = true;
+  drawn = true;
+  app.syncPluginVisibility();
+  assert.deepEqual(seen, ['hidden']);
+  assert.equal(document.visibilityState, 'hidden');
+  browserTab.hidden = false;
+  assert.equal(document.visibilityState, 'visible');
+
+  // A page that finished loading after its tab was left learns it then.
+  drawn = false;
+  frame.onload();
+  assert.deepEqual(seen, ['hidden', 'hidden']);
+});
+
+test('what a plugin page reads by itself is a background request, what follows input or a change is not', async () => {
+  const app = createHarness();
+  app.state.lastActivityAt = 0;
+  app.state.plugins.data = [{
+    id: 'sample',
+    name: 'Sample',
+    asset_base_path: '/api/plugins/sample/assets/',
+    resources: [{ id: 'rows', methods: ['list', 'update'] }],
+    actions: [{ id: 'status', runtime_update: 'runtime_query' }, { id: 'apply', runtime_update: 'runtime_apply' }],
+    control: { files: [{ area: 'lists', ui: ['list'] }] },
+    ui: { entry: 'index.html', actions: ['status', 'apply'], resources: [{ resource: 'rows', methods: ['list', 'update'] }] }
+  }];
+  app.__context.fetch = pluginUIHTMLFetch();
+  const calls = [];
+  app.apiCall = async (method, url, body, options) => {
+    calls.push(method + ' ' + url.replace('/api/plugins/sample/', '') + (options && options.background ? ' background' : ''));
+    return {};
+  };
+  await app.openPluginUI('sample');
+  const host = attachPluginHostChildFrame(app);
+  const child = app.__child;
+  let now = 5000000;
+  vm.runInContext('Date', app.__context).now = () => now;
+  child.Date.now = () => now;
+  const ask = async (promise) => { await promise; return calls.pop(); };
+  const status = () => ask(host.action('status'));
+
+  assert.equal(await status(), 'POST actions/status', 'the page was just opened');
+  now += 11000;
+  assert.equal(await status(), 'POST actions/status background');
+  assert.equal(await ask(host.data.list('rows')), 'GET resources/rows background');
+  assert.equal(await ask(host.files.list('lists')), 'GET files/lists background');
+
+  // A key press covers the requests of the next seconds, and the first one
+  // after it whenever that comes. A panel toast between them is none.
+  child.fire('keydown');
+  assert.equal(await status(), 'POST actions/status');
+  now += 9000;
+  assert.equal(await status(), 'POST actions/status');
+  now += 2000;
+  assert.equal(await status(), 'POST actions/status background');
+  child.fire('wheel');
+  now += 60000;
+  await host.notify('Done');
+  assert.equal(await status(), 'POST actions/status');
+  assert.equal(await status(), 'POST actions/status background');
+  child.fire('input', false);
+  assert.equal(await status(), 'POST actions/status background', 'an event the page made itself is no input');
+
+  // A change is always activity, and so is what the page reads after it.
+  assert.equal(await ask(host.data.update('rows', 'a', {})), 'PUT resources/rows/a');
+  assert.equal(await status(), 'POST actions/status');
+  now += 11000;
+  assert.equal(await status(), 'POST actions/status background');
+  assert.equal(await ask(host.action('apply')), 'POST actions/apply');
+  now += 11000;
+  assert.equal(await status(), 'POST actions/status background');
+
+  // Input the panel saw itself: the answer to a dialog, a header button.
+  app.state.lastActivityAt = now;
+  assert.equal(await status(), 'POST actions/status');
+});
+
 test('host notifications require a visible registered frame and bounded plain text', async () => {
   const app = createHarness();
   app.state.plugins.data = [{ id: 'sample', name: 'Sample', asset_base_path: '/api/plugins/sample/assets/', ui: { entry: 'index.html' } }];
@@ -1621,10 +1773,9 @@ test('plugin table keeps routine plugin information in four stable columns', () 
   }
 
   assert.equal(widths.size, 4);
-  assert.equal(widths.get(1), 30);
-  assert.equal(widths.get(4), 32);
+  assert.equal(widths.get(1), 27);
+  assert.equal(widths.get(4), 28);
   assert.equal(Array.from(widths.values()).reduce((sum, width) => sum + width, 0), 100);
-  assert.match(source, /@media \(max-width: 720px\)[\s\S]*?#pluginsTable\s*\{\s*min-width:\s*760px/);
 });
 
 test('plugin host data.upsert only falls back to create on missing records', async () => {
@@ -1858,6 +2009,95 @@ test('plugin iframe RPC returns runtime error payload and rejects plugin id mism
   assert.equal(frameWindow.messages.length, 1);
 });
 
+test('a plugin page saves nothing until its records have been read', async () => {
+  const app = createHarness();
+  const frameWindow = { messages: [], postMessage(message) { this.messages.push(message); } };
+  const notice = { hidden: true };
+  const frame = app.el.pluginUIFrame;
+  frame.dataset.pluginFrame = '1';
+  frame.dataset.pluginId = 'packet_observer';
+  frame.contentWindow = frameWindow;
+  frame.closest = () => ({ querySelector: (selector) => selector === '.plugin-page-notice' ? notice : null });
+  app.state.plugins.data = [{
+    id: 'packet_observer',
+    ui: { resources: [{ resource: 'bindings', methods: ['list', 'get', 'create', 'update', 'delete'] }, { resource: 'notes', methods: ['create'] }], actions: ['apply', 'stats'] },
+    resources: [{ id: 'bindings', methods: ['list', 'get', 'create', 'update', 'delete'] }, { id: 'notes', methods: ['create'] }],
+    actions: [{ id: 'apply', runtime_update: 'runtime_apply' }, { id: 'stats', runtime_update: 'runtime_query' }]
+  }];
+  let answer;
+  const writes = [];
+  app.apiCall = async function apiCall(method, reqPath) {
+    if (method === 'GET') return answer();
+    if (!reqPath.endsWith('/stats')) writes.push(method + ' ' + reqPath);
+    return {};
+  };
+  const handler = app.__windowListeners.message[0];
+  let serial = 0;
+  const send = async (op, payload) => {
+    handler({ source: frameWindow, data: { type: 'veer-plugin-rpc', pluginId: 'packet_observer', id: 'rpc-' + (++serial), op, payload } });
+    await new Promise((resolve) => setImmediate(resolve));
+    return frameWindow.messages.at(-1);
+  };
+  const fail = (status) => () => { const error = new Error('restarting'); error.status = status; throw error; };
+  const update = { resource: 'bindings', key: 'alpha', data: {} };
+
+  // A network error has no status, a daemon that is starting answers 503.
+  for (const status of [0, 503]) {
+    answer = fail(status);
+    assert.equal((await send('data.list', { resource: 'bindings' })).ok, false);
+    assert.equal(notice.hidden, false);
+    for (const [op, payload] of [['data.update', update], ['data.create', update], ['data.delete', update], ['action', { action: 'apply' }]]) {
+      const refused = await send(op, payload);
+      assert.equal(refused.ok, false, op);
+      assert.equal(refused.error_payload.code, 'plugin_ui_not_loaded', op);
+    }
+  }
+  assert.deepEqual(writes, []);
+  // Reading, and a resource the page never asked for, are not held back.
+  assert.equal((await send('action', { action: 'stats' })).ok, true);
+  assert.equal((await send('data.create', { resource: 'notes', data: {} })).ok, true);
+
+  // "No such record" is an answer: there is nothing to overwrite.
+  answer = fail(404);
+  await send('data.get', { resource: 'bindings', key: 'alpha' });
+  assert.equal(notice.hidden, true);
+  assert.equal((await send('data.update', update)).ok, true);
+  assert.equal((await send('action', { action: 'apply' })).ok, true);
+
+  // A later refresh that fails leaves what was read in the form.
+  answer = fail(503);
+  await send('data.list', { resource: 'bindings' });
+  assert.equal(notice.hidden, true);
+  assert.equal((await send('data.update', update)).ok, true);
+  assert.equal(writes.length, 4);
+});
+
+test('a plugin page cannot save while its first read is under way', async () => {
+  const app = createHarness();
+  const frameWindow = { messages: [], postMessage(message) { this.messages.push(message); } };
+  app.el.pluginUIFrame.dataset.pluginFrame = '1';
+  app.el.pluginUIFrame.dataset.pluginId = 'packet_observer';
+  app.el.pluginUIFrame.contentWindow = frameWindow;
+  app.state.plugins.data = [{
+    id: 'packet_observer',
+    ui: { resources: [{ resource: 'bindings', methods: ['list', 'update'] }] },
+    resources: [{ id: 'bindings', methods: ['list', 'update'] }]
+  }];
+  let finish;
+  app.apiCall = (method) => method === 'GET' ? new Promise((resolve) => { finish = resolve; }) : Promise.resolve({});
+  const handler = app.__windowListeners.message[0];
+  const send = async (id, op, payload) => {
+    handler({ source: frameWindow, data: { type: 'veer-plugin-rpc', pluginId: 'packet_observer', id, op, payload } });
+    await new Promise((resolve) => setImmediate(resolve));
+    return frameWindow.messages.at(-1);
+  };
+  await send('1', 'data.list', { resource: 'bindings' });
+  assert.equal((await send('2', 'data.update', { resource: 'bindings', key: 'a', data: {} })).error_payload.code, 'plugin_ui_not_loaded');
+  finish({ records: [] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal((await send('3', 'data.update', { resource: 'bindings', key: 'a', data: {} })).ok, true);
+});
+
 test('plugin iframe RPC ignores foreign or malformed messages before API calls', async () => {
   const app = createHarness();
   const frameWindow = { messages: [], postMessage(message) { this.messages.push(message); } };
@@ -1954,9 +2194,7 @@ test('local plugin mode hides reload selection and keeps plugin controls', async
   app.renderPluginsTable();
   assert.equal(findNodes(app.el.pluginsBody, (node) => String(node.className || '').includes('plugin-update-checkbox')).length, 0);
   assert.equal(findNodes(app.el.pluginsBody, (node) => String(node.className || '').includes('btn-toggle-plugin')).length, 1);
-  assert.equal(app.el.pluginUpdateSelectionBar.hidden, true);
-  assert.equal(app.el.applyPluginUpdateBtn.hidden, true);
-  await app.applyPluginUpdate();
+  assert.equal(app.applyPluginUpdate, undefined);
   assert.deepEqual(calls, []);
 });
 
@@ -2145,8 +2383,9 @@ test('overview widgets show active plugin summaries as text and refresh on their
     }
   ];
   const calls = [];
-  app.apiCall = async (method, url) => {
+  app.apiCall = async (method, url, body, options) => {
     calls.push(method + ' ' + url);
+    assert.equal(options && options.background, true, 'the refresh of the widgets is no activity');
     if (url === '/api/plugins/steer/resources/status/summary') {
       return { key: 'summary', data: { items: [{ label: 'Online', value: '2/3', tone: 'ok' }, { label: '<b>WAN</b>', value: 5, tone: 'weird' }], note: 'all good' } };
     }

@@ -8,7 +8,7 @@ const source = fs.readFileSync(path.join(__dirname, 'ui', 'index.html'), 'utf8')
 const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'plugin.json'), 'utf8'));
 
 test('PPPoE page locks configuration while a session is active and shows traffic as stats', () => {
-  assert.match(source, /const action = active \? 'disconnect' : 'dial'/);
+  assert.match(source, /const action = active \|\| redialing \? 'disconnect' : 'dial'/);
   assert.match(source, /setConfigurationLocked\(active \|\| redialing \|\| pending\)/);
   assert.match(source, /stats\.push\(\.\.\.trafficStats\(data\)\)/);
   assert.doesNotMatch(source, /'traffic\.title'/);

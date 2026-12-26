@@ -221,7 +221,7 @@ impl Ctx<'_> {
         let interface = text(&p, "interface").to_string();
         let mut wg = self.owned_link(&p, None)?;
         // Recovery of a healthy server reads one link and runs nothing.
-        if !explicit && truthy(&old) && !flag(&old, "pending") {
+        if !explicit && truthy(&old) && !flag(&old, "pending") && self.applied(key)? {
             if let Some(cur) = &wg {
                 if eq(g(cur, "ifindex"), g(&old, "tunnel_ifindex")) && eq(g(cur, "mtu"), &p["mtu"]) && is_up(cur) {
                     return Ok(self.status_record(key)?.map(|r| r["data"].clone()).unwrap_or(Value::Null));
@@ -256,30 +256,31 @@ impl Ctx<'_> {
             let Some(cur) = wg.clone().filter(is_up) else {
                 return Err(fail("tun_not_ready", "WireGuard interface is not ready"));
             };
-            lease = json!({"active": true, "settings": p["settings"], "plan": p, "tunnel_ifindex": cur["ifindex"], "nft": js::is_true(&p["masquerade"])});
-            self.set_lease(key, &lease)?;
             let status = json!({"phase": "applied", "role": "server", "driver": "wireguard", "interface": interface, "listen_port": p["listen_port"],
                 "addresses": p["addresses"], "peers": js::array(&p["peers"]).len(), "masquerade": p["masquerade"]});
             self.set_status(key, &status, true)?;
+            // Last: whatever fails before it leaves a pending lease, and with
+            // it a retry.
+            lease = json!({"active": true, "settings": p["settings"], "plan": p, "tunnel_ifindex": cur["ifindex"], "nft": js::is_true(&p["masquerade"])});
+            self.set_lease(key, &lease)?;
             Ok(status)
         })();
         let result = match outcome {
             Ok(v) => Ok(v),
             Err(err) => {
-                let mut status = self.error_status(key, &p, &err, Value::Null)?;
-                status["role"] = json!("server");
-                self.set_status(key, &status, true)?;
+                self.note_failure_with(key, &p, &err, json!({"role": "server"}));
                 Err(err)
             }
         };
-        self.arm_repair()?;
+        self.arm_after_apply();
         result
     }
 
     pub(crate) fn repair_server(&mut self, key: &str, lease: &Value) -> Result<bool> {
         let p = g(lease, "plan").clone();
         let healthy = !flag(lease, "pending")
-            && matches!(self.owned_link(&p, Some(lease)), Ok(Some(cur)) if eq(g(&cur, "ifindex"), g(lease, "tunnel_ifindex")) && eq(g(&cur, "mtu"), &p["mtu"]) && is_up(&cur));
+            && matches!(self.owned_link(&p, Some(lease)), Ok(Some(cur)) if eq(g(&cur, "ifindex"), g(lease, "tunnel_ifindex")) && eq(g(&cur, "mtu"), &p["mtu"]) && is_up(&cur))
+            && self.applied(key)?;
         if healthy {
             return Ok(true);
         }

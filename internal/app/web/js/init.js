@@ -2,6 +2,8 @@
   const app = window.VeerApp;
   if (!app) return;
   const itemToggleTypes = new Set(['rule', 'site', 'range']);
+  // What asks a failed path again, whatever page is open: only an answer takes
+  // the failure back.
   const requestFailureLoaders = Object.freeze({
     '/api/interfaces': 'loadInterfaces',
     '/api/host-network': 'loadHostNetwork',
@@ -15,20 +17,27 @@
     '/api/managed-network-reservations': 'loadManagedNetworkReservations',
     '/api/egress-nats': 'loadEgressNATs',
     '/api/ipv6-assignments': 'loadIPv6Assignments',
+    '/api/devices': 'loadDeviceCount',
     '/api/plugins': 'loadPlugins',
     '/api/workers': 'loadWorkers',
     '/api/kernel/runtime': 'loadKernelRuntime',
-    '/api/kernel/memory': 'loadKernelRuntime',
+    '/api/kernel/memory': 'loadKernelMemory',
     '/api/rules/stats': 'loadRuleStats',
     '/api/sites/stats': 'loadSiteStats',
     '/api/ranges/stats': 'loadRangeStats',
     '/api/egress-nats/stats': 'loadEgressNATStats',
-    '/api/stats/current-conns': 'loadCurrentConns'
+    '/api/stats/current-conns': 'loadCurrentConns',
+    '/api/settings/system': 'loadSettings',
+    '/api/settings/certificate': 'loadSettings',
+    '/api/settings/backup': 'loadSettings',
+    '/api/settings/config': 'loadSettings',
+    '/api/settings/read-only-keys': 'loadSettings'
   });
   app.requestFailureLoaders = requestFailureLoaders;
   const requestFailureRetryDelayMS = 4000;
   const requestFailureRetryLimit = 3;
   const autoRefreshResumeCheckMS = 100;
+  const pluginRefreshMS = 60000;
 
   function rerenderByType(type) {
     if (type === 'rule') app.renderRulesTable();
@@ -62,9 +71,27 @@
     });
   }
 
+  // options.followers are fields whose content belongs to the interface chosen
+  // here. The value changes with every letter, and a letter too many must not
+  // cost them: while options.form is open, what they held is kept for each
+  // interface, and onSync gets it as its third argument when that one is back.
   function bindInterfacePicker(hiddenInput, pickerInput, options) {
     if (!hiddenInput || !pickerInput) return;
     const opts = options || {};
+    const followers = opts.followers || [];
+    let kept = new Map();
+    let keptFor = null;
+    const synced = function synced(result, previousValue) {
+      if (typeof opts.onSync !== 'function') return;
+      // Filling a form for another entry gives it a new state object.
+      const form = opts.form ? app.state.forms[opts.form] : null;
+      if (form !== keptFor) kept = new Map();
+      keptFor = form;
+      if (result.value === previousValue) return opts.onSync(result, previousValue, null);
+      const back = kept.get(result.value) || null;
+      kept.set(previousValue, followers.map((field) => field.value));
+      return opts.onSync(result, previousValue, back);
+    };
     const sync = function sync(commitLabel) {
       const previousValue = String(hiddenInput.value || '').trim();
       const result = app.syncInterfacePickerSelection(
@@ -72,7 +99,7 @@
         pickerInput,
         Object.assign({}, opts, { commitLabel: !!commitLabel })
       );
-      if (typeof opts.onSync === 'function') opts.onSync(result, previousValue);
+      synced(result, previousValue);
     };
 
     pickerInput.addEventListener('input', () => sync(false));
@@ -81,9 +108,25 @@
     pickerInput.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape' || !pickerInput.value) return;
       e.preventDefault();
+      const previousValue = String(hiddenInput.value || '').trim();
       pickerInput.value = '';
       hiddenInput.value = '';
-      if (typeof opts.onSync === 'function') opts.onSync({ value: '', item: null, items: [], text: '' });
+      synced({ value: '', item: null, items: [], text: '' }, previousValue);
+    });
+  }
+
+  // The interface an entry listens on, with the address next to it: another
+  // interface takes the address away, the old one brings it back.
+  function bindListenInterface(form, hiddenInput, pickerInput, addressSelect, onSync) {
+    bindInterfacePicker(hiddenInput, pickerInput, {
+      form,
+      followers: [addressSelect],
+      onSync(result, previousValue, kept) {
+        app.populateIPSelect(hiddenInput, addressSelect, addressSelect.value, { interfaceChanged: result.value !== previousValue });
+        // Also after an address of another interface was chosen in between.
+        if (!addressSelect.value && kept && kept[0]) app.populateIPSelect(hiddenInput, addressSelect, kept[0]);
+        if (onSync) onSync();
+      }
     });
   }
 
@@ -96,10 +139,12 @@
     '.modal.active'
   ]);
 
-  // While a person uses a field, list, menu, popover or dialog, the 5 s
-  // refresh neither starts nor applies a response that is under way
-  // (awaitAutoRefreshResume), so nothing closes or redraws under them.
+  // While a person uses a field, list, menu, popover or dialog, or holds a
+  // button down, the 5 s refresh neither starts nor applies a response that
+  // is under way (awaitAutoRefreshResume), so nothing closes or redraws
+  // under them.
   app.shouldPauseAutoRefresh = function shouldPauseAutoRefresh() {
+    if (typeof app.pointerPressed === 'function' && app.pointerPressed()) return true;
     if (app.patchbay && app.patchbay.activeDrawer()) return true;
     if (app.state.activeDropdown) return true;
     if (app.el.egressNATProtocolMenu && !app.el.egressNATProtocolMenu.hidden) return true;
@@ -138,13 +183,21 @@
   };
 
   function runWithPollRequestContext(context, callback) {
+    const previous = app.state.pollRequestContext || null;
     app.state.pollRequestContext = context;
     try {
       return callback();
     } finally {
-      if (app.state.pollRequestContext === context) app.state.pollRequestContext = null;
+      app.state.pollRequestContext = previous;
     }
   }
+
+  // The context is set only until a loader first waits. One that sends another
+  // request after an answer takes this before, and starts that request with it.
+  app.keepPollRequestContext = function keepPollRequestContext() {
+    const context = app.state.pollRequestContext || null;
+    return (callback) => runWithPollRequestContext(context, callback);
+  };
 
   app.retryFailedDataLoads = function retryFailedDataLoads(options) {
     const opts = options || {};
@@ -167,10 +220,24 @@
       return loaderNames.length >= limit;
     });
 
-    return Promise.all(loaderNames.map((loaderName) => Promise.resolve()
-      .then(() => app[loaderName]())
-      .catch((error) => console.error('retry failed data load:', error))));
+    // Each loader starts at once, while the context of the refresh is set.
+    return Promise.all(loaderNames.map(async (loaderName) => {
+      try {
+        await app[loaderName]();
+      } catch (error) {
+        console.error('retry failed data load:', error);
+      }
+    }));
   };
+
+  // Only the plugin pages read the plugins with every refresh. The others do
+  // so once a minute, for the sidebar: which pages there are, and whether a
+  // plugin failed.
+  function readPluginsWhenDue() {
+    const target = String(app.state.activeTab || '');
+    if (target === 'plugins' || target.startsWith('plugin-') || typeof app.loadPlugins !== 'function') return null;
+    return Date.now() - Number(app.state.plugins.readAt || 0) >= pluginRefreshMS ? app.loadPlugins() : null;
+  }
 
   app.runAutoRefresh = function runAutoRefresh() {
     if (document.hidden || app.shouldPauseAutoRefresh()) return null;
@@ -184,10 +251,10 @@
     app.state.pollRefreshCycle = context;
     let refresh;
     try {
-      refresh = Promise.resolve(runWithPollRequestContext(context, () => app.refreshDashboard({
+      refresh = Promise.all(runWithPollRequestContext(context, () => [app.refreshDashboard({
         activeTabOnly: true,
         activeTab: app.state.activeTab
-      })));
+      }), readPluginsWhenDue()]));
     } catch (e) {
       context.cancelled = true;
       if (app.state.pollRefreshCycle === context) app.state.pollRefreshCycle = null;
@@ -314,30 +381,14 @@
     });
   }
 
-  if (app.el.refreshWorkersBtn) {
-    app.el.refreshWorkersBtn.addEventListener('click', () => app.loadWorkers({ notify: true }));
-  }
-
-  if (app.el.refreshPluginsBtn) {
-    app.el.refreshPluginsBtn.addEventListener('click', () => app.loadPlugins({ notify: true }));
-  }
-
-  if (app.el.applyPluginUpdateBtn) {
-    app.el.applyPluginUpdateBtn.addEventListener('click', () => app.applyPluginUpdate());
-  }
-
   if (app.el.closePluginUIBtn) {
     app.el.closePluginUIBtn.addEventListener('click', () => {
       if (typeof app.closePluginUI === 'function') app.closePluginUI();
     });
   }
 
-  (app.el.refreshCurrentConnsBtns || []).forEach((button) => {
-    button.addEventListener('click', () => app.loadCurrentConns({ notify: true }));
-  });
-
-  if (app.el.emptyRefreshWorkersBtn) {
-    app.el.emptyRefreshWorkersBtn.addEventListener('click', () => app.loadWorkers({ notify: true }));
+  if (app.el.refreshCurrentConnsBtn) {
+    app.el.refreshCurrentConnsBtn.addEventListener('click', () => app.loadCurrentConns({ notify: true }));
   }
 
   if (app.el.emptyAddRuleBtn) {
@@ -375,11 +426,7 @@
     app.el.emptyAddIPv6AssignmentBtn.addEventListener('click', () => app.focusSection('ipv6-assignments', app.el.ipv6AssignmentFormTitle, app.el.ipv6ParentPicker || app.el.ipv6ParentInterface));
   }
 
-  bindInterfacePicker(app.el.inInterface, app.el.inInterfacePicker, {
-    onSync() {
-      app.populateIPSelect(app.el.inInterface, app.el.inIP, app.el.inIP.value);
-    }
-  });
+  bindListenInterface('rule', app.el.inInterface, app.el.inInterfacePicker, app.el.inIP);
   bindInterfacePicker(app.el.outInterface, app.el.outInterfacePicker, {
     onSync() {
       if (typeof app.refreshRuleSourceIPOptions === 'function') app.refreshRuleSourceIPOptions(app.el.ruleOutSourceIP.value);
@@ -387,17 +434,8 @@
       app.updateRuleTransparentWarning();
     }
   });
-  bindInterfacePicker(app.el.siteListenIface, app.el.siteListenIfacePicker, {
-    onSync() {
-      app.populateSiteListenIP(app.el.siteListenIface, app.el.siteListenIP, app.el.siteListenIP.value);
-      app.updateSiteTransparentWarning();
-    }
-  });
-  bindInterfacePicker(app.el.rangeInInterface, app.el.rangeInInterfacePicker, {
-    onSync() {
-      app.populateIPSelect(app.el.rangeInInterface, app.el.rangeInIP, app.el.rangeInIP.value);
-    }
-  });
+  bindListenInterface('site', app.el.siteListenIface, app.el.siteListenIfacePicker, app.el.siteListenIP, () => app.updateSiteTransparentWarning());
+  bindListenInterface('range', app.el.rangeInInterface, app.el.rangeInInterfacePicker, app.el.rangeInIP);
   bindInterfacePicker(app.el.rangeOutInterface, app.el.rangeOutInterfacePicker, {
     onSync() {
       if (typeof app.refreshRangeSourceIPOptions === 'function') app.refreshRangeSourceIPOptions(app.el.rangeOutSourceIP.value);
@@ -409,7 +447,14 @@
     getItems() {
       return typeof app.getManagedNetworkBridgeItems === 'function' ? app.getManagedNetworkBridgeItems() : [];
     },
-    preserveSelected: true,
+    // A bridge to create gets the name that is typed, also when it is part of
+    // the name it had.
+    get preserveSelected() {
+      return app.el.managedNetworkBridgeMode.value === 'existing';
+    },
+    get plainName() {
+      return app.el.managedNetworkBridgeMode.value !== 'existing';
+    },
     onSync(result, previousValue) {
       const existingMode = String(app.el.managedNetworkBridgeMode && app.el.managedNetworkBridgeMode.value || '').trim().toLowerCase() === 'existing';
       if (!existingMode) return;
@@ -432,9 +477,12 @@
       return typeof app.getManagedNetworkIPv6ParentItems === 'function' ? app.getManagedNetworkIPv6ParentItems() : [];
     },
     preserveSelected: true,
-    onSync() {
+    form: 'managedNetwork',
+    followers: [app.el.managedNetworkIPv6ParentPrefix],
+    onSync(result, previousValue, kept) {
+      if (previousValue === String((result && result.value) || '').trim()) return;
       if (typeof app.refreshManagedNetworkInterfaceSelectors === 'function') {
-        app.refreshManagedNetworkInterfaceSelectors({ preservePrefix: false });
+        app.refreshManagedNetworkInterfaceSelectors({ prefix: kept ? kept[0] : '' });
       }
     }
   });
@@ -443,11 +491,14 @@
       return typeof app.getEgressNATParentInterfaces === 'function' ? app.getEgressNATParentInterfaces() : (app.interfaces || []);
     },
     preserveSelected: true,
-    onSync(result, previousValue) {
+    form: 'egressNAT',
+    followers: [app.el.egressNATChildInterface, app.el.egressNATChildPicker, app.el.egressNATOutInterface],
+    onSync(result, previousValue, kept) {
       if (previousValue === String((result && result.value) || '').trim()) return;
-      app.el.egressNATChildInterface.value = '';
-      if (app.el.egressNATChildPicker) app.el.egressNATChildPicker.value = '';
-      app.populateEgressNATInterfaceSelectors();
+      app.el.egressNATChildInterface.value = kept ? kept[0] : '';
+      app.el.egressNATChildPicker.value = kept ? kept[1] : '';
+      if (kept) app.el.egressNATOutInterface.value = kept[2];
+      app.populateEgressNATInterfaceSelectors({ preserveOutSelection: !!(kept && kept[2]) });
     }
   });
   bindInterfacePicker(app.el.egressNATChildInterface, app.el.egressNATChildPicker, {
@@ -457,7 +508,8 @@
         : [];
     },
     preserveSelected: true,
-    onSync() {
+    onSync(result, previousValue) {
+      if (previousValue === String((result && result.value) || '').trim()) return;
       app.populateEgressNATInterfaceSelectors({ preserveOutSelection: true, autoSelectOut: false });
     }
   });
@@ -482,9 +534,12 @@
         : [];
     },
     preserveSelected: true,
-    onSync() {
+    form: 'ipv6Assignment',
+    followers: [app.el.ipv6ParentPrefix],
+    onSync(result, previousValue, kept) {
+      if (previousValue === String((result && result.value) || '').trim()) return;
       if (typeof app.refreshIPv6AssignmentInterfaceSelectors === 'function') {
-        app.refreshIPv6AssignmentInterfaceSelectors({ preservePrefix: false });
+        app.refreshIPv6AssignmentInterfaceSelectors({ prefix: kept ? kept[0] : '' });
       }
     }
   });
@@ -593,8 +648,9 @@
     }
 
     if (!app.isAuthenticated()) return;
-    app.runAutoRefresh();
+    // In this order: starting the timer stops the refresh that runs.
     app.startPolling();
+    app.runAutoRefresh();
   });
 
   document.addEventListener('change', (e) => {
@@ -607,6 +663,13 @@
     if (!ruleSelect) return;
     app.setRuleSelected(parseInt(ruleSelect.dataset.id, 10), ruleSelect.checked);
     app.renderRulesTable();
+  });
+
+  // A sortable header works from the keyboard as it does under the pointer.
+  document.addEventListener('keydown', (e) => {
+    if ((e.key !== 'Enter' && e.key !== ' ') || !e.target.matches('th.sortable')) return;
+    e.preventDefault();
+    e.target.click();
   });
 
   document.addEventListener('click', (e) => {
@@ -659,6 +722,7 @@
         else if (table === 'sites') app.renderSitesTable();
         else if (table === 'ranges') app.renderRangesTable();
         else if (table === 'managedNetworks') app.renderManagedNetworksTable();
+        else if (table === 'managedNetworkReservations') app.renderManagedNetworkReservationsTable();
         else if (table === 'egressNATs') app.renderEgressNATsTable();
         else if (table === 'ipv6Assignments') app.renderIPv6AssignmentsTable();
         else if (table === 'devices') app.renderDevicesTable();
@@ -938,6 +1002,7 @@
 
     let valid = true;
     if (!app.validateRequiredField(app.$('siteDomain'))) valid = false;
+    if (!app.validateRequiredField(app.el.siteListenIP)) valid = false;
     if (!app.validateIPField(app.$('siteBackendIP'))) valid = false;
     if (!app.validateOptionalPortField(app.$('siteBackendHTTP'), true)) valid = false;
     if (!app.validateOptionalPortField(app.$('siteBackendHTTPS'), true)) valid = false;

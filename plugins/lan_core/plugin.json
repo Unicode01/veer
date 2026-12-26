@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "lan_core",
   "name": "LAN Core",
-  "version": "1.6.3",
+  "version": "1.7.6",
   "kind": "control",
   "stability": "stable",
   "description": "Protocol-neutral LAN adapter with bridge, DHCPv4, inherited, manual or local (DNS Core) DNS distribution, Egress NAT, and routed WAN IPv6 delegated-prefix support.",
@@ -154,6 +154,24 @@
           "max_record_bytes": 16384
         },
         {
+          "id": "reservations",
+          "description": "DHCPv4 reservations of each LAN: the address every listed device always gets. Written by set_reservation and delete_reservation.",
+          "methods": [
+            "list",
+            "get"
+          ],
+          "control_methods": [
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete"
+          ],
+          "runtime_update": "manual",
+          "max_records": 32,
+          "max_record_bytes": 131072
+        },
+        {
           "id": "status",
           "description": "Last applied LAN bridge state and member port details.",
           "methods": [
@@ -223,7 +241,7 @@
           ],
           "runtime_update": "manual",
           "max_records": 32,
-          "max_record_bytes": 16384
+          "max_record_bytes": 131072
         }
       ],
       "actions": [
@@ -234,10 +252,28 @@
           "max_payload_bytes": 32768
         },
         {
+          "id": "check_network",
+          "description": "What applying a LAN profile comes to, without applying it: refused like apply_network, or the key the profile gets, the addresses that LAN loses and whether the profile is stored like this already.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 32768
+        },
+        {
           "id": "teardown",
           "description": "Detach plugin-managed member ports, delete an unprotected configured bridge, preserve protected vmbr* bridges and pre-existing bridge members, and mark the LAN adapter down.",
           "runtime_update": "runtime_apply",
           "max_payload_bytes": 8192
+        },
+        {
+          "id": "set_reservation",
+          "description": "Give a device, named by its MAC address, the same IPv4 address every time: lan_id, mac_address, ipv4_address and an optional remark. Only the LAN's DHCPv4 config changes.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 2048
+        },
+        {
+          "id": "delete_reservation",
+          "description": "Remove the reservation of a device: lan_id and mac_address. The device gets an address from the pool again.",
+          "runtime_update": "runtime_apply",
+          "max_payload_bytes": 2048
         },
         {
           "id": "traffic_stats",
@@ -255,16 +291,19 @@
       "services": [
         {
           "id": "lan.adapter",
-          "version": "1.0.0",
+          "version": "1.1.0",
           "description": "LAN bridge, addressing, DHCP and routed egress service.",
           "actions": [
             "apply_network",
+            "delete_reservation",
             "dns_local_status",
+            "set_reservation",
             "teardown",
             "traffic_stats"
           ],
           "resources": [
             "profiles",
+            "reservations",
             "status",
             "egress_nat_plans",
             "ipv6_assignment_plans",
@@ -290,7 +329,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "1cbe032a486fa43716355cd0c915a315d70edf4f8d5aeaa8e2ab8a812d8aaea6",
+        "sha256": "c773d6d7009ecce1c88ecc50b643af9a157595226034303c49704e594e66b73a",
         "page": "lan",
         "page_title": "LAN",
         "resources": [
@@ -300,6 +339,12 @@
               "list",
               "create",
               "update"
+            ]
+          },
+          {
+            "resource": "reservations",
+            "methods": [
+              "list"
             ]
           },
           {
@@ -329,7 +374,10 @@
         ],
         "actions": [
           "apply_network",
+          "check_network",
+          "delete_reservation",
           "dns_local_status",
+          "set_reservation",
           "teardown",
           "traffic_stats"
         ],

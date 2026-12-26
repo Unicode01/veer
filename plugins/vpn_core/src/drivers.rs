@@ -325,6 +325,13 @@ pub fn build(p: &Value, text: Option<&str>, controller: Controller) -> Result<Va
             // A native Mihomo YAML document: rewrite only Veer's blocks.
             let (_, hijack) = coreconf::mihomo_yaml(text, &[], &Map::new())?;
             let mut set = coreconf::mihomo_owned(p, &hijack, controller);
+            if let Some(listener) = coreconf::mihomo_tcp_listener(p) {
+                // A list of the document's own cannot be added to as text.
+                if coreconf::has_top_key(text, "listeners") {
+                    return Err(fail("kernel_tcp_listeners", "The configuration has listeners of its own"));
+                }
+                set.insert("listeners".into(), json!([listener]));
+            }
             if !text.lines().any(|l| l.starts_with("find-process-mode:")) {
                 set.insert("find-process-mode".into(), json!("off"));
             }
@@ -353,6 +360,11 @@ pub fn build(p: &Value, text: Option<&str>, controller: Controller) -> Result<Va
             for (k, v) in coreconf::mihomo_owned(p, &hijack, controller) {
                 map.insert(k, v);
             }
+            if let Some(listener) = coreconf::mihomo_tcp_listener(p) {
+                let mut listeners = vec![listener];
+                listeners.extend(js::array(map.get("listeners").unwrap_or(&Value::Null)));
+                map.insert("listeners".into(), json!(listeners));
+            }
         }
         "xray" => xray(p, &mut config, controller)?,
         _ => sing_box(p, &mut config, controller, service)?,
@@ -380,6 +392,9 @@ fn sing_box(p: &Value, config: &mut Value, controller: Controller, service: bool
         let tun_address_v6 = format!("fdfe:dcba:9876:{slot}::1/126");
         kept.insert(0, json!({"type": "tun", "tag": "veer-vpn", "interface_name": p["interface"], "address": [tun_address, tun_address_v6],
             "mtu": p["mtu"], "stack": "gvisor", "auto_route": false, "auto_redirect": false}));
+        if let Some(port) = g(p, "tcp_port").as_u64() {
+            kept.insert(1, json!({"type": "tproxy", "tag": coreconf::TCP_INBOUND, "listen": "127.0.0.1", "listen_port": port, "network": "tcp"}));
+        }
     }
     config["inbounds"] = Value::Array(kept);
     // An endpoint that is a system interface would add a second network

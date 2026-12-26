@@ -1,7 +1,12 @@
 //! `net.qdisc.list|replace|delete`: a plugin manages the root qdisc of an
-//! interface, of a whitelisted kind (only `cake` so far) with the options
+//! interface, of a whitelisted kind (`cake`, and `fq`, which holds a packet
+//! until the departure time a paced device limit gives it) with the options
 //! listed here, each checked against its range. Design:
 //! docs/plugins/qos/DESIGN.md section 2.
+//!
+//! On an interface with several transmit queues `fq` goes on each of them,
+//! under a root `mq`, so that they stay independent; such a root counts as
+//! the plugin's like any other.
 //!
 //! Ownership is a link-property lease ([`PLUGIN_OWNED_RESOURCE_TYPE_LINK_QDISC`],
 //! property `qdisc`, original `"default"`): a plugin takes over only a root
@@ -19,7 +24,7 @@ use anyhow::{anyhow, Result};
 use veer_gocompat::fmt::quote;
 use veer_gocompat::hostvalue::{self as hv, FunctionCall, Value};
 use veer_gocompat::json::GoValue;
-use veer_sys::netlink::qdisc::{self as tc, CakeOptions, CakeStats, QdiscStats};
+use veer_sys::netlink::qdisc::{self as tc, CakeOptions, CakeStats, FqOptions, QdiscStats};
 
 use crate::config::go_trim_space;
 use crate::plugin_control::{normalize_plugin_control_namespace, plugin_control_has_net_access};
@@ -34,7 +39,9 @@ use crate::plugin_control_runtime::{throwf, HostResult, PluginControlHost};
 mod tests;
 
 /// The qdisc kinds a plugin may set.
-pub const PLUGIN_CONTROL_NET_QDISC_KINDS: &[&str] = &["cake"];
+pub const PLUGIN_CONTROL_NET_QDISC_KINDS: &[&str] = &["cake", "fq"];
+/// The root of an interface whose transmit queues each have their own qdisc.
+const MQ: &str = "mq";
 /// The link property of a qdisc lease.
 pub const PLUGIN_CONTROL_NET_QDISC_PROPERTY: &str = "qdisc";
 /// The original value a qdisc lease records: the kernel's default root.
@@ -51,7 +58,9 @@ pub trait PluginControlNetQdiscAdmin: Send + Sync {
     /// The root qdisc of `interface`, or of every link when it is empty
     /// (sorted by name).
     fn qdisc_list(&self, interface: &str) -> Result<Vec<PluginControlNetQdiscInfo>>;
-    /// `tc qdisc replace dev <interface> root <kind> <options>`.
+    /// `tc qdisc replace dev <interface> root <kind> <options>`, with the
+    /// classifier of `veer_nat` put on the new root or taken off it. A
+    /// failure leaves the root as it was.
     fn qdisc_replace(&self, req: &PluginControlNetQdiscRequest) -> Result<()>;
     /// Deletes the root of `interface` if its handle is `handle`; false
     /// when it is not there (another handle, or the kernel's default).
@@ -68,9 +77,17 @@ pub struct PluginControlNetQdiscInfo {
     pub handle: u32,
     /// The options, for a cake.
     pub cake: Option<CakeOptions>,
+    /// The option `veer_nat`: the cake has the classifier that reads the
+    /// marks of the forwarding programs (crate::lan_sender_mark_linux).
+    pub veer_nat: bool,
     pub stats: Option<QdiscStats>,
     /// The cake xstats, for a cake.
     pub cake_stats: Option<CakeStats>,
+    /// The options, for an fq or an `mq` of them.
+    pub fq: Option<FqOptions>,
+    /// For an `mq`: the kind every one of its queues has, empty when they
+    /// differ.
+    pub leaf: String,
 }
 
 impl PluginControlNetQdiscInfo {
@@ -79,9 +96,10 @@ impl PluginControlNetQdiscInfo {
         self.handle & tc::TC_H_MAJ_MASK == 0
     }
 
-    /// A root a plugin may have set: not a default one, of a whitelisted kind.
+    /// A root a plugin may have set: not a default one, of a whitelisted
+    /// kind or the `mq` that an `fq` on several queues has.
     pub fn is_managed_kind(&self) -> bool {
-        !self.is_default() && plugin_control_net_qdisc_kind_allowed(&self.kind)
+        !self.is_default() && (plugin_control_net_qdisc_kind_allowed(&self.kind) || self.kind == MQ)
     }
 }
 
@@ -92,6 +110,61 @@ pub struct PluginControlNetQdiscRequest {
     pub interface: String,
     pub kind: String,
     pub cake: CakeOptions,
+    /// See [`PluginControlNetQdiscInfo::veer_nat`].
+    pub veer_nat: bool,
+    pub fq: FqOptions,
+}
+
+// ======== the fq options ========
+
+/// The most packets an fq may be told to hold.
+pub const FQ_MAX_LIMIT: i64 = 1_000_000;
+pub const FQ_MAX_ORPHAN_MASK: i64 = 0xff_ffff;
+
+/// The fq options a request may carry, in the order they are checked.
+pub const FQ_OPTION_NAMES: &[&str] = &["limit", "flow_limit", "orphan_mask"];
+
+/// The fq settings of a request's `options`, by the rules of
+/// [`parse_plugin_control_cake_options`].
+pub fn parse_plugin_control_fq_options(options: Option<&hv::Object>) -> Result<FqOptions> {
+    let mut o = FqOptions::default();
+    let given = given_options("fq", FQ_OPTION_NAMES, options)?;
+    for name in FQ_OPTION_NAMES {
+        let Some(value) = given.get(*name) else { continue };
+        match *name {
+            "limit" => o.limit = int_value(name, value, 1, FQ_MAX_LIMIT)? as u32,
+            "flow_limit" => o.flow_limit = int_value(name, value, 1, FQ_MAX_LIMIT)? as u32,
+            "orphan_mask" => o.orphan_mask = int_value(name, value, 0, FQ_MAX_ORPHAN_MASK)? as u32,
+            _ => unreachable!("every name of FQ_OPTION_NAMES has an arm"),
+        }
+    }
+    Ok(o)
+}
+
+/// The `options` of a list item, see [`plugin_control_cake_options_map`].
+pub fn plugin_control_fq_options_map(o: &FqOptions) -> GoValue {
+    GoValue::Object(BTreeMap::from([
+        ("limit".to_string(), GoValue::Int(o.limit as i64)),
+        ("flow_limit".to_string(), GoValue::Int(o.flow_limit as i64)),
+        ("orphan_mask".to_string(), GoValue::Int(o.orphan_mask as i64)),
+    ]))
+}
+
+/// The options that are set (not null) by name; a name that is not one of
+/// `names` is refused.
+fn given_options(kind: &str, names: &[&str], options: Option<&hv::Object>) -> Result<BTreeMap<String, Value>> {
+    let mut given: BTreeMap<String, Value> = BTreeMap::new();
+    let Some(options) = options else { return Ok(given) };
+    for key in options.keys() {
+        if !names.contains(&key.as_str()) {
+            return Err(anyhow!("unsupported {kind} option {}", quote(&key)));
+        }
+        let value = options.get(&key).unwrap_or(Value::Undefined);
+        if !value.is_undefined() && !value.is_null() {
+            given.insert(key, value);
+        }
+    }
+    Ok(given)
 }
 
 // ======== the cake options ========
@@ -131,6 +204,7 @@ pub const CAKE_OPTION_NAMES: &[&str] = &[
     "diffserv",
     "flow_mode",
     "nat",
+    "veer_nat",
     "ack_filter",
     "overhead",
     "mpu",
@@ -181,23 +255,22 @@ fn bool_value(name: &str, value: &Value) -> Result<bool> {
     }
 }
 
+/// A request's cake options: the kernel's, and the one Veer adds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PluginControlCakeOptions {
+    pub kernel: CakeOptions,
+    /// See [`PluginControlNetQdiscInfo::veer_nat`].
+    pub veer_nat: bool,
+}
+
 /// The cake settings of a request's `options` (None = none given): every
 /// option not given takes the value a cake added without options has, so
 /// a replace sets the whole state, not a merge. Unknown names, values of
 /// the wrong type and values out of range are refused by name.
-pub fn parse_plugin_control_cake_options(options: Option<&hv::Object>) -> Result<CakeOptions> {
+pub fn parse_plugin_control_cake_options(options: Option<&hv::Object>) -> Result<PluginControlCakeOptions> {
     let mut o = CakeOptions::default();
-    let Some(options) = options else { return Ok(o) };
-    let mut given: BTreeMap<String, Value> = BTreeMap::new();
-    for key in options.keys() {
-        if !CAKE_OPTION_NAMES.contains(&key.as_str()) {
-            return Err(anyhow!("unsupported cake option {}", quote(&key)));
-        }
-        let value = options.get(&key).unwrap_or(Value::Undefined);
-        if !value.is_undefined() && !value.is_null() {
-            given.insert(key, value);
-        }
-    }
+    let mut veer_nat = false;
+    let given = given_options("cake", CAKE_OPTION_NAMES, options)?;
     let mut overhead_given = false;
     let mut raw: Option<bool> = None;
     for name in CAKE_OPTION_NAMES {
@@ -208,6 +281,7 @@ pub fn parse_plugin_control_cake_options(options: Option<&hv::Object>) -> Result
             "diffserv" => o.diffserv_mode = enum_value(DIFFSERV_NAMES, name, value)?,
             "flow_mode" => o.flow_mode = enum_value(FLOW_MODE_NAMES, name, value)?,
             "nat" => o.nat = bool_value(name, value)?,
+            "veer_nat" => veer_nat = bool_value(name, value)?,
             "ack_filter" => o.ack_filter = enum_value(ACK_FILTER_NAMES, name, value)?,
             "overhead" => {
                 o.overhead = int_value(name, value, -64, 256)? as i32;
@@ -244,17 +318,18 @@ pub fn parse_plugin_control_cake_options(options: Option<&hv::Object>) -> Result
         Some(flag) => flag,
         None => !overhead_given,
     };
-    Ok(o)
+    Ok(PluginControlCakeOptions { kernel: o, veer_nat })
 }
 
 /// The `options` of a list item: every option, under its request name, so
 /// that the map given back to replace sets the same state.
-pub fn plugin_control_cake_options_map(o: &CakeOptions) -> GoValue {
+pub fn plugin_control_cake_options_map(o: &CakeOptions, veer_nat: bool) -> GoValue {
     let mut out: BTreeMap<String, GoValue> = BTreeMap::new();
     out.insert("bandwidth_bps".into(), GoValue::Uint(o.base_rate.saturating_mul(8)));
     out.insert("diffserv".into(), enum_name(DIFFSERV_NAMES, o.diffserv_mode));
     out.insert("flow_mode".into(), enum_name(FLOW_MODE_NAMES, o.flow_mode));
     out.insert("nat".into(), GoValue::Bool(o.nat));
+    out.insert("veer_nat".into(), GoValue::Bool(veer_nat));
     out.insert("ack_filter".into(), enum_name(ACK_FILTER_NAMES, o.ack_filter));
     out.insert("overhead".into(), GoValue::Int(o.overhead as i64));
     out.insert("mpu".into(), GoValue::Int(o.mpu as i64));
@@ -324,10 +399,14 @@ pub fn plugin_control_qdisc_info_map(info: &PluginControlNetQdiscInfo, owned: bo
     out.insert("kind".into(), GoValue::String(info.kind.clone()));
     out.insert("handle".into(), GoValue::String(tc::handle_string(info.handle)));
     out.insert("owned".into(), GoValue::Bool(owned));
-    if plugin_control_net_qdisc_kind_allowed(&info.kind) {
-        if let Some(cake) = &info.cake {
-            out.insert("options".into(), plugin_control_cake_options_map(cake));
-        }
+    if let Some(cake) = info.cake.as_ref().filter(|_| info.kind == "cake") {
+        out.insert("options".into(), plugin_control_cake_options_map(cake, info.veer_nat));
+    }
+    if let Some(fq) = info.fq.as_ref().filter(|_| info.kind == "fq" || info.leaf == "fq") {
+        out.insert("options".into(), plugin_control_fq_options_map(fq));
+    }
+    if !info.leaf.is_empty() {
+        out.insert("leaf".into(), GoValue::String(info.leaf.clone()));
     }
     if with_stats {
         let stats = info.stats.unwrap_or_default();
@@ -462,10 +541,19 @@ impl PluginControlHost {
             Value::Object(options) if options.class_name() == "Object" => Some(options),
             _ => throwf!("{API}: options must be an object"),
         };
-        let cake = match parse_plugin_control_cake_options(options.as_ref()) {
-            Ok(cake) => cake,
+        let parsed = if kind == "fq" {
+            parse_plugin_control_fq_options(options.as_ref()).map(|fq| (PluginControlCakeOptions::default(), fq))
+        } else {
+            parse_plugin_control_cake_options(options.as_ref()).map(|cake| (cake, FqOptions::default()))
+        };
+        let (PluginControlCakeOptions { kernel: cake, veer_nat }, fq) = match parsed {
+            Ok(parsed) => parsed,
             Err(err) => return Err(api_error(API, &err)),
         };
+        // A packet loses its mark on the way into another namespace.
+        if veer_nat && normalize_plugin_control_namespace(&namespace) != "host" {
+            throwf!("{API}: option veer_nat works only in the host namespace, where Veer forwards");
+        }
         let admin = self.net_admin_in_namespace_or_throw(&namespace, API)?;
         require_net_access(self, "qdisc.write", &interface, API)?;
         let qdisc = qdisc_admin(admin.as_ref(), API)?;
@@ -512,7 +600,7 @@ impl PluginControlHost {
                 Err(err) => return Err(api_error(API, &err)),
             }
         };
-        let req = PluginControlNetQdiscRequest { namespace: namespace.clone(), interface: interface.clone(), kind, cake };
+        let req = PluginControlNetQdiscRequest { namespace: namespace.clone(), interface: interface.clone(), kind, cake, veer_nat, fq };
         if let Err(err) = qdisc.qdisc_replace(&req) {
             // One qdisc change is atomic in the kernel: nothing to undo but
             // the lease this call took.
@@ -597,13 +685,17 @@ pub fn restore_plugin_control_net_qdisc(admin: &dyn PluginControlNetAdmin, inter
 #[cfg(target_os = "linux")]
 mod linux {
     use anyhow::{anyhow, Result};
-    use veer_sys::netlink::{self, qdisc as tc, Link};
+    use veer_sys::netlink::{self, qdisc as tc, qdisc::FqOptions, Link};
 
     use super::{PluginControlNetQdiscAdmin, PluginControlNetQdiscInfo, PluginControlNetQdiscRequest};
     use crate::config::go_trim_space;
+    use crate::lan_sender_mark_linux::{lan_sender_classifier_attached, set_lan_sender_classifier};
     use crate::plugin_control_net_linux::{plugin_control_net_link_by_name, plugin_control_net_retry_dump, LinuxPluginControlNetAdmin};
 
-    fn info_of(link: &Link, root: Option<&tc::Qdisc>) -> PluginControlNetQdiscInfo {
+    /// A link's item from a dump of every qdisc. A root cake takes one more
+    /// request, for its classifiers.
+    fn info_of(link: &Link, qdiscs: &[tc::Qdisc]) -> PluginControlNetQdiscInfo {
+        let root = root_of(qdiscs, link.attrs.index);
         let mut info = PluginControlNetQdiscInfo { interface: link.attrs.name.clone(), if_index: link.attrs.index as i64, ..Default::default() };
         let Some(root) = root else {
             // A link the dump shows no root for has the builtin noop.
@@ -618,8 +710,58 @@ mod linux {
             if !root.app_stats.is_empty() {
                 info.cake_stats = tc::decode_cake_stats(&root.app_stats).ok();
             }
+            info.veer_nat = !root.is_default() && lan_sender_classifier_attached(link.attrs.index, root.handle);
+        }
+        if root.kind == "fq" {
+            info.fq = tc::decode_fq_options(&root.options).ok();
+        }
+        if root.kind == "mq" {
+            let queues: Vec<&tc::Qdisc> = queues_of(qdiscs, root).collect();
+            if let Some(first) = queues.first().filter(|first| queues.iter().all(|queue| queue.kind == first.kind)) {
+                info.leaf = first.kind.clone();
+                if first.kind == "fq" {
+                    // Options that differ between the queues are not the
+                    // ones anybody asked for.
+                    let options: Vec<Option<FqOptions>> = queues.iter().map(|queue| tc::decode_fq_options(&queue.options).ok()).collect();
+                    info.fq = options[0].filter(|_| options.iter().all(|other| *other == options[0]));
+                }
+            }
         }
         info
+    }
+
+    /// The qdiscs of an `mq` root's queues.
+    fn queues_of<'a>(qdiscs: &'a [tc::Qdisc], root: &'a tc::Qdisc) -> impl Iterator<Item = &'a tc::Qdisc> {
+        let major = root.handle & tc::TC_H_MAJ_MASK;
+        qdiscs.iter().filter(move |q| q.ifindex == root.ifindex && q.parent != tc::TC_H_ROOT && q.parent & tc::TC_H_MAJ_MASK == major && q.parent & tc::TC_H_MIN_MASK != 0)
+    }
+
+    /// `fq` as the root, or on every transmit queue in use under an `mq`
+    /// root. The first failure takes an `mq` away that this call put there.
+    /// `current` is the kind of the root somebody set. An `fq` changes in
+    /// place, also on a link made for more queues than it uses (a veth): by
+    /// way of `mq` it would lose the packets it holds.
+    fn replace_fq(link: &Link, current: &str, options: &FqOptions) -> Result<()> {
+        let index = link.attrs.index;
+        let attr = || Some(tc::fq_options_attr(options));
+        if link.attrs.num_tx_queues < 2 || current == "fq" {
+            return netlink::qdisc_replace_root(index, "fq", attr());
+        }
+        // The kernel shows a qdisc for each queue in use, however many the
+        // link was made for.
+        netlink::qdisc_replace_root(index, "mq", None)?;
+        let qdiscs = plugin_control_net_retry_dump(netlink::qdisc_list)?;
+        let root = root_of(&qdiscs, index).filter(|q| q.kind == "mq" && !q.is_default()).ok_or_else(|| anyhow!("the mq root is gone"))?;
+        let queues: Vec<u32> = queues_of(&qdiscs, root).map(|q| q.parent).collect();
+        let set = if queues.len() < 2 {
+            netlink::qdisc_replace_root(index, "fq", attr())
+        } else {
+            queues.iter().try_for_each(|parent| netlink::qdisc_replace_at(index, *parent, "fq", attr()))
+        };
+        if set.is_err() && current != "mq" {
+            let _ = netlink::qdisc_delete_root(index, root.handle);
+        }
+        set
     }
 
     fn root_of(qdiscs: &[tc::Qdisc], ifindex: i32) -> Option<&tc::Qdisc> {
@@ -640,24 +782,47 @@ mod linux {
             };
             links.sort_by(|a, b| a.attrs.name.cmp(&b.attrs.name));
             let qdiscs = plugin_control_net_retry_dump(netlink::qdisc_list)?;
-            Ok(links.iter().map(|link| info_of(link, root_of(&qdiscs, link.attrs.index))).collect())
+            Ok(links.iter().map(|link| info_of(link, &qdiscs)).collect())
         }
 
         fn qdisc_replace(&self, req: &PluginControlNetQdiscRequest) -> Result<()> {
-            if req.kind != "cake" {
+            if !matches!(req.kind.as_str(), "cake" | "fq") {
                 return Err(anyhow!("unsupported qdisc kind {}", veer_gocompat::fmt::quote(&req.kind)));
             }
             let link = plugin_control_net_link_by_name(go_trim_space(&req.interface))?;
+            let index = link.attrs.index;
             let qdiscs = plugin_control_net_retry_dump(netlink::qdisc_list)?;
+            if req.kind == "fq" {
+                let current = root_of(&qdiscs, index).filter(|q| !q.is_default()).map_or("", |q| q.kind.as_str());
+                return replace_fq(&link, current, &req.fq).map_err(|err| {
+                    if netlink::errno_is(&err, errno(rustix::io::Errno::NOENT)) {
+                        anyhow!("the kernel has no fq qdisc (module sch_fq is not available)")
+                    } else {
+                        err
+                    }
+                });
+            }
+            let current = root_of(&qdiscs, index)
+                .filter(|q| q.kind == "cake" && !q.is_default())
+                .and_then(|q| tc::decode_cake_options(&q.options).ok());
             // A cake with nat on changed in place needs nat turned off; NAT
             // is sent only then or when wanted (see cake_options_attr).
-            let current_nat = root_of(&qdiscs, link.attrs.index)
-                .filter(|q| q.kind == "cake" && q.handle & tc::TC_H_MAJ_MASK != 0)
-                .and_then(|q| tc::decode_cake_options(&q.options).ok())
-                .is_some_and(|o| o.nat);
-            let options = tc::cake_options_attr(&req.cake, current_nat);
-            match netlink::qdisc_replace_root(link.attrs.index, "cake", Some(options)) {
-                Ok(()) => Ok(()),
+            let options = tc::cake_options_attr(&req.cake, current.is_some_and(|o| o.nat));
+            match netlink::qdisc_replace_root(index, "cake", Some(options)) {
+                Ok(()) => {
+                    let handle = netlink::qdisc_root(index)?.filter(|q| q.kind == "cake").map(|q| q.handle).unwrap_or_default();
+                    let Err(err) = set_lan_sender_classifier(index, handle, req.veer_nat) else { return Ok(()) };
+                    // Back to what was there: one change or none.
+                    let undone = match &current {
+                        Some(before) => netlink::qdisc_replace_root(index, "cake", Some(tc::cake_options_attr(before, req.cake.nat))),
+                        None => netlink::qdisc_delete_root(index, handle),
+                    };
+                    let err = err.context("cake veer_nat");
+                    Err(match undone {
+                        Ok(()) => err,
+                        Err(undo) => err.context(format!("the qdisc could not be put back ({undo:#})")),
+                    })
+                }
                 Err(err) if netlink::errno_is(&err, errno(rustix::io::Errno::NOENT)) => {
                     Err(anyhow!("the kernel has no cake qdisc (module sch_cake is not available)"))
                 }

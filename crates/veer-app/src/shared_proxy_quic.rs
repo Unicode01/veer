@@ -5,12 +5,12 @@
 //! the address and interface the client reached). Sessions are found by
 //! the long header's destination CID, a short header's CID of 1..20 bytes,
 //! or as the endpoint's only session; up to 16 CIDs are learned from the
-//! backend's source CIDs. Idle sessions end after 120 s, unfinished
-//! handshakes after 15 s.
+//! backend's source CIDs. Idle sessions end after 120 s, ones without an
+//! answer after 30 s, unfinished handshakes after 15 s.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,7 +23,7 @@ use veer_sys::socketio::ReplySocketInfo;
 use crate::gocontext::Ctx;
 use crate::gosync::Mutex;
 use crate::ip_family::udp_listen_network_for_ip;
-use crate::listener_set::{UDP_CLEANUP_INTERVAL, UDP_NAT_IDLE_TIMEOUT, UDP_PACKET_BUFFER_SIZE, USERSPACE_UDP_NAT_BUDGET};
+use crate::listener_set::{next_udp_session_id, UDP_CLEANUP_INTERVAL, UDP_NAT_IDLE_TIMEOUT, UDP_NAT_UNANSWERED_TIMEOUT, UDP_PACKET_BUFFER_SIZE, USERSPACE_UDP_SESSIONS};
 use crate::runtime_support::{
     configure_udp_conn_buffers, control_bind_to_device, dial_outbound_udp, enable_udp_reply_packet_info, read_udp_with_reply_info, udp_reply_key,
     udp_reply_packet_info_buffer_size, write_udp_with_reply_info, UdpReplyInfo,
@@ -42,6 +42,9 @@ pub const SHARED_QUIC_MAX_PENDING_DATAGRAMS: usize = 64;
 pub const SHARED_QUIC_MAX_PENDING_BYTES: usize = 128 * 1024;
 pub const SHARED_QUIC_TOTAL_PENDING_BYTES: usize = 8 * 1024 * 1024;
 pub const SHARED_QUIC_MAX_SESSION_CIDS: usize = 16;
+/// A client pads every datagram with an Initial to this size at least, and
+/// a server drops smaller ones (RFC 9000, 14.1).
+pub const SHARED_QUIC_MIN_INITIAL_DATAGRAM: usize = 1200;
 
 /// Go `sharedQUICAlias`: endpoint, CID length and CID bytes; empty when
 /// the endpoint or CID is missing or the CID is too long.
@@ -83,6 +86,7 @@ pub fn listen_shared_proxy_quic(iface: &str, addr: &str) -> Result<UdpListener> 
 
 /// Go `sharedQUICPending`.
 struct Pending {
+    id: u64,
     aliases: HashSet<Vec<u8>>,
     crypto: SharedQuicCryptoAccumulator,
     datagrams: Vec<Vec<u8>>,
@@ -107,6 +111,10 @@ struct SessionState {
     session: Arc<SharedQuicSession>,
     aliases: HashSet<Vec<u8>>,
     last_activity: Instant,
+    /// The backend has answered.
+    answered: bool,
+    /// The client has spoken again after an answer.
+    confirmed: bool,
 }
 
 /// The fields Go's `relay.mu` guarded.
@@ -118,12 +126,6 @@ struct RelayState {
     sessions: HashMap<u64, SessionState>,
     sessions_by_alias: HashMap<Vec<u8>, u64>,
     sessions_by_endpoint: HashMap<String, BTreeSet<u64>>,
-}
-
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
-fn next_id() -> u64 {
-    NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Go `sharedQUICRelay`.
@@ -205,6 +207,9 @@ impl SharedQuicRelay {
         if header.typ != SharedQuicPacketType::Initial || (header.version != SHARED_QUIC_VERSION1 && header.version != SHARED_QUIC_VERSION2) {
             return;
         }
+        if packet.len() < SHARED_QUIC_MIN_INITIAL_DATAGRAM {
+            return;
+        }
         let alias_candidates = shared_quic_aliases(endpoint_key, &[&header.dcid]);
         let (domain, datagrams, aliases) = {
             let mut state = self.state.lock();
@@ -216,56 +221,30 @@ impl SharedQuicRelay {
                 }
                 pending_id = Some(candidate);
             }
-            let pending_id = match pending_id {
-                Some(id) => id,
-                None => {
-                    if state.pending.len() >= SHARED_QUIC_MAX_PENDING_HANDSHAKES {
-                        return;
-                    }
-                    let id = next_id();
-                    state.pending.insert(id, Pending { aliases: HashSet::new(), crypto: new_shared_quic_crypto_accumulator(), datagrams: Vec::new(), buffered: 0, last_activity: now });
-                    id
-                }
-            };
-            for alias in &alias_candidates {
-                if state.pending_by_alias.get(alias).is_some_and(|existing| *existing != pending_id) {
-                    return;
-                }
-                state.pending.get_mut(&pending_id).expect("pending").aliases.insert(alias.clone());
-                state.pending_by_alias.insert(alias.clone(), pending_id);
-            }
-            let total_pending = state.pending_bytes;
-            let pending = state.pending.get_mut(&pending_id).expect("pending");
-            if pending.datagrams.len() >= SHARED_QUIC_MAX_PENDING_DATAGRAMS
-                || pending.buffered + packet.len() > SHARED_QUIC_MAX_PENDING_BYTES
-                || total_pending + packet.len() > SHARED_QUIC_TOTAL_PENDING_BYTES
-            {
-                remove_pending_locked(&mut state, pending_id);
+            // Most ClientHellos come in one datagram and need no waiting place.
+            let mut waiting = pending_id.and_then(|id| take_pending_locked(&mut state, id)).unwrap_or_else(|| Pending {
+                id: next_udp_session_id(),
+                aliases: HashSet::new(),
+                crypto: new_shared_quic_crypto_accumulator(),
+                datagrams: Vec::new(),
+                buffered: 0,
+                last_activity: now,
+            });
+            if waiting.datagrams.len() >= SHARED_QUIC_MAX_PENDING_DATAGRAMS || waiting.buffered + packet.len() > SHARED_QUIC_MAX_PENDING_BYTES {
                 return;
             }
-            pending.buffered += packet.len();
-            pending.last_activity = now;
-            let fed = pending.crypto.feed(&packet);
-            pending.datagrams.push(packet);
-            let len = pending.datagrams.last().map(Vec::len).unwrap_or(0);
-            state.pending_bytes += len;
-            let (domain, complete) = match fed {
-                Ok(result) => result,
-                Err(_) => {
-                    remove_pending_locked(&mut state, pending_id);
-                    return;
-                }
-            };
+            let Ok((domain, complete)) = waiting.crypto.feed(&packet) else { return };
+            waiting.last_activity = now;
+            waiting.buffered += packet.len();
+            waiting.datagrams.push(packet);
+            waiting.aliases.extend(alias_candidates);
             if !complete {
+                insert_pending_locked(&mut state, waiting);
                 return;
             }
             let domain = String::from_utf8_lossy(&domain);
             let domain = veer_gocompat::strings::to_lower(crate::config::go_trim_space(&domain).strip_suffix('.').unwrap_or(crate::config::go_trim_space(&domain)));
-            let pending = state.pending.get_mut(&pending_id).expect("pending");
-            let datagrams = std::mem::take(&mut pending.datagrams);
-            let aliases: Vec<Vec<u8>> = pending.aliases.iter().cloned().collect();
-            remove_pending_locked(&mut state, pending_id);
-            (domain, datagrams, aliases)
+            (domain, waiting.datagrams, waiting.aliases.into_iter().collect::<Vec<_>>())
         };
 
         let Some(route) = self.proxy.quic_route(&domain) else { return };
@@ -276,7 +255,7 @@ impl SharedQuicRelay {
                 return;
             }
         };
-        if !USERSPACE_UDP_NAT_BUDGET.try_acquire() {
+        if !USERSPACE_UDP_SESSIONS.try_acquire() {
             return;
         }
         let dialed = if route.transparent {
@@ -291,13 +270,13 @@ impl SharedQuicRelay {
         let conn = match dialed.and_then(|s| UdpSocket::from_std(s).map_err(anyhow::Error::from)) {
             Ok(conn) => Arc::new(conn),
             Err(err) => {
-                USERSPACE_UDP_NAT_BUDGET.release();
+                USERSPACE_UDP_SESSIONS.release();
                 log::printf!("shared proxy QUIC dial {domain} -> {}: {err:#}", route.backend);
                 return;
             }
         };
         let session = Arc::new(SharedQuicSession {
-            id: next_id(),
+            id: next_udp_session_id(),
             endpoint_key: endpoint_key.to_string(),
             client,
             reply,
@@ -311,15 +290,21 @@ impl SharedQuicRelay {
             let mut state = self.state.lock();
             if aliases.iter().any(|alias| state.sessions_by_alias.contains_key(alias)) {
                 drop(state);
-                USERSPACE_UDP_NAT_BUDGET.release();
+                USERSPACE_UDP_SESSIONS.release();
                 return;
             }
             for alias in &aliases {
                 state.sessions_by_alias.insert(alias.clone(), session.id);
             }
-            state.sessions.insert(session.id, SessionState { session: session.clone(), aliases: aliases.into_iter().collect(), last_activity: now });
+            state.sessions.insert(session.id, SessionState { session: session.clone(), aliases: aliases.into_iter().collect(), last_activity: now, answered: false, confirmed: false });
             state.sessions_by_endpoint.entry(session.endpoint_key.clone()).or_default().insert(session.id);
         }
+        let (relay, id) = (Arc::downgrade(self), session.id);
+        USERSPACE_UDP_SESSIONS.opened(id, move || {
+            if let Some(relay) = relay.upgrade() {
+                relay.remove_session(id);
+            }
+        });
         if let Some(stats) = &session.stats {
             stats.total_conns.fetch_add(1, Ordering::Relaxed);
             stats.active_conns.fetch_add(1, Ordering::Relaxed);
@@ -373,6 +358,10 @@ impl SharedQuicRelay {
             let mut state = self.state.lock();
             let Some(entry) = state.sessions.get_mut(&session.id) else { return false };
             entry.last_activity = now;
+            if entry.answered && !entry.confirmed {
+                entry.confirmed = true;
+                USERSPACE_UDP_SESSIONS.settled(session.id);
+            }
         }
         if session.conn.send(packet).await.is_err() {
             self.remove_session(session.id);
@@ -412,6 +401,7 @@ impl SharedQuicRelay {
                 let mut state = self.state.lock();
                 let Some(entry) = state.sessions.get_mut(&session.id) else { return };
                 entry.last_activity = Instant::now();
+                entry.answered = true;
             }
             if let Some(stats) = &session.stats {
                 stats.bytes_out.fetch_add(n as i64, Ordering::Relaxed);
@@ -457,9 +447,10 @@ impl SharedQuicRelay {
             let mut state = self.state.lock();
             let expired: Vec<u64> = state.pending.iter().filter(|(_, p)| now.saturating_duration_since(p.last_activity) > SHARED_QUIC_HANDSHAKE_TIMEOUT).map(|(id, _)| *id).collect();
             for id in expired {
-                remove_pending_locked(&mut state, id);
+                take_pending_locked(&mut state, id);
             }
-            state.sessions.iter().filter(|(_, s)| now.saturating_duration_since(s.last_activity) > UDP_NAT_IDLE_TIMEOUT).map(|(id, _)| *id).collect()
+            let limit = |s: &SessionState| if s.answered { UDP_NAT_IDLE_TIMEOUT } else { UDP_NAT_UNANSWERED_TIMEOUT };
+            state.sessions.iter().filter(|(_, s)| now.saturating_duration_since(s.last_activity) > limit(s)).map(|(id, _)| *id).collect()
         };
         for id in stale {
             self.remove_session(id);
@@ -487,7 +478,8 @@ impl SharedQuicRelay {
         if let Some(stats) = &session.stats {
             stats.active_conns.fetch_sub(1, Ordering::Relaxed);
         }
-        USERSPACE_UDP_NAT_BUDGET.release();
+        USERSPACE_UDP_SESSIONS.settled(id);
+        USERSPACE_UDP_SESSIONS.release();
         session.closed.cancel();
     }
 
@@ -497,7 +489,7 @@ impl SharedQuicRelay {
             let mut state = self.state.lock();
             let pending: Vec<u64> = state.pending.keys().copied().collect();
             for id in pending {
-                remove_pending_locked(&mut state, id);
+                take_pending_locked(&mut state, id);
             }
             state.sessions.keys().copied().collect()
         };
@@ -510,7 +502,7 @@ impl SharedQuicRelay {
     pub fn insert_session_for_test(&self, session: Arc<SharedQuicSession>) {
         let mut state = self.state.lock();
         state.sessions_by_endpoint.entry(session.endpoint_key.clone()).or_default().insert(session.id);
-        state.sessions.insert(session.id, SessionState { session, aliases: HashSet::new(), last_activity: Instant::now() });
+        state.sessions.insert(session.id, SessionState { session, aliases: HashSet::new(), last_activity: Instant::now(), answered: false, confirmed: false });
     }
 }
 
@@ -518,7 +510,7 @@ impl SharedQuicSession {
     /// A session (tests).
     pub fn new_for_test(endpoint_key: &str, conn: Arc<UdpSocket>) -> SharedQuicSession {
         SharedQuicSession {
-            id: next_id(),
+            id: next_udp_session_id(),
             endpoint_key: endpoint_key.to_string(),
             client: "127.0.0.1:1".parse().expect("literal"),
             reply: UdpReplyInfo::default(),
@@ -532,14 +524,29 @@ impl SharedQuicSession {
 }
 
 /// Go `removePendingLocked`.
-fn remove_pending_locked(state: &mut RelayState, id: u64) {
-    let Some(pending) = state.pending.remove(&id) else { return };
+fn take_pending_locked(state: &mut RelayState, id: u64) -> Option<Pending> {
+    let pending = state.pending.remove(&id)?;
     for alias in &pending.aliases {
         if state.pending_by_alias.get(alias) == Some(&id) {
             state.pending_by_alias.remove(alias);
         }
     }
     state.pending_bytes = state.pending_bytes.saturating_sub(pending.buffered);
+    Some(pending)
+}
+
+/// The oldest make room: a handshake is over within a round trip, and who
+/// sends no more than the start of one does not lock the others out.
+fn insert_pending_locked(state: &mut RelayState, pending: Pending) {
+    while state.pending.len() >= SHARED_QUIC_MAX_PENDING_HANDSHAKES || state.pending_bytes + pending.buffered > SHARED_QUIC_TOTAL_PENDING_BYTES {
+        let Some(oldest) = state.pending.keys().min().copied() else { break };
+        take_pending_locked(state, oldest);
+    }
+    for alias in &pending.aliases {
+        state.pending_by_alias.insert(alias.clone(), pending.id);
+    }
+    state.pending_bytes += pending.buffered;
+    state.pending.insert(pending.id, pending);
 }
 
 #[cfg(test)]

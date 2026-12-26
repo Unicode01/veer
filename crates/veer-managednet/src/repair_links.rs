@@ -13,15 +13,29 @@ use veer_sys::netlink::{link::IFF_UP, Link};
 
 use crate::gostd::{filepath, path_error};
 use crate::helpers::sort_and_dedupe_strings;
-use crate::pve::{parse_pve_guest_nics, sort_pve_guest_nics};
-use crate::repair::{parse_pve_bridge_bindings, pve_guest_link_candidates};
+use crate::pve::{current_pve_config, parse_pve_guest_nics, sort_pve_guest_nics};
+use crate::repair::{is_pve_placement, parse_pve_bridge_bindings, pve_guest_link_candidates};
 use crate::types::{ManagedNetwork, PVEBridgeBinding, PVEGuestNIC, RepairLinkOps, RepairOptions, RepairResult};
 
 const MANAGED_NETWORK_PVE_CONFIG_GLOBS: [&str; 2] = ["/etc/pve/qemu-server/*.conf", "/etc/pve/lxc/*.conf"];
 
+/// Proxmox VE's nftables firewall, which filters on the bridge itself and
+/// needs no firewall bridges, and the file that says it is not in use
+/// (PVE::Firewall::Helpers::is_nftables).
+const PVE_NFTABLES_FIREWALL: &str = "/usr/libexec/proxmox/proxmox-firewall";
+const PVE_NFTABLES_DISABLED: &str = "/run/proxmox-nftables-firewall-force-disable";
+
+fn pve_uses_nftables_firewall(opts: &RepairOptions) -> bool {
+    let exists = |path: &str| std::path::Path::new(path).exists();
+    opts.pve_nftables_firewall.unwrap_or_else(|| exists(PVE_NFTABLES_FIREWALL) && !exists(PVE_NFTABLES_DISABLED))
+}
+
 /// Go `LoadPVEBridgeBindings`: sorted by bridge, VMID, slot.
 pub fn load_pve_bridge_bindings(opts: &RepairOptions) -> Result<Vec<PVEBridgeBinding>> {
     let mut out: Vec<PVEBridgeBinding> = load_pve_configs(opts)?.iter().flat_map(|(vmid, content)| parse_pve_bridge_bindings(vmid, content)).collect();
+    if pve_uses_nftables_firewall(opts) {
+        out.iter_mut().for_each(|binding| binding.firewall = false);
+    }
     out.sort_by(|a, b| a.bridge.cmp(&b.bridge).then_with(|| a.vmid.cmp(&b.vmid)).then_with(|| a.slot.cmp(&b.slot)));
     Ok(out)
 }
@@ -33,11 +47,17 @@ pub fn load_pve_guest_nics(opts: &RepairOptions) -> Result<Vec<PVEGuestNIC>> {
     Ok(out)
 }
 
+/// The guests' configs as they are now. Go also read the snapshots' network
+/// interfaces as if the guest had them.
 fn load_pve_configs(opts: &RepairOptions) -> Result<HashMap<String, String>> {
-    match &opts.load_pve_configs {
-        Some(load) => load(),
-        None => load_pve_configs_from_globs(&MANAGED_NETWORK_PVE_CONFIG_GLOBS),
+    let mut configs = match &opts.load_pve_configs {
+        Some(load) => load()?,
+        None => load_pve_configs_from_globs(&MANAGED_NETWORK_PVE_CONFIG_GLOBS)?,
+    };
+    for content in configs.values_mut() {
+        content.truncate(current_pve_config(content).len());
     }
+    Ok(configs)
 }
 
 /// Go `LoadPVEConfigsFromGlobs`: VMID (file name without its extension) ->
@@ -110,7 +130,8 @@ pub fn repair_pve_bridge_links(networks: &BTreeMap<String, ManagedNetwork>, bind
 }
 
 /// Go `repairPVEGuestLink`: the first existing candidate link of the guest
-/// NIC is attached; `<link>-><bridge>` when that changed anything.
+/// NIC is attached; `<link>-><bridge>` when that changed anything. A link
+/// in a bridge Proxmox VE put it in stays there (not in Go).
 fn repair_pve_guest_link(binding: &PVEBridgeBinding, bridge: &Link, ops: &dyn RepairLinkOps) -> Result<Option<String>> {
     if bridge.attrs.index <= 0 {
         return Ok(None);
@@ -120,6 +141,10 @@ fn repair_pve_guest_link(binding: &PVEBridgeBinding, bridge: &Link, ops: &dyn Re
             Ok(link) if link.attrs.index > 0 => link,
             _ => continue,
         };
+        let master = link.attrs.master_index;
+        if master > 0 && ops.link_by_index(master).is_ok_and(|master| is_pve_placement(binding, &bridge.attrs.name, &master.attrs.name)) {
+            return Ok(None);
+        }
         let changed = ensure_guest_link_attached(&mut link, bridge, ops).map_err(|err| anyhow!("repair guest link {name} -> {}: {err:#}", bridge.attrs.name))?;
         if !changed {
             return Ok(None);
@@ -242,7 +267,64 @@ mod tests {
     }
 
     fn binding(vmid: &str, slot: &str, bridge: &str) -> PVEBridgeBinding {
-        PVEBridgeBinding { vmid: vmid.to_string(), slot: slot.to_string(), bridge: bridge.to_string() }
+        PVEBridgeBinding { vmid: vmid.to_string(), slot: slot.to_string(), bridge: bridge.to_string(), ..Default::default() }
+    }
+
+    /// The links and moves of one repair of guest 202's NIC on vmbr0.
+    fn repair_202(config: &str, nftables: bool, links: &[&Link]) -> (Vec<String>, Vec<String>) {
+        let config = config.to_string();
+        let opts = RepairOptions {
+            load_pve_configs: Some(std::sync::Arc::new(move || Ok(HashMap::from([("202".to_string(), config.clone())])))),
+            pve_nftables_firewall: Some(nftables),
+            ..Default::default()
+        };
+        let ops = FakeRepairLinkOps::new(links);
+        let (_, err) = repair_pve_bridge_links(&networks("vmbr0"), &load_pve_bridge_bindings(&opts).unwrap(), &ops);
+        err.expect("repair_pve_bridge_links");
+        let state = ops.state.into_inner().unwrap();
+        (state.no_master, state.set_master)
+    }
+
+    // pve-bridge attaches a starting guest step by step; a link change
+    // repair that runs between two of them must not attach the tap itself.
+    #[test]
+    fn a_starting_guest_with_a_firewall_is_left_to_proxmox() {
+        const CONFIG: &str = "name: vm\nnet0: virtio=BC:24:11:31:53:DB,bridge=vmbr0,firewall=1\n";
+        let vmbr0 = bridge("vmbr0", 4, IFF_UP);
+        let fwbr = bridge("fwbr202i0", 21, IFF_UP);
+        let tap = |master| dummy("tap202i0", 20, master, IFF_UP);
+        let fwln = |master| dummy("fwln202i0", 22, master, IFF_UP);
+        let fwpr = |master| dummy("fwpr202p0", 23, master, IFF_UP);
+        let none = (Vec::new(), Vec::new());
+        assert_eq!(repair_202(CONFIG, false, &[&vmbr0, &tap(0)]), none, "the tap alone");
+        assert_eq!(repair_202(CONFIG, false, &[&vmbr0, &tap(0), &fwbr]), none, "its firewall bridge");
+        assert_eq!(repair_202(CONFIG, false, &[&vmbr0, &tap(0), &fwbr, &fwln(0), &fwpr(4)]), none, "joined to vmbr0");
+        assert_eq!(repair_202(CONFIG, false, &[&vmbr0, &tap(21), &fwbr, &fwln(21), &fwpr(4)]), none, "complete");
+        // The far end lost its bridge, as when vmbr0 was made anew.
+        assert_eq!(repair_202(CONFIG, false, &[&vmbr0, &tap(21), &fwbr, &fwln(21), &fwpr(0)]), (Vec::new(), vec!["fwpr202p0->vmbr0".to_string()]));
+        // The nftables firewall has no chain: the tap is the bridge's port.
+        assert_eq!(repair_202(CONFIG, true, &[&vmbr0, &tap(0)]), (Vec::new(), vec!["tap202i0->vmbr0".to_string()]));
+    }
+
+    #[test]
+    fn links_in_a_bridge_of_proxmox_are_not_moved() {
+        let vmbr0 = bridge("vmbr0", 4, IFF_UP);
+        let none = (Vec::new(), Vec::new());
+        // A snapshot from before the firewall was turned on says nothing
+        // about the running guest.
+        let config = "net0: virtio=BC:24:11:31:53:DB,bridge=vmbr0,firewall=1\n\n[before]\nnet0: virtio=BC:24:11:31:53:DB,bridge=vmbr0\n";
+        assert_eq!(repair_202(config, false, &[&vmbr0, &dummy("tap202i0", 20, 0, IFF_UP)]), none);
+        // Turned off in the config, the chain still runs.
+        let config = "net0: virtio=BC:24:11:31:53:DB,bridge=vmbr0\n";
+        assert_eq!(repair_202(config, false, &[&vmbr0, &bridge("fwbr202i0", 21, IFF_UP), &dummy("tap202i0", 20, 21, IFF_UP)]), none);
+        // A VLAN on a bridge that is not VLAN aware has a bridge of its own.
+        let config = "net0: virtio=BC:24:11:31:53:DB,bridge=vmbr0,tag=20\n";
+        let vlan = bridge("vmbr0v20", 24, IFF_UP);
+        assert_eq!(repair_202(config, false, &[&vmbr0, &vlan, &dummy("tap202i0", 20, 24, IFF_UP)]), none);
+        assert_eq!(
+            repair_202("net0: virtio=BC:24:11:31:53:DB,bridge=vmbr0\n", false, &[&vmbr0, &vlan, &dummy("tap202i0", 20, 24, IFF_UP)]),
+            (vec!["tap202i0".to_string()], vec!["tap202i0->vmbr0".to_string()])
+        );
     }
 
     #[test]

@@ -31,7 +31,7 @@ pub(crate) fn manifest(id: &str) -> PluginManifest {
     PluginManifest { id: id.to_string(), name: id.to_string(), version: "0.1.0".to_string(), kind: "pipeline".to_string(), ..Default::default() }
 }
 
-fn program(id: &str, section: &str, kind: &str) -> PluginObjectProgram {
+pub(crate) fn program(id: &str, section: &str, kind: &str) -> PluginObjectProgram {
     PluginObjectProgram { id: id.to_string(), section: section.to_string(), r#type: kind.to_string(), ..Default::default() }
 }
 
@@ -375,7 +375,7 @@ fn kernel_plugin_pipeline_missing_interface_preserves_other_bindings() {
                 interface_indexes: vec![999],
                 ..Default::default()
             }],
-            warnings: Vec::new(),
+            ..Default::default()
         }];
         let (desired, states, targets) = kernel_plugin_pipeline_resolve_explicit_attach_targets(original.clone(), BTreeMap::new());
         assert!(desired.len() == 1 && desired[0].hooks.len() == 1 && states.is_empty(), "{attach}");
@@ -608,10 +608,53 @@ fn previous_kernel_plugin_pipeline_object_tracks_definition_changes() {
     assert!(got.is_some() && !unchanged);
 }
 
+/// The bundled plugins' objects that run in the TC pipeline, relative to the
+/// bundled plugins directory. scripts/verify-kernel-load-matrix.py copies
+/// these files into its guests. Their -kfuncs and -direct builds need the
+/// veer_kfuncs module and are not here.
+const BUNDLED_PIPELINE_OBJECTS: &[(&str, &str)] = &[
+    ("multiwan", "multiwan/multiwan_steer.o"),
+    ("packet_observer", "packet_observer/packet_observer.o"),
+    ("pppoe_client", "pppoe_client/pppoe_tunnel.o"),
+    ("vpn_core", "vpn_core/tunnel_adapter.o"),
+    ("vpn_core", "vpn_core/vpn_steer.o"),
+];
+
+// Each bundled plugin object loaded the way the pipeline does it, next to a
+// loaded core object whose maps it shares: a verifier that rejects one fails
+// here first, instead of when a user turns the plugin on.
+// scripts/verify-kernel-load-matrix.py runs it on every pinned distribution
+// kernel.
+#[test]
+#[ignore = "root: loads the bundled plugin objects into the kernel"]
+fn root_load_bundled_pipeline_objects_smoke() {
+    use crate::kernel_plugin_xdp_linux::hash_plugin_runtime_source;
+
+    let _ = veer_ebpf::features::remove_memlock();
+    let mut spec = crate::kernel_runtime_linux::load_embedded_kernel_collection_spec(false).expect("load the embedded spec");
+    veer_ebpf::capacity::apply_map_capacities(&mut spec, veer_ebpf::capacity::MapCapacities::SMOKE, true, &veer_ebpf::capacity::MapNames::kernel()).unwrap();
+    let core = Collection::new_with_options(&spec, &CollectionOptions::kernel(HashMap::new())).unwrap_or_else(|err| panic!("load the core object: {err}"));
+    let pieces = crate::kernel_runtime_linux::lookup_kernel_collection_pieces(Some(&core)).unwrap();
+    let plugins = crate::plugin_integration_test_support::bundled_plugins_source_dir();
+    let mut cache = BTreeMap::new();
+    for (plugin, object) in BUNDLED_PIPELINE_OBJECTS {
+        let path = plugins.join(object);
+        let data = std::fs::read(&path).unwrap_or_else(|err| panic!("{plugin}: {} is not built (scripts/build-plugin-ebpf.sh): {err}", path.display()));
+        let declared = CollectionSpec::from_bytes(&data).unwrap_or_else(|err| panic!("{object}: {err}")).maps;
+        let (context, policy) = (declared.contains_key(KERNEL_TC_PLUGIN_CONTEXT_MAP_NAME), declared.contains_key(KERNEL_TC_POLICY_MAP_NAME));
+        let sha256 = hash_plugin_runtime_source(&data);
+        let loaded = load_plugin_object_for_pipeline(&mut cache, plugin, object, &path.to_string_lossy(), &sha256, &pieces, context, policy, &[], &[], &[], None, false)
+            .unwrap_or_else(|err| panic!("{object} on kernel {}: {err:#}", crate::kernel_runtime_linux::kernel_release()));
+        let programs = &loaded.coll.as_ref().unwrap().programs;
+        assert!(!programs.is_empty() && loaded.spec.programs.values().all(|program| program.program_type == ProgramType::SCHED_CLS), "{object}");
+    }
+}
+
 /// A spec of only these maps (veer-ebpf builds specs from objects, so this
 /// empties a parsed one; None when the TC object was not embedded).
 fn spec_with_maps(maps: &[(&str, MapType, u32, u32, u32)]) -> Option<CollectionSpec> {
-    let object = crate::kernel_runtime_linux::EMBEDDED_FORWARD_TC_OBJECT;
+    let object = crate::kernel_runtime_linux::EMBEDDED_FORWARD_TC_OBJECT.get();
+    let object: &[u8] = &object;
     if object.is_empty() {
         eprintln!("skipped: forward-tc-bpf.o was not embedded");
         return None;
@@ -647,13 +690,13 @@ fn plugin_pipeline_versioned_map_replacements_require_explicit_reset() {
         coll: Some(Arc::new(Collection::default())),
         ..Default::default()
     };
-    let err = plugin_pipeline_map_replacements(&spec, HashMap::new(), &[], Some(&previous), false).unwrap_err();
+    let err = plugin_pipeline_map_replacements(&spec, HashMap::new(), &[], &[], Some(&previous), false).unwrap_err();
     assert!(format!("{err:#}").contains("declare policy=reset"), "{err:#}");
     let changed = [PluginObjectStateMap { name: "sessions".into(), policy: PLUGIN_OBJECT_MAP_PRESERVE.into(), schema_version: 2, ..Default::default() }];
-    let err = plugin_pipeline_map_replacements(&spec, HashMap::new(), &changed, Some(&previous), false).unwrap_err();
+    let err = plugin_pipeline_map_replacements(&spec, HashMap::new(), &changed, &[], Some(&previous), false).unwrap_err();
     assert!(format!("{err:#}").contains("schema changed from 1 to 2"), "{err:#}");
     let reset = [PluginObjectStateMap { name: "sessions".into(), policy: PLUGIN_OBJECT_MAP_RESET.into(), ..Default::default() }];
-    assert!(plugin_pipeline_map_replacements(&spec, HashMap::new(), &reset, Some(&previous), false).unwrap().is_empty());
+    assert!(plugin_pipeline_map_replacements(&spec, HashMap::new(), &reset, &[], Some(&previous), false).unwrap().is_empty());
 }
 
 fn test_hash_map(name: &str, value_size: u32) -> Map {
@@ -682,13 +725,56 @@ fn root_plugin_pipeline_versioned_map_replacements_reuse_compatible_state_map_fd
     coll.maps.insert("sessions".into(), state);
     let previous = LoadedPluginObjectRef { state_maps: contract.clone(), coll: Some(Arc::new(coll)), ..Default::default() };
     let Some(next) = spec_with_maps(&[("sessions", MapType::HASH, 4, 8, 16)]) else { return };
-    let replacements = plugin_pipeline_map_replacements(&next, HashMap::new(), &contract, Some(&previous), false).unwrap();
+    let replacements = plugin_pipeline_map_replacements(&next, HashMap::new(), &contract, &[], Some(&previous), false).unwrap();
     let kept = replacements["sessions"];
     assert_eq!(kept.id().unwrap(), previous.map("sessions").unwrap().id().unwrap());
     assert_eq!(kept.lookup::<u32, u64>(&7).unwrap(), 99);
     let Some(incompatible) = spec_with_maps(&[("sessions", MapType::HASH, 4, 16, 16)]) else { return };
-    let err = plugin_pipeline_map_replacements(&incompatible, HashMap::new(), &contract, Some(&previous), false).unwrap_err();
+    let err = plugin_pipeline_map_replacements(&incompatible, HashMap::new(), &contract, &[], Some(&previous), false).unwrap_err();
     assert!(format!("{err:#}").contains("preserve state map"), "{err:#}");
+}
+
+// A map a hook binding calls idle is a placeholder of one entry; in use
+// again it is made anew, and back. The object's other maps stay.
+#[test]
+#[ignore = "needs root (creates kernel maps)"]
+fn root_idle_plugin_maps_are_made_anew_in_the_other_size() {
+    let contract: Vec<PluginObjectStateMap> = ["sessions", "bans"]
+        .map(|name| PluginObjectStateMap { name: name.into(), policy: PLUGIN_OBJECT_MAP_PRESERVE.into(), schema_version: 1, ..Default::default() })
+        .to_vec();
+    let Some(spec) = spec_with_maps(&[("sessions", MapType::HASH, 4, 8, 16), ("bans", MapType::LRU_HASH, 4, 8, 1024), ("stats", MapType::ARRAY, 4, 8, 4)]) else { return };
+    let idle = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+    let loaded = |idle_maps: &[String]| {
+        let mut spec = spec.clone();
+        shrink_idle_plugin_maps(&mut spec, &HashMap::new(), idle_maps);
+        let mut coll = Collection::default();
+        for (name, map) in &spec.maps {
+            coll.maps.insert(name.clone(), Map::new(map).expect("create map"));
+        }
+        (spec, LoadedPluginObjectRef { state_maps: contract.clone(), idle_maps: idle_maps.to_vec(), coll: Some(Arc::new(coll)), ..Default::default() })
+    };
+    // "stats" is an array and "other" is no map: neither can be idle.
+    let quiet = idle(&["bans", "stats", "other"]);
+    let (idle_spec, idle_object) = loaded(&quiet);
+    let (full_spec, full_object) = loaded(&[]);
+    assert_eq!(["bans", "sessions", "stats"].map(|name| idle_spec.maps[name].max_entries), [1, 16, 4]);
+    // (next object, its idle maps, the object before, the maps kept of it)
+    for unchanged in [false, true] {
+        let kept = |spec: &CollectionSpec, idle: &[String], previous: &LoadedPluginObjectRef| {
+            let mut kept: Vec<String> = plugin_pipeline_map_replacements(spec, HashMap::new(), &contract, idle, Some(previous), unchanged).unwrap().into_keys().collect();
+            kept.retain(|name| name != "stats"); // no state map: kept with an unchanged object only
+            kept.sort();
+            kept
+        };
+        assert_eq!(kept(&idle_spec, &quiet, &idle_object), ["bans", "sessions"]);
+        assert_eq!(kept(&full_spec, &[], &full_object), ["bans", "sessions"]);
+        assert_eq!(kept(&full_spec, &[], &idle_object), ["sessions"], "in use again");
+        assert_eq!(kept(&idle_spec, &quiet, &full_object), ["sessions"], "not in use any more");
+    }
+    // Of another size for another reason: refused as before.
+    let Some(other) = spec_with_maps(&[("sessions", MapType::HASH, 4, 8, 32), ("bans", MapType::LRU_HASH, 4, 8, 1024)]) else { return };
+    let err = plugin_pipeline_map_replacements(&other, HashMap::new(), &contract, &[], Some(&idle_object), false).unwrap_err();
+    assert!(format!("{err:#}").contains("sessions"), "{err:#}");
 }
 
 fn rebuild_state(state: Map, prog: Option<Program>) -> TcRuntimeState {
@@ -826,7 +912,7 @@ fn fingerprint_plan() -> Vec<KernelPluginPipelineDesiredPlugin> {
             priority: 10,
             ..Default::default()
         }],
-        warnings: Vec::new(),
+        ..Default::default()
     }]
 }
 
@@ -941,7 +1027,8 @@ fn kernel_plugin_pipeline_delegates_xdp_hooks_to_dispatcher() {
     assert!(!kernel_plugin_pipeline_catalog_has_runtime_hooks(&catalog, Some(&cfg)));
     let (desired, states) = build_kernel_plugin_pipeline_desired_with_config(&catalog, Some(&cfg), true);
     assert!(desired.is_empty() && !states.contains_key("xdp_probe"));
-    assert!(crate::kernel_plugin_xdp_linux::kernel_xdp_plugin_catalog_has_runtime_hooks(&catalog, Some(&cfg)));
+    // A build without XDP has no dispatcher to take them.
+    assert_eq!(crate::kernel_plugin_xdp_linux::kernel_xdp_plugin_catalog_has_runtime_hooks(&catalog, Some(&cfg)), crate::edition::XDP);
 }
 
 const KERNEL_ENGINE_XDP_NAME: &str = crate::kernel_runtime::KERNEL_ENGINE_XDP;
@@ -1318,4 +1405,52 @@ fn tc_plugin_config_mirror_carries_the_new_flows_mask() {
     assert_eq!(&bytes[124..128], &0b11u32.to_ne_bytes());
     let back: KernelTCPluginConfigV4 = veer_ebpf::pod::from_bytes(bytes).expect("decode config");
     assert_eq!(back, config);
+}
+
+#[test]
+fn a_hook_without_any_of_its_interfaces_waits_for_them() {
+    let mut desired = fingerprint_plan();
+    desired[0].hooks[0].interfaces = vec!["eth0".into(), "tap0".into()];
+    let mut second = desired[0].hooks[0].clone();
+    second.hook_id = "late".into();
+    second.interfaces = vec!["wg0".into()];
+    desired[0].hooks.push(second);
+    let mut states = BTreeMap::new();
+    let (desired, _) = kernel_plugin_pipeline_resolve_explicit_attach_targets_with(desired, &mut states, &|name| match name {
+        "eth0" => Ok(2),
+        _ => Err(anyhow!("route ip+net: no such network interface")),
+    });
+    assert_eq!(desired[0].hooks.len(), 1, "the hook on wg0 is left out");
+    let mut links = crate::kernel_runtime::PluginHookLinks::default();
+    for (names, indexes) in kernel_plugin_pipeline_named_interfaces(&desired) {
+        links.add(&names, |index| indexes.contains(&(index as u32)), |name| (name != "tap0").then_some(if name == "eth0" { 2 } else { 7 }));
+    }
+    assert_eq!(links.names, ["eth0", "tap0", "wg0"].map(String::from).into());
+    assert_eq!(links.unhooked, [("wg0".to_string(), 7)].into(), "wg0 is there now");
+}
+
+/// A plugin with none of its interfaces is not among the running ones; the
+/// runtime still knows what it waits for.
+#[test]
+fn a_plugin_without_any_of_its_interfaces_is_waited_for() {
+    let mut desired = fingerprint_plan();
+    desired[0].hooks[0].interfaces = vec!["wg0".into()];
+    let mut other = desired[0].clone();
+    other.plugin.set_manifest(crate::model::PluginManifest { id: "other".into(), ..Default::default() });
+    other.hooks[0].interfaces = vec!["eth0".into(), "tap0".into()];
+    let mut late = other.hooks[0].clone();
+    late.hook_id = "late".into();
+    late.interfaces = vec!["tun0".into()];
+    other.hooks.push(late);
+    desired.push(other);
+    let wanted = kernel_plugin_pipeline_explicit_interfaces(&desired);
+    let mut states = BTreeMap::new();
+    let (desired, _) = kernel_plugin_pipeline_resolve_explicit_attach_targets_with(desired, &mut states, &|name| match name {
+        "eth0" => Ok(2),
+        _ => Err(anyhow!("route ip+net: no such network interface")),
+    });
+    assert_eq!(desired.len(), 1);
+    assert_eq!(kernel_plugin_pipeline_left_out_interfaces(wanted, &desired), ["wg0"], "tap0 is missing on a plugin that runs");
+    assert_eq!(kernel_plugin_pipeline_vanished_interfaces(&desired, &|index| index == 2), ["eth0", "tap0", "tun0"]);
+    assert!(kernel_plugin_pipeline_vanished_interfaces(&desired, &|index| index == 3).is_empty());
 }

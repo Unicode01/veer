@@ -47,9 +47,9 @@ use crate::gosync::Mutex;
 use crate::ip_family::{canonical_ip_literal, ip_literal_family, IP_FAMILY_IPV4, IP_FAMILY_IPV6};
 use crate::kernel_bridge_neighbor_keepalive_linux::BridgeNeighborKeepalive;
 use crate::kernel_capacity::{
-    apply_kernel_map_capacities_with_occupancy, kernel_flow_maintenance_family_budgets, kernel_flows_map_capacity_mode, kernel_ipv6_maps_wanted,
+    apply_kernel_map_capacities, kernel_flow_maintenance_family_budgets, kernel_flows_map_capacity_mode, kernel_ipv6_maps_wanted,
     kernel_map_is_placeholder, kernel_map_reusable_with_capacity, kernel_nat_map_capacity_mode, kernel_rules_map_capacity_mode,
-    normalize_kernel_flows_map_limit, normalize_kernel_nat_map_limit, to_kernel_cap_count_snapshot, KernelMapCapacities,
+    KernelMapCapacities,
 };
 use crate::kernel_dualstack_maps_linux::{
     assign_prepared_xdp_kernel_rule_revision, compare_kernel_prepared_addr, normalized_kernel_prepared_rule_family,
@@ -173,6 +173,10 @@ pub const XDP_GENERIC_UNSAFE_OFFLOAD_FEATURES: &[&str] = &["rx", "tx", "sg", "ts
 pub const XDP_EGRESS_NAT_DEVICE_TABLE_REASON: &str =
     "xdp dataplane egress nat takeover is off while device_table is enabled: the device table runs on the tc engine";
 
+/// The same while the handshake times are on.
+pub const XDP_EGRESS_NAT_TCP_LATENCY_REASON: &str =
+    "xdp dataplane egress nat takeover is off while tcp_latency is enabled: handshakes are timed on the tc engine";
+
 /// Go `xdpPrepareOptions`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct XdpPrepareOptions {
@@ -181,6 +185,8 @@ pub struct XdpPrepareOptions {
     /// The TC object carries the terminal table (config `device_table`),
     /// which this engine does not have: egress NAT entries stay on TC.
     pub device_table: bool,
+    /// The same for the handshake times (config `tcp_latency`).
+    pub tcp_latency: bool,
 }
 
 // ---- map mirrors (docs/riir/dataplane.md 2.3) ----
@@ -301,7 +307,8 @@ static EMBEDDED_FORWARD_XDP_OBJECT_ALIGNED: &crate::kernel_runtime_linux::Aligne
 
 /// Go `embeddedForwardXDPObject` (`//go:embed ebpf/forward-xdp-bpf.o`); see
 /// build.rs. Empty when the object was missing at build time.
-pub static EMBEDDED_FORWARD_XDP_OBJECT: &[u8] = &EMBEDDED_FORWARD_XDP_OBJECT_ALIGNED.bytes;
+pub static EMBEDDED_FORWARD_XDP_OBJECT: crate::embedded_object::EmbeddedObject =
+    crate::embedded_object::EmbeddedObject::new(&EMBEDDED_FORWARD_XDP_OBJECT_ALIGNED.bytes, crate::embedded_object::EBPF_OBJECTS_GZIP);
 
 /// Go `xdpAttachment`: the program attached to an interface in a mode
 /// (`XDP_FLAGS_DRV_MODE` or `XDP_FLAGS_SKB_MODE`).
@@ -385,6 +392,7 @@ pub fn new_xdp_kernel_rule_runtime(cfg: Option<&Config>) -> XdpKernelRuleRuntime
         conf.prepare_options.enable_bridge = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_BRIDGE_XDP);
         conf.prepare_options.enable_traffic_stats = cfg.experimental_feature_enabled(EXPERIMENTAL_FEATURE_KERNEL_TRAFFIC);
         conf.prepare_options.device_table = cfg.device_table;
+        conf.prepare_options.tcp_latency = cfg.tcp_latency;
         conf.kernel_ipv6_maps = cfg.kernel_ipv6_maps;
         conf.rules_map_limit = cfg.kernel_rules_map_limit;
         conf.flows_map_limit = cfg.kernel_flows_map_limit;
@@ -540,17 +548,17 @@ impl XdpKernelRuleRuntime {
             st.observability.record_maintain(&started_at, GoTime::since(&started_at), &metrics, Some(&err));
             return Err(err);
         }
-        let mut pressure_active = st.pressure_state.active;
+        let mut scan_all = st.pressure_state.wants_full_maintenance();
         if st.tcp_idle_timeout.auto() {
             let pressure = st.refresh_pressure_locked(&started_at);
             let previous_timeout = st.tcp_idle_timeout.clone();
             if st.tcp_idle_timeout.observe_flow_usage(pressure.flows_entries, pressure.flows_capacity) {
                 log_kernel_tcp_idle_timeout_transition(KERNEL_ENGINE_XDP, &previous_timeout, &st.tcp_idle_timeout);
             }
-            pressure_active = pressure.active;
+            scan_all = pressure.wants_full_maintenance();
         }
         let tcp_idle_timeout_ns = st.tcp_idle_timeout.effective_timeout_ns();
-        let run_full = st.maintenance_state.should_run_full(pressure_active);
+        let run_full = st.maintenance_state.should_run_full(scan_all);
         let source = st.coll.clone();
         let map_snapshot = match snapshot_kernel_runtime_maps(source.as_deref(), run_full, false) {
             Ok(snapshot) => snapshot,
@@ -702,7 +710,7 @@ impl XdpKernelRuleRuntime {
         st.nat_prune_state = nat_prune_state;
         st.stats_correction = stats_correction;
         if run_full {
-            st.maintenance_state.observe_full(pressure_active, full_success, drift_detected);
+            st.maintenance_state.observe_full(scan_all, full_success, drift_detected);
         }
         st.invalidate_runtime_map_count_cache_locked();
         st.invalidate_pressure_state_locked();
@@ -741,6 +749,7 @@ impl XdpKernelRuleRuntime {
             ipv6_wanted,
             &st.degraded_source,
         );
+        let memory_hold = kernel_runtime_degraded_memory_hold(coll.as_deref(), &actual, &degraded, use_nat_maps);
         st.observability.update_degraded(degraded.active, &now);
         let obs = st.observability.snapshot();
 
@@ -749,7 +758,8 @@ impl XdpKernelRuleRuntime {
             available,
             available_reason: reason,
             degraded: degraded.active,
-            degraded_reason: degraded.reason,
+            degraded_reason: kernel_runtime_degraded_reason_with_memory(degraded.reason, memory_hold.as_ref()),
+            map_growth_memory_pressure: memory_hold.is_some(),
             loaded: coll.is_some(),
             ipv6_maps: coll.as_deref().and_then(kernel_collection_ipv6_maps_sized).unwrap_or(false),
             ipv6_maps_growth_ready: kernel_runtime_ipv6_maps_growth_ready(coll.as_deref(), &actual, ipv6_wanted),
@@ -822,6 +832,10 @@ impl KernelRuleRuntime for XdpKernelRuleRuntime {
         self.ensure_availability_initialized();
         let mut st = self.state.lock();
         st.current_availability_locked(&GoTime::now())
+    }
+
+    fn forwarding_link_indexes(&self) -> Vec<i64> {
+        self.attached_link_indexes()
     }
 
     fn reconcile(&self, rules: &[Rule]) -> Result<KernelRuleApplyResults> {
@@ -1115,18 +1129,16 @@ impl XdpRuntimeState {
         }
         let (current_counts, use_nat_maps) = self.rebuild_counts_locked(&prepared);
         let current_nat_entries = current_counts.nat_entries;
-        let desired_capacities = match apply_kernel_map_capacities_with_occupancy(
-            &mut spec,
-            conf.rules_map_limit,
-            conf.flows_map_limit,
-            conf.nat_map_limit,
-            prepared.len() as i64,
-            to_kernel_cap_count_snapshot(&current_counts),
+        // A growth the memory does not give waits (not in Go).
+        let desired_capacities = kernel_runtime_rebuild_map_capacities(
+            "xdp dataplane reconcile",
+            self.coll.as_deref(),
+            &self.current_map_capacities_locked(),
+            self.unheld_map_capacities_locked(&prepared, &current_counts, use_nat_maps),
             use_nat_maps,
-            normalize_kernel_flows_map_limit(conf.flows_map_limit) == 0,
-            use_nat_maps && normalize_kernel_nat_map_limit(conf.nat_map_limit) == 0,
-            kernel_ipv6_maps_wanted(conf.kernel_ipv6_maps, prepared_xdp_kernel_rules_include_ipv6(&prepared)),
-        ) {
+            &spec,
+        );
+        let desired_capacities = match apply_kernel_map_capacities(&mut spec, &desired_capacities, use_nat_maps).map(|()| desired_capacities) {
             Ok(capacities) => capacities,
             Err(err) => {
                 let msg = format!("{err:#}");
@@ -2225,7 +2237,7 @@ pub fn xdp_generic_offload_guard_applies(link: &Link) -> bool {
 
 /// Go `loadEmbeddedXDPCollectionSpec`.
 pub fn load_embedded_xdp_collection_spec(enable_traffic_stats: bool) -> Result<CollectionSpec> {
-    load_xdp_collection_spec_from_bytes(EMBEDDED_FORWARD_XDP_OBJECT, enable_traffic_stats)
+    load_xdp_collection_spec_from_bytes(&EMBEDDED_FORWARD_XDP_OBJECT.get(), enable_traffic_stats)
 }
 
 /// The body of [`load_embedded_xdp_collection_spec`] for given bytes.
@@ -3035,28 +3047,35 @@ pub fn prepare_xdp_kernel_rules(
     let mut out = PreparedXDPKernelRules::default();
     let mut skip_logger = KernelSkipLogger::new("xdp");
     let previous_by_key = group_prepared_xdp_kernel_rules_by_match_key(previous);
+    let mut accepted: Vec<(&Rule, Vec<PreparedXDPKernelRule>)> = Vec::with_capacity(rules.len());
+    let mut refused: Vec<&Rule> = Vec::new();
     for rule in rules {
-        let mut items = match prepare_xdp_kernel_rule(rule, opts) {
-            Ok(items) => items,
+        let prepared = prepare_xdp_kernel_rule(rule, opts).map(|items| (items, true)).or_else(|err| {
+            let reused = reusable_prepared_xdp_kernel_rules(rule, &err, &previous_by_key, allow_transient_reuse);
+            reused.map(|items| (items, false)).ok_or(err)
+        });
+        // A reused entry keeps the revision it has.
+        let prepared = prepared.and_then(|(mut items, fresh)| {
+            if fresh {
+                items.iter_mut().try_for_each(assign_prepared_xdp_kernel_rule_revision)?;
+            }
+            Ok(items)
+        });
+        match prepared {
+            Ok(items) => accepted.push((rule, items)),
             Err(err) => {
-                if let Some(reused) = reusable_prepared_xdp_kernel_rules(rule, &err, &previous_by_key, allow_transient_reuse) {
-                    for item in &reused {
-                        out.forward_if_rules.entry(item.in_if_index).or_default().push(rule.id);
-                        out.reply_if_rules.entry(item.out_if_index).or_default().push(rule.id);
-                    }
-                    out.prepared.extend(reused);
-                    continue;
-                }
                 let text = format!("{err:#}");
                 skip_logger.add(rule, &text);
                 out.results.insert(rule.id, KernelRuleApplyResult::error(text));
-                continue;
+                refused.push(rule);
             }
-        };
-        if let Err(revision_err) = items.iter_mut().try_for_each(assign_prepared_xdp_kernel_rule_revision) {
-            let text = format!("{revision_err:#}");
-            skip_logger.add(rule, &text);
-            out.results.insert(rule.id, KernelRuleApplyResult::error(text));
+        }
+    }
+    let elsewhere = TransparentBackends::of(refused);
+    for (rule, items) in accepted {
+        if elsewhere.meet(rule) {
+            skip_logger.add(rule, XDP_EGRESS_NAT_TRANSPARENT_FORWARD_REASON);
+            out.results.insert(rule.id, KernelRuleApplyResult::error(XDP_EGRESS_NAT_TRANSPARENT_FORWARD_REASON));
             continue;
         }
         for item in &items {
@@ -3129,6 +3148,34 @@ pub fn prepared_xdp_kernel_rule_groups_equal_by(
         matched[i] = true;
     }
     true
+}
+
+/// Why the XDP engine leaves an Egress NAT to TC: see
+/// [`TransparentBackends`].
+pub const XDP_EGRESS_NAT_TRANSPARENT_FORWARD_REASON: &str =
+    "xdp dataplane leaves the egress nat of an interface to tc while a transparent port forward to a backend there does not run on xdp";
+
+/// The interfaces the replies of transparent forwards' backends come in on,
+/// each with the protocol, for forwards another engine runs. Such a reply
+/// carries the visitor's address, and an Egress NAT that does not know the
+/// forward's connection takes it for one of the backend's own. (XDP has no
+/// Egress NAT on bridges and their ports, so the names decide.)
+pub struct TransparentBackends(BTreeSet<(String, String)>);
+
+impl TransparentBackends {
+    pub fn of<'a>(forwards: impl IntoIterator<Item = &'a Rule>) -> TransparentBackends {
+        let forwards = forwards.into_iter().filter(|rule| rule.transparent && !is_kernel_egress_nat_rule(rule) && !rule.out_ip.contains(':'));
+        TransparentBackends(forwards.flat_map(|rule| interface_protocols(&rule.out_interface, rule)).collect())
+    }
+
+    /// Whether this Egress NAT meets such replies.
+    pub fn meet(&self, nat: &Rule) -> bool {
+        is_kernel_egress_nat_rule(nat) && interface_protocols(&nat.in_interface, nat).any(|item| self.0.contains(&item))
+    }
+}
+
+fn interface_protocols<'a>(interface: &'a str, rule: &'a Rule) -> impl Iterator<Item = (String, String)> + 'a {
+    rule.protocol.split('+').map(|protocol| (interface.trim().to_string(), protocol.trim().to_ascii_lowercase()))
 }
 
 /// Go `reusablePreparedXDPKernelRules`: the previous entries of a rule
@@ -3292,6 +3339,9 @@ pub fn prepare_xdp_kernel_rule(rule: &Rule, opts: &XdpPrepareOptions) -> Result<
 pub fn prepare_xdp_egress_nat_rule(rule: &Rule, opts: &XdpPrepareOptions, in_link: &Link, out_link: &Link) -> Result<Vec<PreparedXDPKernelRule>> {
     if opts.device_table {
         return Err(anyhow!("{XDP_EGRESS_NAT_DEVICE_TABLE_REASON}"));
+    }
+    if opts.tcp_latency {
+        return Err(anyhow!("{XDP_EGRESS_NAT_TCP_LATENCY_REASON}"));
     }
     let in_addr = parse_kernel_inbound_ipv4_uint32(&rule.in_ip).map_err(|err| err.context(format!("parse inbound ip {}", quote(&rule.in_ip))))?;
     if in_addr != 0 {
@@ -3558,7 +3608,8 @@ pub mod pending {
     // ======== 3b-5: hot restart, retry, degraded, pressure, recovery (ported; re-exported here) ========
 
     pub use crate::kernel_runtime_degraded_linux::{
-        kernel_map_growth_waits, kernel_runtime_ipv6_maps_growth_ready, xdp_kernel_runtime_degraded_state,
+        kernel_map_growth_waits, kernel_runtime_degraded_memory_hold, kernel_runtime_degraded_reason_with_memory, kernel_runtime_ipv6_maps_growth_ready,
+        kernel_runtime_rebuild_map_capacities, xdp_kernel_runtime_degraded_state,
     };
     pub use crate::kernel_runtime_hotrestart_linux::{
         cleanup_orphan_xdp_kernel_runtime_state, cleanup_stale_xdp_kernel_hot_restart_state, kernel_hot_restart_xdp_metadata_for_hot_restart,

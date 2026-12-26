@@ -209,6 +209,18 @@ fn restart_waits_grow_while_worker_exits_follow_one_another() {
     assert_eq!(native.restart_wait_after_exit(now + Duration::from_secs(1)), Duration::from_millis(500));
 }
 
+/// What a cut-off handler leaves half done is reconciled; a reconcile, an
+/// upgrade and a migration have their own way back.
+#[test]
+fn only_handlers_nothing_else_repairs_are_followed_by_a_reconcile() {
+    for kind in ["action", "timer", "event", "socket", "wake", "resource_apply"] {
+        assert!(reconciled_after_cut_off(kind), "{kind}");
+    }
+    for kind in ["reconcile", "deactivate", "worker", "upgrade_snapshot", "upgrade_restore", "resource_migrate", "ebpf_state_migrate"] {
+        assert!(!reconciled_after_cut_off(kind), "{kind}");
+    }
+}
+
 /// A plugin for the restart thread (a JS one, so the test runs anywhere):
 /// its reconcile counts its runs in kv key `runs` and fails on purpose when
 /// `fail` is true. Returns the runtime with the plugin reconciled once.
@@ -489,6 +501,10 @@ mod linux {
         }
         h.query("kv", r#"{"counted":true}"#).unwrap();
         assert!(h.rt.native_host_call_count("native_echo", "kv.set") > 0, "kv.set is not counted: the host call counter is not wired");
+        // A name the plugin made up is not kept.
+        let bound = crate::plugin_control_runtime::test_support::runtime_test_host(&h.rt, &h.plugin, false);
+        assert_eq!(native_call_handler(&bound)("kv.made_up", b"[]").0, PLUGIN_NATIVE_STATUS_INVALID);
+        assert_eq!(h.rt.native_host_call_count("native_echo", "kv.made_up"), 0);
     }
 
     /// The link part of Go TestNativePluginLocalCallsMatchHost: with the
@@ -813,6 +829,45 @@ mod linux {
         assert!(!listed.contains("echo_every"), "after clear: {listed}");
     }
 
+    /// A worker timer that takes longer than its interval (a keepalive that
+    /// waits for an answer) is due again at once: the host is served in
+    /// between, and so is the timer while the host has one message after
+    /// another.
+    #[test]
+    fn a_worker_timer_that_is_always_due_leaves_the_host_its_turn() {
+        let Some(h) = new_native_echo_harness("shared") else { return };
+        h.rt.set_execution_timeout(Duration::from_secs(5));
+        h.query("host_call", r#"{"method": "timer.local.setInterval", "args": ["echo_slow", 10, {"ms": 40}]}"#).unwrap();
+        wait_for("the first tick", || h.kv("woke").contains("echo_slow"));
+        for round in 0..5 {
+            h.query("echo", "{}").unwrap_or_else(|err| panic!("echo {round} behind the worker timer: {err:#}"));
+        }
+        h.query("host_call", r#"{"method": "timer.local.clear", "args": ["echo_slow"]}"#).unwrap();
+        h.query("host_call", r#"{"method": "timer.local.setInterval", "args": ["echo_busy", 10, {"ms": 40}]}"#).unwrap();
+        let started = Instant::now();
+        while !h.kv("woke").contains("echo_busy") {
+            assert!(started.elapsed() < Duration::from_secs(5), "no tick while the host has messages");
+            h.query("echo", "{}").unwrap_or_else(|err| panic!("echo between the ticks: {err:#}"));
+        }
+        h.query("host_call", r#"{"method": "timer.local.clear", "args": ["echo_busy"]}"#).unwrap();
+    }
+
+    /// Several worker timers that are due at the same time do not run one
+    /// after the other while the host waits.
+    #[test]
+    fn the_host_gets_its_turn_between_two_worker_timers() {
+        let Some(h) = new_native_echo_harness("shared") else { return };
+        h.query("echo", "{}").unwrap();
+        h.rt.set_execution_timeout(Duration::from_secs(2));
+        for n in 0..8 {
+            let args = format!(r#"{{"method": "timer.local.setTimeout", "args": ["echo_{n}", 300, {{"ms": 500}}]}}"#);
+            h.query("host_call", &args).unwrap();
+        }
+        wait_for("the first timer", || h.kv("woke").contains("echo_0"));
+        h.query("echo", "{}").unwrap_or_else(|err| panic!("echo behind eight worker timers: {err:#}"));
+        assert!(!h.kv("woke").contains("echo_7"), "the timers ran before the host's message");
+    }
+
     /// The PID of the worker that runs the echo plugin (0 when none does).
     fn echo_worker_pid(h: &EchoHarness) -> i64 {
         let pool = h.rt.ext.native_pool.clone().unwrap();
@@ -930,6 +985,30 @@ mod linux {
         assert_eq!(h.kv("reconcile_pid"), killed_pid.to_string());
         assert_eq!(h.rt.plugin_host_isolation_snapshot("native_echo").restart_count, 0);
         wait_for("a worker for the next handler", || h.query("echo", "{}").is_ok());
+    }
+
+    /// A handler cut off half way, by the end of the shared worker or by a
+    /// panic, is followed by the plugin's reconcile without another handler
+    /// asking for it, once.
+    #[test]
+    fn native_plugin_handler_cut_off_in_a_shared_worker_is_followed_by_a_reconcile() {
+        let Some(h) = new_native_echo_harness("shared") else { return };
+        let first_pid = wait_for_reconcile(&h).to_string();
+        // The first action may load the plugin anew, for the whole catalog.
+        h.query("echo", "{}").unwrap();
+        let starts = echo_starts(&h).len();
+        h.apply("panic", "{}").unwrap_err();
+        wait_for("an instance after the panic", || echo_starts(&h).len() > starts);
+        std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!(echo_starts(&h).len(), starts + 1);
+        assert_eq!(h.kv("reconcile_pid"), first_pid, "a panic ends the instance, not the worker");
+
+        h.apply("crash", "{}").unwrap_err();
+        wait_for("the reconcile in a new worker", || h.kv("reconcile_pid") != first_pid);
+        assert_eq!(h.kv("reconcile_pid"), echo_worker_pid(&h).to_string());
+        std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!(echo_starts(&h).len(), starts + 2);
+        h.query("echo", "{}").unwrap_or_else(|err| panic!("echo after the restart: {err:#}"));
     }
 
     /// A dedicated plugin disabled right after its worker was killed stays

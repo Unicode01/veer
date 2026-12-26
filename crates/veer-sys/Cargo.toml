@@ -29,5 +29,7 @@ libc = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+# Random and damaged input, the same on every run (testing::fuzz).
+veer-plugin = { path = "../../sdk/native/rust/veer-plugin", features = ["testing"] }
 # Reads the Go differential-test results (tests/netutil_fixtures.rs).
 serde_json = { workspace = true }

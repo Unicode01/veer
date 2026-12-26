@@ -127,6 +127,19 @@ test('QoS page turns off its write buttons in read-only mode and keeps the queri
   assert.match(source, /veer readonly off/);
 });
 
+test('QoS page has the device limit switch and shows its ports apart from the shapers', () => {
+  assert.match(source, /pace_limits: paceInput\.checked/);
+  assert.match(source, /paceInput\.checked = data\.pace_limits;/);
+  assert.match(source, /paceInput\.disabled = readOnly\(\);/);
+  assert.match(source, /function entries\(\) \{ return statusRows\(false\); \}/);
+  assert.equal(register.resources.find((resource) => resource.id === 'settings').schema.properties.pace_limits.type, 'boolean');
+  // The page's own words, not the setting's name.
+  const { messages } = pageFunctions('const messages = {', '// What the plugin accepts', ['messages']);
+  for (const locale of Object.values(messages)) {
+    Object.values(locale).forEach((text) => assert.doesNotMatch(text, /pace_limits/));
+  }
+});
+
 test('QoS UI validates edge rates, duplicate/invalid interfaces, NaN counters and full i18n parity', () => {
   const { kbpsFromMbit, optionalInt, linesFromRows, sampleRates } = helpers();
   assert.equal(kbpsFromMbit('0.0004'), null);

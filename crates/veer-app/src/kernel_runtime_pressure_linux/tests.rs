@@ -12,7 +12,7 @@ use veer_ebpf::{Collection, Map, MapSpec, MapType, PinType};
 use super::*;
 use crate::kernel_runtime_linux::{
     new_tc_kernel_rule_runtime, PreparedKernelRule, TcFlowKeyV4, TcFlowValueV4, TcNATPortKeyV4, TcNATPortValue, KERNEL_FLOWS_MAP_NAME,
-    KERNEL_NAT_PORTS_MAP_NAME, KERNEL_OCCUPANCY_MAP_NAME,
+    KERNEL_NAT_PORTS_MAP_NAME, KERNEL_NAT_PORT_SHARED, KERNEL_OCCUPANCY_MAP_NAME,
 };
 use crate::kernel_runtime_occupancy_linux::KernelOccupancyValueV4;
 use crate::kernel_runtime_xdp_linux::{new_xdp_kernel_rule_runtime, PreparedXDPKernelRule, XdpFlowValueV4};
@@ -118,6 +118,19 @@ fn pressure_samples_space_by_headroom() {
     assert_eq!(KernelRuntimePressureState { sample_every: GoDuration::from_secs(20), ..Default::default() }.trusted_for(), GoDuration::from_secs(20));
 }
 
+/// Unused shared ports make the maintenance pass scan all maps from half
+/// full on, without being pressure.
+#[test]
+fn crowded_nat_ports_want_full_maintenance() {
+    assert!(!kernel_nat_ports_crowded(32768, 16383));
+    assert!(kernel_nat_ports_crowded(32768, 16384));
+    assert!(!kernel_nat_ports_crowded(1, 1), "the placeholder of an engine without NAT");
+    assert!(!KernelRuntimePressureState::default().wants_full_maintenance());
+    let crowded = KernelRuntimePressureState { nat_ports_crowded: true, ..Default::default() };
+    assert!(crowded.wants_full_maintenance() && !crowded.active);
+    assert!(KernelRuntimePressureState { active: true, ..Default::default() }.wants_full_maintenance());
+}
+
 #[test]
 fn unloaded_runtimes_report_no_pressure() {
     let rt = new_tc_kernel_rule_runtime(None);
@@ -184,6 +197,30 @@ fn root_tc_kernel_runtime_pressure_uses_exact_counts_when_occupancy_is_zero() {
     let (available, reason) = st.current_availability_locked(&GoTime::now());
     assert!(!available && reason.contains("saturation watermark"), "{reason}");
     st.coll = None;
+}
+
+/// Shared ports whose mappings have ended fill the NAT port map without
+/// being NAT entries: no pressure, but the sample asks for full passes.
+#[test]
+#[ignore = "needs root"]
+fn root_tc_unused_shared_ports_crowd_the_nat_port_map() {
+    for (shared, want) in [(7u16, false), (8, true)] {
+        let flows = new_map(KERNEL_FLOWS_MAP_NAME, MapType::HASH, size::<TcFlowKeyV4>(), size::<TcFlowValueV4>(), 32);
+        let nat = new_map(KERNEL_NAT_PORTS_MAP_NAME, MapType::HASH, size::<TcNATPortKeyV4>(), size::<TcNATPortValue>(), 16);
+        for port in 0..shared {
+            let key = TcNATPortKeyV4 { if_index: 1, nat_port: 20000 + port, ..Default::default() };
+            nat.put(&key, &TcNATPortValue { rule_id: 1, mode: KERNEL_NAT_PORT_SHARED, ..Default::default() }).unwrap();
+        }
+        let rt = new_tc_kernel_rule_runtime(None);
+        let mut st = rt.state.lock();
+        st.available = true;
+        st.coll = Some(collection(vec![(KERNEL_FLOWS_MAP_NAME, flows), (KERNEL_NAT_PORTS_MAP_NAME, nat)]));
+        st.prepared_rules = vec![PreparedKernelRule { rule: Rule { id: 1, ..Default::default() }, ..Default::default() }];
+        let state = st.refresh_pressure_locked(&GoTime::now());
+        assert_eq!((state.active, state.nat_entries, state.nat_capacity), (false, 0, 16), "{shared}");
+        assert_eq!((state.nat_ports_crowded, state.wants_full_maintenance()), (want, want), "{shared}");
+        st.coll = None;
+    }
 }
 
 // TestXDPKernelRuntimePressureUsesExactFlowCountsWhenOccupancyIsZero.

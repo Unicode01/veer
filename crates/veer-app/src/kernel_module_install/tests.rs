@@ -11,68 +11,7 @@ use crate::db::test_support::TempDir;
 use crate::kernel_module_cli::run_kernel_helper_cli;
 use crate::kernel_module_status::OPTIONAL_KERNEL_MODULE_COMPILED;
 use crate::model::KernelHelperCLIStatus;
-
-/// Go `kernelHelperTestELF`: a minimal ELF64 relocatable with the given
-/// sections.
-fn kernel_helper_test_elf(sections: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut names = vec![0u8];
-    let mut name_offsets = Vec::new();
-    for (name, _) in sections {
-        name_offsets.push(names.len() as u32);
-        names.extend_from_slice(name.as_bytes());
-        names.push(0);
-    }
-    let shstrtab_name = names.len() as u32;
-    names.extend_from_slice(b".shstrtab\0");
-
-    let mut body = vec![0u8; 64];
-    let mut offsets = Vec::new();
-    for (_, data) in sections {
-        offsets.push(body.len() as u64);
-        body.extend_from_slice(data);
-    }
-    let names_offset = body.len() as u64;
-    body.extend_from_slice(&names);
-    while body.len() % 8 != 0 {
-        body.push(0);
-    }
-    let section_headers = body.len() as u64;
-    let mut write_header = |name: u32, kind: u32, offset: u64, size: usize| {
-        body.extend_from_slice(&name.to_le_bytes());
-        body.extend_from_slice(&kind.to_le_bytes());
-        body.extend_from_slice(&0u64.to_le_bytes()); // flags
-        body.extend_from_slice(&0u64.to_le_bytes()); // addr
-        body.extend_from_slice(&offset.to_le_bytes());
-        body.extend_from_slice(&(size as u64).to_le_bytes());
-        body.extend_from_slice(&0u32.to_le_bytes()); // link
-        body.extend_from_slice(&0u32.to_le_bytes()); // info
-        body.extend_from_slice(&1u64.to_le_bytes()); // addralign
-        body.extend_from_slice(&0u64.to_le_bytes()); // entsize
-    };
-    write_header(0, 0, 0, 0); // SHT_NULL
-    for (i, (_, data)) in sections.iter().enumerate() {
-        write_header(name_offsets[i], 1, offsets[i], data.len()); // SHT_PROGBITS
-    }
-    write_header(shstrtab_name, 3, names_offset, names.len()); // SHT_STRTAB
-
-    let mut header = Vec::with_capacity(64);
-    header.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    header.extend_from_slice(&1u16.to_le_bytes()); // ET_REL
-    header.extend_from_slice(&62u16.to_le_bytes()); // EM_X86_64
-    header.extend_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
-    header.extend_from_slice(&0u64.to_le_bytes()); // entry
-    header.extend_from_slice(&0u64.to_le_bytes()); // phoff
-    header.extend_from_slice(&section_headers.to_le_bytes());
-    header.extend_from_slice(&0u32.to_le_bytes()); // flags
-    header.extend_from_slice(&64u16.to_le_bytes()); // ehsize
-    header.extend_from_slice(&0u16.to_le_bytes()); // phentsize
-    header.extend_from_slice(&0u16.to_le_bytes()); // phnum
-    header.extend_from_slice(&64u16.to_le_bytes()); // shentsize
-    header.extend_from_slice(&((sections.len() + 2) as u16).to_le_bytes());
-    header.extend_from_slice(&((sections.len() + 1) as u16).to_le_bytes());
-    body[..64].copy_from_slice(&header);
-    body
-}
+use crate::plugin_control_runtime::test_support::test_elf;
 
 const BTF: &[u8] = &[0x9f, 0xeb, 1, 0];
 
@@ -83,14 +22,14 @@ fn kernel_helper_test_module(name: &str, release: &str, with_btf: bool) -> Vec<u
     if with_btf {
         sections.push((".BTF", BTF));
     }
-    kernel_helper_test_elf(&sections)
+    test_elf(62, &sections)
 }
 
 /// Go `kernelHelperTestModuleFrom`: a valid module built from sources
 /// hashing to `srcversion`.
 fn kernel_helper_test_module_from(release: &str, srcversion: &str) -> Vec<u8> {
     let modinfo = format!("version=1.2.0\0license=GPL\0srcversion={srcversion}\0name=veer_kfuncs\0vermagic={release} SMP preempt mod_unload \0");
-    kernel_helper_test_elf(&[(".modinfo", modinfo.as_bytes()), (".BTF", BTF)])
+    test_elf(62, &[(".modinfo", modinfo.as_bytes()), (".BTF", BTF)])
 }
 
 fn write(path: &str, data: &[u8]) {

@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use veer_ebpf::hotrestart::{self, LayoutRule, MapSource, TcPosition};
 use veer_ebpf::layout_copy::LayoutCopy;
 use veer_ebpf::netlink as tcnl;
-use veer_ebpf::{CollectionSpec, Map, MapDescriptor, MapSpec};
+use veer_ebpf::{CollectionSpec, Map, MapDescriptor};
 use veer_gocompat::json::{self, GoSlice};
 use veer_gocompat::log;
 use veer_gocompat::os::PathError;
@@ -503,12 +503,12 @@ pub fn kernel_hot_restart_object_hash(object_bytes: &[u8], object_name: &str, se
 /// (the terminal table included), while only traffic statistics enter the
 /// compat token: the terminal table leaves the flow layout as it is.
 pub fn kernel_tc_hot_restart_object_hash(settings: KernelLoadSettings) -> Result<String> {
-    kernel_hot_restart_object_hash(EMBEDDED_FORWARD_TC_OBJECT, KERNEL_TC_OBJECT_NAME, &kernel_load_settings_tag(settings))
+    kernel_hot_restart_object_hash(&EMBEDDED_FORWARD_TC_OBJECT.get(), KERNEL_TC_OBJECT_NAME, &kernel_load_settings_tag(settings))
 }
 
 /// Go `kernelXDPHotRestartObjectHash`.
 pub fn kernel_xdp_hot_restart_object_hash(enable_traffic_stats: bool) -> Result<String> {
-    kernel_hot_restart_object_hash(EMBEDDED_FORWARD_XDP_OBJECT, KERNEL_XDP_OBJECT_NAME, &kernel_load_settings_tag(KernelLoadSettings::traffic_stats(enable_traffic_stats)))
+    kernel_hot_restart_object_hash(&EMBEDDED_FORWARD_XDP_OBJECT.get(), KERNEL_XDP_OBJECT_NAME, &kernel_load_settings_tag(KernelLoadSettings::traffic_stats(enable_traffic_stats)))
 }
 
 /// The fields of the metadata veer-ebpf's validation reads.
@@ -566,11 +566,6 @@ pub fn kernel_hot_restart_skip_stats_requested() -> bool {
     hotrestart::skip_stats_requested()
 }
 
-/// Go `kernelHotRestartStateRoot`: the bpffs root.
-pub fn kernel_hot_restart_state_root() -> PathBuf {
-    hotrestart::state_root()
-}
-
 /// Go `kernelMetadataStateRoot`: the JSON metadata root.
 pub fn kernel_metadata_state_root() -> PathBuf {
     hotrestart::metadata_root()
@@ -589,11 +584,6 @@ pub fn kernel_hot_restart_state_exists(engine: &str) -> bool {
 /// Go `kernelHotRestartPinPath`.
 pub fn kernel_hot_restart_pin_path(engine: &str, map_name: &str) -> PathBuf {
     hotrestart::pin_path(engine, map_name)
-}
-
-/// Go `kernelHotRestartProgramPinPath`.
-pub fn kernel_hot_restart_program_pin_path(engine: &str, prog_name: &str) -> PathBuf {
-    hotrestart::program_pin_path(engine, prog_name)
 }
 
 /// Go `kernelHotRestartMetadataPath`.
@@ -837,6 +827,22 @@ pub fn cleanup_stale_tc_kernel_hot_restart_state() -> Result<()> {
     Ok(())
 }
 
+/// For a process that runs no XDP engine (`kernel_engine_order` without
+/// xdp, or a build without the `xdp` feature): detaches the XDP programs a
+/// predecessor handed over or a crashed owner left, and drops their state,
+/// so no XDP program keeps forwarding with maps nobody updates.
+pub fn release_xdp_engine_leftovers() {
+    if kernel_hot_restart_state_exists(KERNEL_ENGINE_XDP) {
+        match cleanup_stale_xdp_kernel_hot_restart_state() {
+            Ok(()) => log::printf!("xdp dataplane hot restart: this process runs no xdp engine; detached the predecessor's xdp programs"),
+            Err(err) => log::printf!("xdp dataplane hot restart: this process runs no xdp engine; detach the predecessor's xdp programs: {err:#}"),
+        }
+    }
+    if let Err(err) = cleanup_orphan_xdp_kernel_runtime_state() {
+        log::printf!("xdp dataplane startup cleanup: xdp orphan cleanup failed: {err:#}");
+    }
+}
+
 /// Go `cleanupStaleXDPKernelHotRestartState`.
 pub fn cleanup_stale_xdp_kernel_hot_restart_state() -> Result<()> {
     let meta = match read_kernel_hot_restart_metadata(KERNEL_ENGINE_XDP) {
@@ -867,11 +873,6 @@ pub fn load_pinned_kernel_map(path: &str) -> Result<Option<Map>> {
         Ok(_) => {}
     }
     Ok(Some(Map::load_pinned(path)?))
-}
-
-/// Go `kernelHotRestartMapDescriptorFromSpec`.
-pub fn kernel_hot_restart_map_descriptor_from_spec(spec: Option<&MapSpec>) -> Result<MapDescriptor> {
-    spec.map(MapSpec::descriptor).ok_or_else(|| anyhow!("map spec is missing"))
 }
 
 /// Go `kernelHotRestartMapDescriptorFromMap`: the kernel's view of the map.

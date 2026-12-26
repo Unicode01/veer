@@ -146,11 +146,6 @@ pub fn userspace_secondary_uplink_lookup() -> SecondaryUplinkLookup {
     secondary_uplink_slot().read().clone()
 }
 
-/// Replaces `userspaceSecondaryUplinkLookup` (tests).
-pub fn set_userspace_secondary_uplink_lookup(lookup: SecondaryUplinkLookup) {
-    *secondary_uplink_slot().write() = lookup;
-}
-
 /// Go `userspaceListenScope`: decides which listeners keep their interface,
 /// looking each interface and address up at most once. One scope serves
 /// one reconcile: the rules, ranges and sites it applies. (Go mutates it

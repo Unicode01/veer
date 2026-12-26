@@ -52,6 +52,7 @@
     "ebpf.monotonicMs",
     "dataplane.flows.evict",
     "dataplane.accounting.read",
+    "dataplane.latency.read",
     "dataplane.egressTargets.list",
     "devices.list",
     "net.qdisc.list",
@@ -68,6 +69,7 @@
     "files.stat",
     "files.read",
     "files.put",
-    "files.delete"
+    "files.delete",
+    "ebpf.mapShare"
   ]
 }

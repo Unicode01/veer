@@ -41,7 +41,7 @@ pub fn handle_list_egress_nats(w: &mut ResponseWriter, _r: &mut Request, db: Opt
 /// automatic NATs and the plugins' NAT plans compiled against them.
 fn load_effective_egress_nat_items(db: &dyn SqlRuleStore, cfg: Option<&Config>, explicit: Vec<EgressNAT>, snapshot: &EgressNATInterfaceSnapshot) -> Result<Vec<EgressNAT>> {
     let mut items = normalize_egress_nat_items_with_snapshot(explicit, snapshot);
-    let managed_networks = db_get_enabled_managed_networks(db)?;
+    let managed_networks = if crate::edition::MANAGED_NET { db_get_enabled_managed_networks(db)? } else { Vec::new() };
     if !managed_networks.is_empty() {
         let ipv6_assignments = db_get_enabled_ipv6_assignments(db)?;
         let compiled = compile_managed_network_runtime(&managed_networks, &ipv6_assignments, &items, &snapshot.infos);

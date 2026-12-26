@@ -35,6 +35,7 @@ impl Plugin for Echo {
                 // A worker timer runs in the worker, where host methods
                 // are refused: report what kv.set said through a wake.
                 let denied = host.call("kv.set", json!(["timer", "local"])).err().map(|err| err.message().to_string());
+                std::thread::sleep(std::time::Duration::from_millis(msg.ctx.path("timer.payload.ms").as_u64().unwrap_or(0)));
                 host.post(&json!({
                     "local_timer": msg.ctx.path("timer.name").clone(),
                     "local": msg.ctx.path("timer.local").clone(),

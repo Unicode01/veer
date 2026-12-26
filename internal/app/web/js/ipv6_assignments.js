@@ -524,11 +524,12 @@
 
     app.populateInterfacePicker(el.ipv6TargetInterface, el.ipv6TargetPicker, el.ipv6TargetOptions, {
       items: getTargetInterfaceItems(el.ipv6ParentInterface.value),
-      preserveSelected: false,
+      // The parent takes the target's name on the way to a longer one.
+      preserveSelected: true,
       placeholder: app.t('interface.picker.placeholder')
     });
 
-    populateParentPrefixSelect(opts.preservePrefix ? el.ipv6ParentPrefix.value : '');
+    populateParentPrefixSelect(opts.preservePrefix ? el.ipv6ParentPrefix.value : opts.prefix || '');
     syncIPv6AssignedPrefixFromParentPrefix();
     app.updateIPv6AssignmentModeHint();
   };
@@ -682,7 +683,6 @@
     filteredList = app.sortByState(filteredList, st, app.getIPv6AssignmentSortValue);
     const list = app.paginateList(st, filteredList).items;
 
-    app.clearNode(el.ipv6AssignmentsBody);
     app.updateSortIndicators('ipv6AssignmentsTable', st);
     app.renderFilterMeta('ipv6Assignments', filteredList.length, st.data.length);
     app.renderPagination('ipv6Assignments', filteredList.length);
@@ -694,6 +694,7 @@
         showAction: st.data.length === 0 && !app.hasActiveFilters(st),
         filtered: app.hasActiveFilters(st)
       });
+      app.renderRows('ipv6Assignments', el.ipv6AssignmentsBody, []);
       app.toggleTableVisibility('ipv6AssignmentsTable', false);
       return;
     }
@@ -701,9 +702,9 @@
     app.hideEmptyState(el.noIPv6Assignments);
     app.toggleTableVisibility('ipv6AssignmentsTable', true);
 
-    const fragment = document.createDocumentFragment();
-    list.forEach((item) => {
+    const rows = list.map((item) => {
       const tr = document.createElement('tr');
+      tr.patchKey = item.id;
       const pending = app.isRowPending('ipv6-assignment', item.id);
       const toggleText = pending ? app.t('common.processing') : app.t(item.enabled === false ? 'common.enable' : 'common.disable');
       tr.className = pending ? 'row-pending' : '';
@@ -733,24 +734,28 @@
         {
           className: 'btn-delete-ipv6-assignment',
           text: app.t('common.delete'),
+          danger: true,
           dataset: { id: item.id },
           disabled: pending
         }
       ], pending), 'cell-actions'));
 
-      fragment.appendChild(tr);
+      return tr;
     });
 
-    el.ipv6AssignmentsBody.appendChild(fragment);
+    app.renderRows('ipv6Assignments', el.ipv6AssignmentsBody, rows);
   };
 
   app.loadIPv6Assignments = async function loadIPv6Assignments() {
+    if (!app.hasPart('ipv6-assignments')) return;
     try {
       app.state.ipv6Assignments.data = await app.apiCall('GET', '/api/ipv6-assignments');
+      app.noteListLoad(app.el.noIPv6Assignments);
       app.markDataFresh();
       app.renderIPv6AssignmentsTable();
     } catch (e) {
       if (e.message !== 'unauthorized') console.error('load ipv6 assignments:', e);
+      if (app.noteListLoad(app.el.noIPv6Assignments, e)) app.renderIPv6AssignmentsTable();
     }
   };
 
@@ -820,6 +825,7 @@
         app.refreshIPv6AssignmentInterfaceSelectors({ preservePrefix: true });
       }
       if (typeof app.updateIPv6AssignmentModeHint === 'function') app.updateIPv6AssignmentModeHint();
+      app.renderIPv6AssignmentsTable();
     };
   })(app.refreshLocalizedUI);
 })();

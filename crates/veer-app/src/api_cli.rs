@@ -10,12 +10,16 @@ use std::io::{Read, Write};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
 use veer_gocompat::fmt::quote;
+use veer_gocompat::strings::equal_fold;
 
 use crate::api_local::local_api_socket_path;
 use crate::api_read_only::{read_only_changed_by, read_read_only_file, record_active, unix_time_text, write_read_only_file, ReadOnlyRecord, ReadOnlyStatus, READ_ONLY_FILE_NAME, READ_ONLY_HEADER};
 
+/// Where the drop watch is (crate::drop_watch).
+const DROPS_PATH: &str = "/api/diagnostics/drops";
+
 /// The first words this module handles.
-pub const API_CLI_COMMANDS: &[&str] = &["readonly", "api", "rule", "site", "range", "egress-nat", "network", "reservation", "ipv6", "flows", "show"];
+pub const API_CLI_COMMANDS: &[&str] = &["readonly", "api", "rule", "site", "range", "egress-nat", "network", "reservation", "ipv6", "flows", "show", "drops"];
 
 /// The longest pause `veer readonly off --for` takes.
 pub const READ_ONLY_MAX_PAUSE_SECS: i64 = 7 * 24 * 3600;
@@ -25,6 +29,7 @@ pub const READ_ONLY_MAX_PAUSE_SECS: i64 = 7 * 24 * 3600;
 const VALUE_FLAGS: &[&str] = &[
     "install-dir",
     "socket",
+    "seconds",
     "data",
     "file",
     "set",
@@ -40,8 +45,14 @@ const VALUE_FLAGS: &[&str] = &[
     "egress-id",
     "in-interface",
     "in-ifindex",
+    "repository",
+    "name",
+    "metadata-url",
+    "targets-url",
+    "channel",
+    "root",
 ];
-const SWITCH_FLAGS: &[&str] = &["json", "help", "disabled"];
+const SWITCH_FLAGS: &[&str] = &["json", "help", "disabled", "yes", "remember-publisher", "purge-data", "force"];
 
 /// Flags anywhere among the arguments: `--name value`, `--name=value`,
 /// `-name`, `-d` (`--data`) and `-f` (`--file`); `--` ends them.
@@ -77,6 +88,7 @@ impl CliArgs {
                 "d" => "data",
                 "f" => "file",
                 "h" => "help",
+                "y" => "yes",
                 other => other,
             };
             if SWITCH_FLAGS.contains(&name) {
@@ -130,6 +142,11 @@ impl CliArgs {
             if !matches!(name.as_str(), "install-dir" | "socket") && !allowed.contains(&name.as_str()) {
                 bail!("flag --{name} does not apply here");
             }
+        }
+        // The other switches change nothing where they mean nothing; this
+        // one asks for something that would not happen.
+        if self.switch("disabled") && !allowed.contains(&"disabled") {
+            bail!("flag --disabled does not apply here");
         }
         Ok(())
     }
@@ -428,8 +445,12 @@ struct Kind {
     row: fn(&Value) -> Vec<String>,
     /// `POST <path>/enabled?id=&enabled=`.
     enabled_endpoint: bool,
-    /// `POST <path>/toggle?id=`.
+    /// `POST <path>/toggle?id=`. The API of such an object only turns it on
+    /// and off through these routes: it is created enabled, and an update
+    /// keeps the stored state whatever `enabled` says.
     toggle: bool,
+    /// The fields of a working `add`, for the usage.
+    example: &'static [&'static str],
 }
 
 const RULE: Kind = Kind {
@@ -452,6 +473,7 @@ const RULE: Kind = Kind {
     },
     enabled_endpoint: true,
     toggle: true,
+    example: &["in_ip=0.0.0.0", "in_port=8080", "out_ip=192.0.2.10", "out_port=80"],
 };
 
 const SITE: Kind = Kind {
@@ -475,6 +497,7 @@ const SITE: Kind = Kind {
     },
     enabled_endpoint: true,
     toggle: true,
+    example: &["domain=www.example.org", "backend_ip=192.0.2.10", "backend_http_port=80"],
 };
 
 const RANGE: Kind = Kind {
@@ -498,6 +521,7 @@ const RANGE: Kind = Kind {
     },
     enabled_endpoint: false,
     toggle: true,
+    example: &["in_ip=0.0.0.0", "start_port=10000", "end_port=10010", "out_ip=192.0.2.10"],
 };
 
 const EGRESS_NAT: Kind = Kind {
@@ -521,6 +545,7 @@ const EGRESS_NAT: Kind = Kind {
     },
     enabled_endpoint: false,
     toggle: true,
+    example: &["parent_interface=br-lan", "out_interface=eth0"],
 };
 
 const NETWORK: Kind = Kind {
@@ -571,6 +596,7 @@ const NETWORK: Kind = Kind {
     },
     enabled_endpoint: false,
     toggle: true,
+    example: &["name=lab", "bridge=br-lab", "ipv4_enabled=true", "ipv4_cidr=192.0.2.1/24"],
 };
 
 const RESERVATION: Kind = Kind {
@@ -582,6 +608,7 @@ const RESERVATION: Kind = Kind {
     row: |v| vec![text(v, "id"), text(v, "managed_network_id"), text(v, "mac_address"), text(v, "ipv4_address"), text(v, "remark")],
     enabled_endpoint: false,
     toggle: false,
+    example: &["managed_network_id=1", "mac_address=02:00:00:00:00:01", "ipv4_address=192.0.2.10"],
 };
 
 const IPV6: Kind = Kind {
@@ -604,6 +631,7 @@ const IPV6: Kind = Kind {
     },
     enabled_endpoint: false,
     toggle: false,
+    example: &["parent_interface=eth0", "target_interface=br-lab", "parent_prefix=2001:db8::/56", "assigned_prefix=2001:db8:0:1::/64"],
 };
 
 const KINDS: &[&Kind] = &[&RULE, &SITE, &RANGE, &EGRESS_NAT, &NETWORK, &RESERVATION, &IPV6];
@@ -650,6 +678,68 @@ fn object_input(args: &CliArgs, stdin: &mut dyn Read) -> Result<Map<String, Valu
     }
 }
 
+/// `object` with `fields` in their own spelling. The API takes them in any
+/// case, so `Enabled` would get past what is done with `enabled` here.
+fn own_names(object: Map<String, Value>, fields: &[&str]) -> Result<Map<String, Value>> {
+    let mut out = Map::new();
+    for (name, value) in object {
+        let name = fields.iter().chain(&["id"]).find(|field| equal_fold(field, &name)).map_or(name, |field| field.to_string());
+        if out.contains_key(&name) {
+            bail!("{} is there twice", quote(&name));
+        }
+        out.insert(name, value);
+    }
+    Ok(out)
+}
+
+const RULE_BATCH_FIELDS: &[&str] = &["create", "update", "delete_ids", "set_enabled"];
+
+/// A rule batch that does what it says: the API ignores `enabled` in a rule
+/// to create or to update. The first is refused; the second goes to
+/// `set_enabled`, which the API applies together with the rest.
+fn rule_batch(kind: &Kind, body: Map<String, Value>) -> Result<Value> {
+    let mut body = own_names(body, RULE_BATCH_FIELDS)?;
+    for rule in objects(body.get_mut("create")) {
+        *rule = own_names(std::mem::take(rule), kind.fields)?;
+        if enabled_input(kind, rule)? == Some(false) {
+            bail!("a rule is always added enabled: leave \"enabled\" out of \"create\", then run veer rule disable ID");
+        }
+    }
+    let mut switches = Vec::new();
+    for rule in objects(body.get_mut("update")) {
+        *rule = own_names(std::mem::take(rule), kind.fields)?;
+        if let Some(want) = enabled_input(kind, rule)? {
+            rule.remove("enabled");
+            switches.push((rule.get("id").cloned().unwrap_or_default(), want));
+        }
+    }
+    let mut given = Vec::new();
+    for switch in objects(body.get_mut("set_enabled")) {
+        *switch = own_names(std::mem::take(switch), &["enabled"])?;
+        given.push((switch.get("id").cloned().unwrap_or_default(), switch.get("enabled") == Some(&Value::Bool(true))));
+    }
+    for (id, want) in switches {
+        match given.iter().find(|(other, _)| *other == id) {
+            Some((_, same)) if *same == want => {}
+            Some(_) => bail!("\"update\" and \"set_enabled\" disagree about rule {id}"),
+            None => {
+                let list = body.entry("set_enabled").or_insert_with(|| json!([]));
+                if list.is_null() {
+                    *list = json!([]);
+                }
+                let Some(list) = list.as_array_mut() else { bail!("\"set_enabled\" must be a list") };
+                list.push(json!({"id": id, "enabled": want}));
+            }
+        }
+    }
+    Ok(Value::Object(body))
+}
+
+/// The objects of a JSON list; what else is there is for the API to refuse.
+fn objects(list: Option<&mut Value>) -> impl Iterator<Item = &mut Map<String, Value>> {
+    list.and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut)
+}
+
 fn run_kind(kind: &Kind, args: &CliArgs, client: &Client, stdin: &mut dyn Read, out: &mut dyn Write) -> Result<()> {
     let sub = args.positional.first().map(String::as_str).unwrap_or("list");
     match sub {
@@ -672,11 +762,18 @@ fn run_kind(kind: &Kind, args: &CliArgs, client: &Client, stdin: &mut dyn Read, 
         "add" | "create" => {
             args.only(&["data", "file", "set"])?;
             args.no_more_args(1)?;
-            let mut object = object_input(args, stdin)?;
+            let mut object = own_names(object_input(args, stdin)?, kind.fields)?;
             object.remove("id");
             apply_sets(kind, &mut object, &args.values("set"))?;
             if object.is_empty() {
                 bail!("nothing to add: give --set field=value or --file");
+            }
+            match enabled_input(kind, &object)? {
+                Some(false) if kind.toggle => bail!("a {0} is always added enabled: leave \"enabled\" out, then run veer {0} disable ID", kind.noun),
+                None if !kind.toggle && kind.fields.contains(&"enabled") => {
+                    object.insert("enabled".into(), Value::Bool(true));
+                }
+                _ => {}
             }
             let created = client.json("POST", kind.path, Some(&Value::Object(object)))?;
             report_change(out, args, &created, &format!("added {}", kind.noun))
@@ -686,21 +783,43 @@ fn run_kind(kind: &Kind, args: &CliArgs, client: &Client, stdin: &mut dyn Read, 
             args.no_more_args(2)?;
             let id = parse_id(args.arg(1, "the id")?, kind)?;
             let current = find_record(client, kind, id)?;
-            let mut object: Map<String, Value> = kind.fields.iter().filter_map(|f| current.get(*f).map(|v| (f.to_string(), v.clone()))).collect();
-            let input = object_input(args, stdin)?;
-            let sets = args.values("set");
-            if input.is_empty() && sets.is_empty() {
+            let mut changes = own_names(object_input(args, stdin)?, kind.fields)?;
+            changes.remove("id");
+            apply_sets(kind, &mut changes, &args.values("set"))?;
+            if changes.is_empty() {
                 bail!("nothing to change: give --set field=value or --file");
             }
-            for (field, value) in input {
-                if field != "id" {
-                    object.insert(field, value);
-                }
+            let mut switch = enabled_input(kind, &changes)?;
+            if kind.toggle {
+                changes.remove("enabled");
+                switch = switch.filter(|want| current.get("enabled").and_then(Value::as_bool) != Some(*want));
+            } else {
+                switch = None;
             }
-            apply_sets(kind, &mut object, &sets)?;
-            object.insert("id".into(), Value::from(id));
-            let updated = client.json("PUT", kind.path, Some(&Value::Object(object)))?;
-            report_change(out, args, &updated, &format!("updated {} {id}", kind.noun))
+            // Off before the other changes and on after them: what is
+            // switched on or off never runs with half of an update.
+            if switch == Some(false) {
+                set_enabled(kind, client, id, false)?;
+            }
+            let mut answer = Value::Null;
+            if !changes.is_empty() {
+                let mut object: Map<String, Value> = kind.fields.iter().filter_map(|f| current.get(*f).map(|v| (f.to_string(), v.clone()))).collect();
+                object.extend(changes);
+                object.insert("id".into(), Value::from(id));
+                answer = client.json("PUT", kind.path, Some(&Value::Object(object))).map_err(|err| match switch {
+                    Some(false) => anyhow!("{} {id} is disabled now, but its other fields did not change: {err:#}", kind.noun),
+                    _ => err,
+                })?;
+                if switch == Some(true) {
+                    set_enabled(kind, client, id, true).map_err(|err| anyhow!("{} {id} is updated, but still disabled: {err:#}", kind.noun))?;
+                }
+            } else if switch == Some(true) {
+                set_enabled(kind, client, id, true)?;
+            }
+            if args.switch("json") && (switch.is_some() || answer.is_null()) {
+                answer = find_record(client, kind, id)?;
+            }
+            report_change(out, args, &answer, &format!("updated {} {id}", kind.noun))
         }
         "delete" | "rm" | "remove" => {
             args.only(&[])?;
@@ -727,25 +846,37 @@ fn run_kind(kind: &Kind, args: &CliArgs, client: &Client, stdin: &mut dyn Read, 
         "validate" if kind.noun == "rule" => {
             args.only(&["data", "file", "set"])?;
             args.no_more_args(1)?;
-            let mut object = object_input(args, stdin)?;
+            let object = object_input(args, stdin)?;
             // A batch as it is; one rule as a rule to create (or to update,
             // with an id).
-            let body = if ["create", "update", "delete_ids", "set_enabled"].iter().any(|k| object.contains_key(*k)) {
+            let body = if object.keys().any(|key| RULE_BATCH_FIELDS.iter().any(|field| equal_fold(field, key))) {
                 if !args.values("set").is_empty() {
                     bail!("--set goes with one rule, not a batch");
                 }
-                Value::Object(object)
+                object
             } else {
+                let mut object = own_names(object, kind.fields)?;
                 apply_sets(kind, &mut object, &args.values("set"))?;
                 let op = if object.contains_key("id") { "update" } else { "create" };
-                json!({ op: [Value::Object(object)] })
+                Map::from_iter([(op.to_string(), json!([object]))])
             };
-            print_json(out, &client.json("POST", "/api/rules/validate", Some(&body))?)
+            let body = rule_batch(kind, body)?;
+            // The answer is a 200 either way; a script goes by the exit code.
+            let answer = client.json("POST", "/api/rules/validate", Some(&body))?;
+            print_json(out, &answer)?;
+            if answer.get("valid").and_then(Value::as_bool) != Some(true) {
+                bail!("not valid: {}", or_dash(text(&answer, "error")));
+            }
+            Ok(())
         }
         "batch" if kind.noun == "rule" => {
             args.only(&["data", "file"])?;
             args.no_more_args(1)?;
-            let Some(body) = input_json(args, stdin)? else { bail!("rule batch reads its operations from --file or --data") };
+            let body = object_input(args, stdin)?;
+            if body.is_empty() {
+                bail!("rule batch reads its operations from --file or --data");
+            }
+            let body = rule_batch(kind, body)?;
             print_json(out, &client.json("POST", "/api/rules/batch", Some(&body))?)
         }
         "candidates" if kind.noun == "reservation" => {
@@ -771,6 +902,15 @@ fn run_kind(kind: &Kind, args: &CliArgs, client: &Client, stdin: &mut dyn Read, 
             print_json(out, &client.json("POST", &format!("/api/managed-networks/persist-bridge?id={id}"), None)?)
         }
         other => bail!("unknown {} command {} (see veer {} help)", kind.noun, quote(other), kind.noun),
+    }
+}
+
+/// The `enabled` of an object to add or of the fields to change.
+fn enabled_input(kind: &Kind, object: &Map<String, Value>) -> Result<Option<bool>> {
+    match object.get("enabled") {
+        Some(Value::Bool(want)) if kind.fields.contains(&"enabled") => Ok(Some(*want)),
+        Some(_) if kind.fields.contains(&"enabled") => bail!("enabled is true or false"),
+        _ => Ok(None),
     }
 }
 
@@ -851,6 +991,7 @@ fn run_show(args: &CliArgs, client: &Client, out: &mut dyn Write) -> Result<()> 
             Some(groups) => format!("/api/dataplane/accounting?groups={}", query_escape(groups)),
             None => "/api/dataplane/accounting".to_string(),
         },
+        "latency" => "/api/dataplane/latency".to_string(),
         "stats" => {
             let of = args.arg(1, "what to show stats of (rules, sites, ranges, egress-nats)")?;
             match of {
@@ -863,6 +1004,75 @@ fn run_show(args: &CliArgs, client: &Client, out: &mut dyn Write) -> Result<()> 
     };
     args.no_more_args(if what == "stats" { 2 } else { 1 })?;
     print_json(out, &client.json("GET", &path, None)?)
+}
+
+/// Watches packet drops and prints them once the watch is over.
+fn run_drops(args: &CliArgs, client: &Client, out: &mut dyn Write) -> Result<()> {
+    args.only(&["seconds"])?;
+    args.no_more_args(0)?;
+    let mut body = Map::new();
+    if let Some(seconds) = args.value("seconds") {
+        let seconds = seconds.parse::<u64>().ok().filter(|n| *n > 0).ok_or_else(|| anyhow!("--seconds wants a number above 0"))?;
+        body.insert("seconds".into(), seconds.into());
+    }
+    let mut view = client.json("POST", DROPS_PATH, Some(&Value::Object(body)))?;
+    while text(&view, "state") == "running" {
+        let number = |field: &str| view.get(field).and_then(Value::as_f64).unwrap_or(0.0);
+        let left = (number("seconds") - number("elapsed_seconds")).clamp(0.1, 60.0);
+        std::thread::sleep(std::time::Duration::from_secs_f64(left));
+        view = client.json("GET", DROPS_PATH, None)?;
+    }
+    if args.switch("json") {
+        print_json(out, &view)?;
+    }
+    if let Some(err) = view.get("error").and_then(Value::as_str) {
+        bail!("{err}");
+    }
+    if args.switch("json") {
+        return Ok(());
+    }
+    let entries = view.get("entries").and_then(Value::as_array).cloned().unwrap_or_default();
+    if entries.is_empty() {
+        writeln!(out, "no packets dropped in {} s", text(&view, "elapsed_seconds"))?;
+    } else {
+        let rows: Vec<Vec<String>> = entries.iter().map(drop_row).collect();
+        print_table(out, &["PACKETS", "REASON", "FUNCTION", "INTERFACE", "PROTOCOL", "FIRST PACKET"], &rows)?;
+    }
+    for card in view.get("cards").and_then(Value::as_array).into_iter().flatten() {
+        writeln!(out, "{}: the card counted {} missed, {} receive errors, {} send errors", text(card, "interface"), text(card, "rx_missed"), text(card, "rx_errors"), text(card, "tx_errors"))?;
+    }
+    for (field, what) in [
+        ("entries_left_out", "more lines not shown"),
+        ("not_recorded", "packets not listed: too many different ones"),
+        ("other_namespaces", "packets dropped in other network namespaces (containers)"),
+    ] {
+        if let Some(count) = view.get(field).and_then(Value::as_u64).filter(|count| *count > 0) {
+            writeln!(out, "{count} {what}")?;
+        }
+    }
+    Ok(())
+}
+
+/// One line of the drops table.
+fn drop_row(entry: &Value) -> Vec<String> {
+    let reason = match (text(entry, "reason"), text(entry, "reason_code")) {
+        (name, code) if name.is_empty() && !code.is_empty() => format!("#{code}"),
+        (name, _) => name,
+    };
+    let interface = match (text(entry, "interface"), entry.get("ifindex").and_then(Value::as_u64)) {
+        (name, Some(index)) if name.is_empty() && index != 0 => format!("#{index}"),
+        (name, _) => name,
+    };
+    let protocol = [text(entry, "protocol"), text(entry, "transport")].iter().filter(|part| !part.is_empty()).cloned().collect::<Vec<_>>().join(" ");
+    let first = entry.get("example").cloned().unwrap_or_default();
+    let end = |address: &str, port: &str| match (text(&first, address), text(&first, port)) {
+        (address, port) if port.is_empty() => address,
+        (address, port) if address.contains(':') => format!("[{address}]:{port}"),
+        (address, port) => format!("{address}:{port}"),
+    };
+    let (source, destination) = (end("source", "source_port"), end("destination", "destination_port"));
+    let first = if source.is_empty() { String::new() } else { format!("{source} > {destination}") };
+    vec![text(entry, "packets"), or_dash(reason), or_dash(text(entry, "function")), or_dash(interface), or_dash(protocol), or_dash(first)]
 }
 
 fn run_flows(args: &CliArgs, client: &Client, out: &mut dyn Write) -> Result<()> {
@@ -1000,7 +1210,7 @@ fn run_plugin(sub: &str, args: &CliArgs, client: &Client, stdin: &mut dyn Read, 
             print_json(out, &client.json("GET", &path, None)?)
         }
         "record-set" => {
-            args.only(&["data", "file"])?;
+            args.only(&["data", "file", "disabled"])?;
             args.no_more_args(3)?;
             let id = path_segment(args.arg(0, "the plugin id")?, "plugin id")?;
             let resource = path_segment(args.arg(1, "the resource id")?, "resource id")?;
@@ -1170,6 +1380,7 @@ pub fn run_api_command_with(command: &str, args: &CliArgs, transport: &dyn ApiTr
         "api" => run_raw_api(args, &client, stdin, out),
         "show" => run_show(args, &client, out),
         "flows" => run_flows(args, &client, out),
+        "drops" => run_drops(args, &client, out),
         noun => match kind(noun) {
             Some(kind) => run_kind(kind, args, &client, stdin, out),
             None => bail!("unknown command {}", quote(noun)),
@@ -1177,8 +1388,12 @@ pub fn run_api_command_with(command: &str, args: &CliArgs, transport: &dyn ApiTr
     }
 }
 
-/// `veer plugin <PLUGIN_API_COMMANDS>` with an injected transport (tests).
+/// `veer plugin <PLUGIN_API_COMMANDS or PLUGIN_INSTALL_COMMANDS>` with an
+/// injected transport (tests).
 pub fn run_plugin_api_command_with(sub: &str, args: &CliArgs, transport: &dyn ApiTransport, stdin: &mut dyn Read, out: &mut dyn Write) -> Result<()> {
+    if PLUGIN_INSTALL_COMMANDS.contains(&sub) {
+        return plugin_install::run_plugin_install(sub, args, &Client { transport }, stdin, out);
+    }
     run_plugin(sub, args, &Client { transport }, stdin, out)
 }
 
@@ -1214,11 +1429,35 @@ pub fn run_api_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
     (true, result)
 }
 
-/// `veer plugin <sub>` for [`PLUGIN_API_COMMANDS`].
+/// `veer plugin <sub>` for [`PLUGIN_API_COMMANDS`] and
+/// [`PLUGIN_INSTALL_COMMANDS`].
 pub fn run_plugin_api_cli(sub: &str, rest: &[String], stdout: &mut dyn Write) -> Result<()> {
+    if rest.first().map(String::as_str) == Some("help") {
+        return write_plugin_command_usage(sub, stdout);
+    }
     let parsed = CliArgs::parse(rest)?;
+    if parsed.switch("help") {
+        return write_plugin_command_usage(sub, stdout);
+    }
     let transport = socket_transport(&parsed)?;
     run_plugin_api_command_with(sub, &parsed, &transport, &mut std::io::stdin(), stdout)
+}
+
+/// The usage of one `veer plugin` command: its lines of the full usage.
+fn write_plugin_command_usage(sub: &str, w: &mut dyn Write) -> Result<()> {
+    writeln!(w, "Usage:")?;
+    let mut shown = false;
+    for line in PLUGIN_API_USAGE.lines().chain(PLUGIN_INSTALL_USAGE.lines()) {
+        // Lines that go on with a command are indented further.
+        if let Some(command) = line.strip_prefix("  veer plugin ") {
+            shown = command.split(' ').next().unwrap_or_default().split('|').any(|name| name == sub);
+        }
+        if shown {
+            writeln!(w, "{line}")?;
+        }
+    }
+    w.write_all(CONNECTION_USAGE.as_bytes())?;
+    Ok(())
 }
 
 pub fn write_api_cli_usage(command: &str, w: &mut dyn Write) {
@@ -1227,6 +1466,7 @@ pub fn write_api_cli_usage(command: &str, w: &mut dyn Write) {
         "api" => API_USAGE.to_string(),
         "show" => SHOW_USAGE.to_string(),
         "flows" => FLOWS_USAGE.to_string(),
+        "drops" => DROPS_USAGE.to_string(),
         noun => kind_usage(noun),
     };
     let _ = w.write_all(text.as_bytes());
@@ -1264,13 +1504,13 @@ prints the JSON answer. METHOD defaults to GET.
 Examples:
   veer api /api/rules
   veer api POST /api/rules/toggle?id=3
-  veer api PUT /api/plugins/wan_core/resources/settings/main --file settings.json
+  veer api PUT /api/plugins/dns_core/resources/settings/default --file settings.json
 ";
 
 const SHOW_USAGE: &str = "Usage:
   veer show interfaces | host-network | tags | workers | runtime | kernel-memory
   veer show egress-targets | devices | conns | plugin-sdk-contract
-  veer show accounting [--groups 1,2]
+  veer show latency | accounting [--groups 1,2]
   veer show stats rules | sites | ranges | egress-nats
 
 Prints what the panel shows, as JSON.
@@ -1282,6 +1522,14 @@ const FLOWS_USAGE: &str = "Usage:
 
 Ends the active flows that match every given selector; their next packet
 is classified again.
+";
+
+const DROPS_USAGE: &str = "Usage:
+  veer drops [--seconds N]
+
+Watches the packets the kernel drops for N seconds (10; 60 at most) and
+lists them by reason, kernel function, interface and protocol, with the
+first packet of each. The kernel gives reasons from Linux 5.17 on.
 ";
 
 fn kind_usage(noun: &str) -> String {
@@ -1302,13 +1550,14 @@ fn kind_usage(noun: &str) -> String {
         text.push_str(&format!("  veer {noun} toggle ID\n"));
     }
     match noun {
-        "rule" => text.push_str("  veer rule validate [--set FIELD=VALUE ...] [--file FILE]\n  veer rule batch --file FILE\n"),
+        "rule" => text.push_str("  veer rule validate [--set FIELD=VALUE ...] [--file FILE]   (fails when it is not valid)\n  veer rule batch --file FILE\n"),
         "network" => text.push_str("  veer network status\n  veer network reload\n  veer network repair\n  veer network persist-bridge ID\n"),
         "reservation" => text.push_str("  veer reservation candidates\n"),
         _ => {}
     }
+    let example: String = kind.example.iter().map(|set| format!(" --set {set}")).collect();
     text.push_str(&format!(
-        "\nFields: {}.\nupdate changes only the fields given. A --set value is text for text\nfields and JSON (true, false, a number) for the others.\n",
+        "\nExample:\n  veer {noun} add{example}\n\nFields: {}.\nupdate changes only the fields given. A --set value is text for text\nfields and JSON (true, false, a number) for the others.\n",
         kind.fields[1..].join(", ")
     ));
     text
@@ -1325,6 +1574,11 @@ pub const PLUGIN_API_USAGE: &str = "  veer plugin list                         i
   veer plugin record-set ID RESOURCE KEY (--data JSON|--file FILE) [--disabled]
   veer plugin record-delete ID RESOURCE KEY
 ";
+
+mod plugin_install;
+mod token_keys;
+pub use token_keys::{run_token_key_cli, run_token_key_command_with, TOKEN_KEY_COMMANDS};
+pub use plugin_install::{PLUGIN_INSTALL_COMMANDS, PLUGIN_INSTALL_USAGE};
 
 #[cfg(test)]
 mod tests;

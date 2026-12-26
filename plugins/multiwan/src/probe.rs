@@ -10,10 +10,23 @@
 use std::net::IpAddr;
 use std::time::Instant;
 
+use crate::monotonic_ms;
+
 use veer_plugin::js::{self, get as g};
 use veer_plugin::{json, Host, Value};
 
 use crate::config::{parse_tcp_target, text};
+
+/// The longest a probe job may take over all its targets. The host stops a
+/// handler after 20 s, and a job that is stopped reports nothing.
+pub const PROBE_BUDGET_MS: u64 = 15_000;
+/// The host takes no shorter wait for a ping.
+const MIN_TIMEOUT_MS: u64 = 200;
+
+/// How long the job of a WAN with that many targets may take.
+pub fn probe_budget_ms(timeout_ms: u64, targets: usize) -> u64 {
+    timeout_ms.saturating_mul(targets.max(1) as u64).clamp(MIN_TIMEOUT_MS, PROBE_BUDGET_MS)
+}
 
 /// Outcome of a single WAN health probe run (across 1..=4 targets, ANY-pass).
 #[derive(Clone, Debug, PartialEq)]
@@ -110,8 +123,8 @@ fn probe_http_target(
         "url": url,
         "interface": interface,
         "timeout_ms": timeout_ms,
-        "max_response_bytes": 4096,
-        "response_body": "text",
+        "max_response_bytes": 65536,
+        "response_body": "hex",
         "follow_redirects": false,
     });
     if !source_ip.is_empty() {
@@ -124,7 +137,7 @@ fn probe_http_target(
     let resp = host
         .call("net.http.request", json!([req]))
         .map_err(|e| e.to_string())?;
-    let status = js::number(g(&resp, "status")) as u64;
+    let status = js::number(g(&resp, "status_code")) as u64;
     let ok = if expected_status == 0 {
         (200..=399).contains(&status)
     } else {
@@ -133,9 +146,7 @@ fn probe_http_target(
     if !ok {
         return Err(format!("unexpected HTTP status {status}"));
     }
-    let reported = js::number(g(&resp, "elapsed_ms")) as u64;
-    let rtt = if reported > 0 { reported } else { started.elapsed().as_millis().max(1) as u64 };
-    Ok(rtt)
+    Ok(started.elapsed().as_millis().max(1) as u64)
 }
 
 fn resolve_tcp_ip(
@@ -160,19 +171,9 @@ fn resolve_tcp_ip(
     let resp = host
         .call("net.dns.lookup", json!([opts]))
         .map_err(|e| format!("dns lookup failed: {e}"))?;
-    for key in ["addresses", "records", "ips"] {
-        for item in js::array(g(&resp, key)) {
-            let raw = match &item {
-                Value::String(s) => s.as_str(),
-                Value::Object(_) => text(&item, "ip").max(text(&item, "address")).max(text(&item, "value")),
-                _ => "",
-            };
-            if let Ok(ip) = raw.parse::<IpAddr>() {
-                return Ok(ip);
-            }
-        }
-    }
-    Err(format!("dns lookup returned no IP for {target_host}"))
+    let records = js::array(g(&resp, "records"));
+    let mut addresses = records.iter().filter_map(|record| js::text(record).parse::<IpAddr>().ok());
+    addresses.next().ok_or_else(|| format!("dns lookup returned no IP for {target_host}"))
 }
 
 fn probe_tcp_target(
@@ -185,7 +186,10 @@ fn probe_tcp_target(
     timeout_ms: u64,
 ) -> std::result::Result<u64, String> {
     let parsed = parse_tcp_target(raw_target, default_port).map_err(|e| e.to_string())?;
+    let begun = monotonic_ms();
     let ip = resolve_tcp_ip(host, interface, resolver_ip, &parsed.host, timeout_ms)?;
+    // The name and the connection share the time of the target.
+    let timeout_ms = timeout_ms.saturating_sub(monotonic_ms().saturating_sub(begun)).max(MIN_TIMEOUT_MS);
     let network = if ip.is_ipv6() { "tcp6" } else { "tcp4" };
     let mut req = json!({
         "network": network,
@@ -210,11 +214,18 @@ fn probe_tcp_target(
     Ok(rtt)
 }
 
+/// Whether an interface can carry traffic: switched on and with a carrier. A
+/// pulled cable leaves `up` as it is and shows in `oper_state` only; links
+/// without a carrier of their own (TUN, PPP, dummy) say "unknown" there.
+pub fn link_usable(link: &Value) -> bool {
+    js::is_true(g(link, "up")) && !matches!(text(link, "oper_state"), "down" | "lower-layer-down" | "not-present")
+}
+
 fn probe_link(host: &Host, interface: &str) -> std::result::Result<u64, String> {
     let link = host
-        .call("net.link.get", json!([{"name": interface}]))
+        .call("net.link.get", json!([interface]))
         .map_err(|e| format!("link check failed: {e}"))?;
-    if js::is_true(g(&link, "up")) {
+    if link_usable(&link) {
         Ok(1)
     } else {
         Err(format!("link {interface} is down"))
@@ -265,8 +276,8 @@ pub fn execute_probe_job(host: &Host, job: &Value, checked_at: u64) -> ProbeOutc
     }
 
     // Check link presence first so we fail fast when carrier is absent.
-    if let Ok(link) = host.call("net.link.get", json!([{"name": interface}])) {
-        if !link.is_null() && !js::is_true(g(&link, "up")) {
+    if let Ok(link) = host.call("net.link.get", json!([interface])) {
+        if !link.is_null() && !link_usable(&link) {
             return ProbeOutcome {
                 ok: false,
                 rtt_ms: None,
@@ -295,9 +306,13 @@ pub fn execute_probe_job(host: &Host, job: &Value, checked_at: u64) -> ProbeOutc
         };
     }
 
+    let begun = monotonic_ms();
     let mut last_err = String::new();
     let mut last_target = String::new();
-    for target in &targets {
+    for (index, target) in targets.iter().enumerate() {
+        // Every target gets its turn, however long the others took.
+        let left = PROBE_BUDGET_MS.saturating_sub(monotonic_ms().saturating_sub(begun));
+        let timeout_ms = timeout_ms.min(left / (targets.len() - index) as u64).max(MIN_TIMEOUT_MS);
         last_target = target.clone();
         let res = match mode {
             "ping" => probe_icmp_target(host, interface, source_ip, target, timeout_ms),
@@ -353,6 +368,43 @@ pub struct WanHealth {
     pub total_failures: u64,
 }
 
+/// The room for the error of a check in the host's JSON: the other end writes
+/// it, and an answer holds one for each line and event.
+const ERROR_ROOM: usize = 200;
+
+/// The bytes the host's JSON has for `text`.
+pub fn json_len(text: &str) -> usize {
+    text.chars().map(json_cost).sum()
+}
+
+fn json_cost(c: char) -> usize {
+    match c {
+        '&' | '<' | '>' => 6,
+        '"' | '\\' => 2,
+        c if c.is_control() => 6,
+        c => c.len_utf8(),
+    }
+}
+
+/// `text` on one line, as far as it fits into `room` bytes of JSON.
+pub fn cut(text: &str, room: usize) -> String {
+    let line = || text.chars().map(|c| if c.is_control() { ' ' } else { c });
+    let mut used = 0;
+    let fits = line().take_while(|c| {
+        used += json_cost(*c);
+        used <= room
+    });
+    let mut out: String = fits.collect();
+    if out.chars().count() < line().count() {
+        out.push('…');
+    }
+    out
+}
+
+pub fn cut_error(error: &str) -> String {
+    cut(error, ERROR_ROOM)
+}
+
 impl Default for WanHealth {
     fn default() -> Self {
         Self {
@@ -399,7 +451,7 @@ impl WanHealth {
         }
         h.last_target = text(v, "last_target").to_string();
         h.last_reason = text(v, "last_reason").to_string();
-        h.last_error = text(v, "last_error").to_string();
+        h.last_error = cut_error(text(v, "last_error"));
         h.last_checked_at = js::number(g(v, "last_checked_at")) as u64;
         h.last_transition_at = js::number(g(v, "last_transition_at")) as u64;
         h.total_probes = js::number(g(v, "total_probes")) as u64;
@@ -442,7 +494,7 @@ impl WanHealth {
         self.last_checked_at = outcome.checked_at;
         self.last_target = outcome.target.clone();
         self.last_reason = outcome.reason.clone();
-        self.last_error = outcome.error.clone();
+        self.last_error = cut_error(&outcome.error);
 
         if outcome.ok {
             self.consecutive_ok = self.consecutive_ok.saturating_add(1);

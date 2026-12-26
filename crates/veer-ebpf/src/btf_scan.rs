@@ -189,6 +189,71 @@ impl<'a> Graph<'a> {
     }
 }
 
+/// BTF_KIND_FLAG of a struct or union: its members' offsets carry the size
+/// of bit fields in the top byte.
+const KIND_FLAG: u32 = 1 << 31;
+
+impl Graph<'_> {
+    /// The type ID of the struct, union or enum `name` in the base blob.
+    fn find_type(&self, kinds: &[u32], name: &str) -> Option<u32> {
+        self.base
+            .types
+            .iter()
+            .position(|t| kinds.contains(&t.kind) && t.vlen != 0 && self.base.string(t.name_off) == Some(name))
+            .map(|i| i as u32 + 1)
+    }
+
+    /// The bit offset and type of the member `name` of a struct or union,
+    /// looked for in its unnamed members too. None for a bit field.
+    fn member(&self, id: u32, name: &str, depth: u32) -> Option<(u32, u32)> {
+        let (blob, record) = self.get(self.underlying(id))?;
+        if !matches!(record.kind, KIND_STRUCT | KIND_UNION) || depth > 16 {
+            return None;
+        }
+        let flagged = blob.u32(record.at + 4) & KIND_FLAG != 0;
+        for index in 0..record.vlen as usize {
+            let at = record.at + 12 + index * 12;
+            let (name_off, member_type, raw) = (blob.u32(at), blob.u32(at + 4), blob.u32(at + 8));
+            let (bits, width) = if flagged { (raw & 0x00ff_ffff, raw >> 24) } else { (raw, 0) };
+            if name_off != 0 {
+                if blob.string(name_off) == Some(name) {
+                    return (width == 0).then_some((bits, member_type));
+                }
+            } else if let Some((inner, inner_type)) = self.member(member_type, name, depth + 1) {
+                return Some((bits + inner, inner_type));
+            }
+        }
+        None
+    }
+
+    /// The byte offset of `path` in the struct `name`: each step names a
+    /// member of the struct the one before is made of (no pointer is
+    /// followed).
+    pub fn member_offset(&self, name: &str, path: &[&str]) -> Option<u32> {
+        let mut id = self.find_type(&[KIND_STRUCT], name)?;
+        let mut bits = 0;
+        for step in path {
+            let (offset, member_type) = self.member(id, step, 0)?;
+            bits += offset;
+            id = member_type;
+        }
+        (bits % 8 == 0).then_some(bits / 8)
+    }
+
+    /// The names and values of the enum `name`.
+    pub fn enumerators(&self, name: &str) -> Option<Vec<(String, u32)>> {
+        let (blob, record) = self.get(self.find_type(&[KIND_ENUM], name)?)?;
+        Some(
+            (0..record.vlen as usize)
+                .filter_map(|index| {
+                    let at = record.at + 12 + index * 8;
+                    Some((blob.string(blob.u32(at))?.to_string(), blob.u32(at + 4)))
+                })
+                .collect(),
+        )
+    }
+}
+
 /// The type ID of the FUNC named `name` in vmlinux BTF.
 pub fn find_func(vmlinux: &Blob<'_>, name: &str) -> Option<u32> {
     Graph::standalone(vmlinux).find_func(name)
@@ -385,5 +450,41 @@ pub(crate) mod tests {
         set_func_static(&mut data, 5).unwrap();
         let blob = Blob::parse(&data).unwrap();
         assert!(!is_global_context_function(&blob, 5));
+    }
+
+    #[test]
+    fn member_offsets_and_enumerators() {
+        // 1 int; 2 struct inner {int a@0; int b@32}; 3 union {inner u@0} unnamed;
+        // 4 struct outer {int first@0; unnamed union@64; int bits:3@128}
+        // (bit fields flagged); 5 typedef outer_t -> 4; 6 struct holder
+        // {outer_t o@32}; 7 enum reason {NONE = 0, LOST = 7};
+        // 8 a forward declaration of outer without members.
+        let strings = b"\0int\0inner\0a\0b\0u\0outer\0first\0bits\0outer_t\0holder\0o\0reason\0NONE\0LOST\0";
+        let name = |text: &str| {
+            let padded = [&[0u8][..], text.as_bytes(), &[0u8]].concat();
+            strings.windows(padded.len()).position(|w| w == padded).unwrap() as u32 + 1
+        };
+        // build() puts vlen beside the kind; the flag goes into it too.
+        let types = vec![
+            (KIND_INT, 0, name("int"), 4, vec![32]),
+            (KIND_STRUCT, 2, name("inner"), 8, vec![name("a"), 1, 0, name("b"), 1, 32]),
+            (KIND_UNION, 1, 0, 8, vec![name("u"), 2, 0]),
+            (KIND_STRUCT, 3 | KIND_FLAG, name("outer"), 20, vec![name("first"), 1, 0, 0, 3, 64, name("bits"), 1, (3 << 24) | 128]),
+            (KIND_TYPEDEF, 0, name("outer_t"), 4, vec![]),
+            (KIND_STRUCT, 1, name("holder"), 24, vec![name("o"), 5, 32]),
+            (KIND_ENUM, 2, name("reason"), 4, vec![name("NONE"), 0, name("LOST"), 7]),
+            (KIND_STRUCT, 0, name("outer"), 0, vec![]),
+        ];
+        let data = build(&types, strings);
+        let blob = Blob::parse(&data).unwrap();
+        let graph = Graph::standalone(&blob);
+        assert_eq!(graph.member_offset("outer", &["first"]), Some(0));
+        assert_eq!(graph.member_offset("outer", &["u", "b"]), Some(12));
+        assert_eq!(graph.member_offset("holder", &["o", "u", "b"]), Some(16));
+        assert_eq!(graph.member_offset("outer", &["bits"]), None);
+        assert_eq!(graph.member_offset("outer", &["missing"]), None);
+        assert_eq!(graph.member_offset("missing", &["first"]), None);
+        assert_eq!(graph.enumerators("reason"), Some(vec![("NONE".to_string(), 0), ("LOST".to_string(), 7)]));
+        assert_eq!(graph.enumerators("outer"), None);
     }
 }

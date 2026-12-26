@@ -32,6 +32,8 @@
     .mwan-page .veer-table td.mwan-cell-wrap { min-width: 9em; white-space: normal; overflow-wrap: anywhere; }
     .mwan-cell-wrap strong { overflow-wrap: anywhere; }
     .mwan-row-actions { min-width: 12em; }
+    @media (min-width: 1100px) { .mwan-row-actions { min-width: 18.5em; } }
+    .mwan-traffic > span { display: block; white-space: nowrap; }
     @media (max-width: 960px) {
       .mwan-form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
@@ -63,7 +65,7 @@
           else if (props[key] !== undefined) own[key] = props[key];
         });
         // Form controls get the host's input style unless they ask for another.
-        if (!opts.className && (tag === 'select' || tag === 'textarea' || (tag === 'input' && own.type !== 'checkbox'))) opts.className = F.classes.input;
+        if (!opts.className && /^(select|textarea|input)$/.test(tag)) opts.className = F.classes.input;
         const node = F.h(tag, opts, children);
         Object.keys(own).forEach(function (key) {
           if (key === 'style') node.style.cssText = String(own[key]);
@@ -87,6 +89,23 @@
           'state.active': '运行中',
           'state.standby': '待机',
           'state.disabled': '已停用',
+          'state.drained': '已手动排空',
+          'state.forced': '{{state}}（手动启用）',
+          'ipv6.short.route': '路由',
+          'ipv6.short.nptv6': '前缀转换',
+          'ipv6.waitLine': 'WAN {name}：等待运营商分配 IPv6 前缀，在此之前分到这条线路的 IPv6 按默认路由走。',
+          'ipv6.waitLan': 'WAN {name}：还不知道 LAN 的 IPv6 前缀，在此之前分到这条线路的 IPv6 按默认路由走。',
+          'ipv6.linePrefixAuto': '自动',
+          'ipv6.status.pending': '等待中',
+          'ipv6.status.running': '运行中',
+          'ipv6.status.down': '不可用',
+          'event.failover': '故障切换',
+          'event.recovery': '恢复',
+          'event.override': '手动设置',
+          'event.evict': '连接清理',
+          'event.reset': '重置',
+          'latency.line': '客户端建连 {{median}} · 九成在 {{p90}} 内',
+          'latency.title': '最近一两分钟经这条线路的 {{count}} 个 TCP 连接，从发出请求到收到应答的时间；另有 {{late}} 个用了 1 秒以上。',
           'state.down': '故障',
           'state.up': '正常',
           'state.unknown': '探测中',
@@ -112,6 +131,7 @@
           'col.probe': '健康探测',
           'col.health': '状态 / 延迟',
           'col.traffic': '出口流量',
+          'traffic.none': '没有统计到流量。按线路统计默认关闭，可在“设置”里开启“内核流量统计”；只算 IPv4 流量。',
           'col.actions': '操作',
           'col.rule': '规则 / 优先级',
           'col.match': '匹配条件',
@@ -165,7 +185,7 @@
           'sticky.src_ip': '源 IP 粘性 (推荐，网银/会话稳定)',
           'sticky.src_dst': '源 + 目标 IP 哈希',
           'sticky.five_tuple': '五元组每连接均衡',
-          'fail.fallback': '回退核心默认 Egress NAT',
+          'fail.fallback': '回退核心默认出向 NAT',
           'fail.blackhole': 'Fail-closed 黑洞丢弃 (63999)',
           'probe.ping': 'ICMP Ping',
           'probe.tcp': 'TCP 连接探测',
@@ -210,7 +230,7 @@
           'help.weight': '1–100；同一层级内按权重分配新连接。',
           'help.tier': '1 最高，8 为备用：低层级的 WAN 全部故障时才启用更高层级。',
           'help.ipv6WanLanPrefix': 'NPTv6 的内侧前缀；留空沿用全局设置。',
-          'help.ipv6LinePrefix': 'NPTv6 的外侧前缀；留空时跟踪 wan_core 的 pd_prefix。',
+          'help.ipv6LinePrefix': 'NPTv6 的外侧前缀。关联了 wan_core 状态 ID 时可以留空：自动使用运营商分配给这条线路的前缀，重拨后换了前缀也会跟着更新。',
           'help.probeTargets': '最多 4 个，逗号分隔。',
           'help.probePort': '目标没有写端口时使用。',
           'help.expectedStatus': '0 表示任意 2xx/3xx。',
@@ -253,8 +273,8 @@
           'error.targets': '非 link 探测模式必须提供 1-4 个探测目标。',
           'error.probeParams': '探测间隔 (5-3600)、超时 (200-15000) 或阈值 (1-20) 超出范围。',
           'error.matchValue': '匹配值格式无效（请检查 IPv4/IPv6 CIDR、MAC 地址或接口名）。',
-          'error.ipv6Prefix': 'IPv6 前缀必须为显式 /1../64 CIDR（不支持 "auto"，留空即可自动跟踪 wan_core pd_prefix）。',
-          'error.nptv6Source': 'NPTv6 模式必须提供显式线路 IPv6 前缀，或关联 wan_core ID 以跟踪 pd_prefix。',
+          'error.ipv6Prefix': '请填写带长度的 IPv6 前缀，长度 /1 到 /64，例如 2001:db8:aa00::/56；要自动使用运营商分配的前缀，请留空。',
+          'error.nptv6Source': 'NPTv6 需要线路的 IPv6 前缀：请填写前缀，或填写 wan_core 状态 ID 以自动使用运营商分配的前缀。',
           'error.targetWan': '动作选择“固定指定 WAN”时必须选择目标 WAN 成员。'
         },
         'en-US': {
@@ -268,6 +288,23 @@
           'state.active': 'Active',
           'state.standby': 'Standby',
           'state.disabled': 'Disabled',
+          'state.drained': 'Drained by hand',
+          'state.forced': '{{state}} (forced up)',
+          'ipv6.short.route': 'routed',
+          'ipv6.short.nptv6': 'NPTv6',
+          'ipv6.waitLine': 'WAN {name}: waiting for the ISP to delegate an IPv6 prefix; until then IPv6 meant for this line takes the default route.',
+          'ipv6.waitLan': 'WAN {name}: the IPv6 prefix of the LAN is not known yet; until then IPv6 meant for this line takes the default route.',
+          'ipv6.linePrefixAuto': 'Automatic',
+          'ipv6.status.pending': 'waiting',
+          'ipv6.status.running': 'running',
+          'ipv6.status.down': 'down',
+          'event.failover': 'Failover',
+          'event.recovery': 'Recovery',
+          'event.override': 'Set by hand',
+          'event.evict': 'Flows evicted',
+          'event.reset': 'Reset',
+          'latency.line': 'clients connect in {{median}} · nine in ten within {{p90}}',
+          'latency.title': 'Time to the answer of {{count}} TCP connections over this line in the last minute or two; {{late}} more took a second or longer.',
           'state.down': 'Down',
           'state.up': 'Up',
           'state.unknown': 'Probing',
@@ -293,6 +330,7 @@
           'col.probe': 'Health Probe',
           'col.health': 'State / RTT',
           'col.traffic': 'Egress Traffic',
+          'traffic.none': 'No traffic counted. Counting per line is off by default: turn on “Kernel traffic counters” in Settings. IPv4 traffic only.',
           'col.actions': 'Actions',
           'col.rule': 'Rule / Priority',
           'col.match': 'Match',
@@ -391,7 +429,7 @@
           'help.weight': '1–100; new connections in a tier are shared by weight.',
           'help.tier': '1 is highest, 8 is backup: a higher tier is used only when every WAN in the lower tiers is down.',
           'help.ipv6WanLanPrefix': 'Inner NPTv6 prefix; blank uses the global setting.',
-          'help.ipv6LinePrefix': 'Outer NPTv6 prefix; blank tracks the wan_core pd_prefix.',
+          'help.ipv6LinePrefix': 'Outer NPTv6 prefix. With a wan_core status ID it can stay blank: the prefix the ISP delegates to this line is used, and followed when it changes after a redial.',
           'help.probeTargets': 'Up to 4, comma-separated.',
           'help.probePort': 'Used when a target has no port.',
           'help.expectedStatus': '0 accepts any 2xx/3xx.',
@@ -434,8 +472,8 @@
           'error.targets': 'Provide 1 to 4 probe targets for ping, TCP or HTTP probing.',
           'error.probeParams': 'Probe interval (5-3600), timeout (200-15000) or thresholds (1-20) out of range.',
           'error.matchValue': 'Invalid match value (check IPv4/IPv6 CIDR, MAC address, or interface name).',
-          'error.ipv6Prefix': 'IPv6 prefix must be an explicit /1../64 CIDR ("auto" is not allowed; leave empty to track wan_core pd_prefix).',
-          'error.nptv6Source': 'NPTv6 requires an explicit line IPv6 prefix or a wan_core ID to track pd_prefix.',
+          'error.ipv6Prefix': 'Enter an IPv6 prefix with its length, /1 to /64, for example 2001:db8:aa00::/56; leave it blank to use the prefix the ISP delegates.',
+          'error.nptv6Source': 'NPTv6 needs the IPv6 prefix of the line: enter it, or enter a wan_core status ID to use the prefix the ISP delegates.',
           'error.targetWan': 'Select a target WAN member when action is Pin to WAN.'
         }
       };
@@ -716,7 +754,7 @@
       function table(headers, rows, roles) {
         roles = roles || [];
         return h('div', null, [h('table', { className: F.classes.table || 'veer-table' }, [
-          h('thead', null, [h('tr', null, headers.map(function (head) { return h('th', null, [head]); }))]),
+          h('thead', null, [h('tr', null, headers.map(function (head, index) { return h('th', { className: roles[index] === 'actions' ? F.classes.cellActions : '' }, [head]); }))]),
           h('tbody', null, rows.map(function (row) {
             return h('tr', null, row.map(function (value, index) {
               const content = Array.isArray(value) ? h('div', null, value)
@@ -869,10 +907,14 @@
       const PROBE_DEFAULT_TARGETS = '223.5.5.5, 1.1.1.1';
       const PROBE_PLACEHOLDERS = { ping: '223.5.5.5, 1.1.1.1', tcp: '223.5.5.5:443, 1.1.1.1:443', http: 'https://example.com/generate_204', link: '' };
       let lastProbeMode = 'ping';
+      let autoPrefix = { wan: '', prefix: '' };
       function syncWanFields() {
         const mode = wProbeMode.value;
         fwIpv6LanPrefix.hidden = wIpv6Mode.value !== 'nptv6';
         fwIpv6Prefix.hidden = wIpv6Mode.value !== 'nptv6';
+        const wanId = wWanId.value.trim();
+        wIpv6Prefix.placeholder = !wanId ? '2001:db8:aa00::/56'
+          : T('ipv6.linePrefixAuto') + (autoPrefix.prefix && autoPrefix.wan === wanId ? ' (' + autoPrefix.prefix + ')' : '');
         fwProbeTargets.hidden = mode === 'link';
         fwProbePort.hidden = mode !== 'tcp';
         fwExpStatus.hidden = mode !== 'http';
@@ -890,6 +932,7 @@
         syncWanFields();
       });
       wIpv6Mode.addEventListener('change', syncWanFields);
+      wWanId.addEventListener('input', syncWanFields);
 
       // Rule editor inputs
       const ruleEditor = h('div', { className: 'mwan-editor', hidden: true });
@@ -1025,6 +1068,8 @@
         wIpv6Mode.value = d.ipv6_mode || 'off';
         wIpv6LanPrefix.value = d.ipv6_lan_prefix || '';
         wIpv6Prefix.value = d.ipv6_prefix || '';
+        const known = (statusData.wans || []).find(function (w) { return rec && w.key === rec.key; }) || {};
+        autoPrefix = { wan: known.wan_id || '', prefix: known.pd_prefix || '' };
         wProbeMode.value = d.probe_mode || 'ping';
         wProbeTargets.value = (d.probe_targets || (wProbeMode.value === 'ping' ? ['223.5.5.5', '1.1.1.1'] : [])).join(', ');
         wProbePort.value = String(d.probe_port || 443);
@@ -1270,8 +1315,15 @@
         }, [T(labelKey)]);
       }
 
+      // For what the poll draws: changes the nodes on the page in place, so a
+      // click under way, the focus and selected text outlive the tick. An
+      // older host has no F.patch: there the part is rebuilt.
+      function redraw(parent, nodes) {
+        if (F.patch) F.patch(parent, nodes);
+        else parent.replaceChildren.apply(parent, nodes);
+      }
+
       function renderKpis() {
-        kpiStrip.textContent = '';
         const stateText = statusData.active ? T('state.active') : (statusData.enabled ? T('state.standby') : T('state.disabled'));
         const items = [
           [T('kpi.state'), stateText],
@@ -1280,15 +1332,11 @@
           [T('kpi.rules'), String(statusData.active_rules || 0) + ' / ' + String(statusData.total_rules || 0)],
           [T('kpi.flowCache'), T('state.preserved')]
         ];
-        items.forEach(function (pair) {
-          kpiStrip.appendChild(F.stat(pair[0], pair[1]));
-        });
+        redraw(kpiStrip, items.map(function (pair) { return F.stat(pair[0], pair[1]); }));
       }
 
       function renderRingBar() {
-        ringBarWrap.textContent = '';
         const wans = (statusData.wans || []).filter(function (w) { return Number(w.ring_slots || 0) > 0; });
-        if (!wans.length) return;
         const bar = h('div', { className: 'mwan-bar-wrap' });
         const legend = h('div', { className: 'mwan-legend' });
         wans.forEach(function (w, idx) {
@@ -1300,18 +1348,22 @@
             w.name + ' (' + pct + '% · ' + w.ring_slots + '/256)'
           ]));
         });
-        ringBarWrap.appendChild(bar);
-        ringBarWrap.appendChild(legend);
+        redraw(ringBarWrap, wans.length ? [bar, legend] : []);
       }
 
       function renderWans() {
-        warningsWrap.textContent = '';
-        (statusData.warnings || []).forEach(function (w) {
-          warningsWrap.appendChild(note(w, 'warn'));
+        // A line that only waits for a prefix says so in the language of the panel.
+        const waits = {};
+        (statusData.wans || []).forEach(function (w) {
+          if (w.ipv6_note && w.ipv6_mode === 'nptv6' && !(w.ipv6_lan_prefix && w.ipv6_prefix)) {
+            waits[w.ipv6_note] = T(w.ipv6_lan_prefix ? 'ipv6.waitLine' : 'ipv6.waitLan', { name: w.name || w.key });
+          }
         });
+        const warnings = (statusData.warnings || []).map(function (w) { return note(waits[w] || w, 'warn'); });
         if ((statusData.missing_interfaces || []).length) {
-          warningsWrap.appendChild(note(T('missing.lan', { list: statusData.missing_interfaces.join(', ') }), 'danger'));
+          warnings.push(note(T('missing.lan', { list: statusData.missing_interfaces.join(', ') }), 'danger'));
         }
+        redraw(warningsWrap, warnings);
 
         renderRingBar();
         const rows = statusData.wans || [];
@@ -1337,11 +1389,11 @@
             const target = w.egress_target || {};
             const ipv6Info = target.ipv6 || null;
             const ipv6Sub = w.ipv6_mode && w.ipv6_mode !== 'off'
-              ? ' · IPv6 ' + w.ipv6_mode + (ipv6Info && ipv6Info.status ? ':' + ipv6Info.status : '') +
+              ? ' · IPv6 ' + word('ipv6.short.', w.ipv6_mode) + (ipv6Info && ipv6Info.status ? ' ' + word('ipv6.status.', ipv6Info.status) : '') +
                 (w.ipv6_prefix ? ' (' + w.ipv6_prefix + ')' : '')
               : '';
             const ov = health.override_mode || 'auto';
-            const live = { share: h('span'), health: h('div'), traffic: h('span') };
+            const live = { share: h('span'), health: h('div'), traffic: h('div', { className: 'mwan-traffic' }) };
             wanLive.set(w.key, live);
             fillWanLive(live, w);
             const acts = [
@@ -1392,6 +1444,23 @@
         return (n >= 100 || Number.isInteger(n) ? String(Math.round(n)) : n.toFixed(1)) + ' ms';
       }
 
+      // How long the clients' connections took to open over the WAN, while
+      // the host times them.
+      function latencyLine(latency) {
+        if (!latency || !(Number(latency.samples) > 0)) return null;
+        const ms = function (us) { return rttText(us < 10000 ? us / 1000 : Math.round(us / 1000)); };
+        return h('span', {
+          className: 'mwan-sub',
+          title: T('latency.title', { count: latency.samples, late: Number(latency.late) || 0 })
+        }, [T('latency.line', { median: ms(latency.median_us), p90: ms(latency.p90_us) })]);
+      }
+
+      // The page's word for a code of the plugin, or the code when there is none.
+      function word(prefix, code) {
+        const text = T(prefix + code);
+        return text === prefix + code ? String(code) : text;
+      }
+
       function fillWanLive(live, w) {
         const health = w.health || {};
         const target = w.egress_target || {};
@@ -1401,14 +1470,20 @@
         const tone = w.role === 'active' ? 'ok' : w.role === 'standby' ? 'warn' : w.role === 'down' ? 'error' : 'off';
         const rtt = health.ewma_rtt_ms != null ? rttText(health.ewma_rtt_ms) : (health.last_rtt_ms != null ? rttText(health.last_rtt_ms) : '-');
         const ov = health.override_mode || 'auto';
-        live.share.textContent = String(w.share_percent || 0) + '%';
-        live.health.replaceChildren(
-          pill(badge + (ov !== 'auto' ? ' [' + ov + ']' : ''), tone),
-          h('span', { className: 'mwan-sub' }, ['RTT: ' + rtt + (health.last_error ? ' · ' + health.last_error : '')])
-        );
-        live.traffic.textContent = target.bytes != null || target.forward_bytes != null
-          ? formatBytes(target.bytes || target.forward_bytes || 0)
-          : '-';
+        redraw(live.share, [document.createTextNode(String(w.share_percent || 0) + '%')]);
+        redraw(live.health, [
+          // Drained by hand is no fault of the line.
+          ov === 'down' && w.role !== 'disabled' ? pill(T('state.drained'), 'off') : pill(ov === 'up' ? T('state.forced', { state: badge }) : badge, tone),
+          h('span', { className: 'mwan-sub' }, ['RTT: ' + rtt + (health.last_error ? ' · ' + health.last_error : '')]),
+          latencyLine(w.tcp_latency)
+        ].filter(Boolean));
+        // The host counts per line only while its traffic counters are on;
+        // without them a busy line has zeros too.
+        const up = Number(target.bytes_in) || 0;
+        const down = Number(target.bytes_out) || 0;
+        redraw(live.traffic, up || down
+          ? [h('span', null, ['↑ ' + formatBytes(up)]), h('span', null, ['↓ ' + formatBytes(down)])]
+          : [document.createTextNode('- '), F.tip ? F.tip(T('traffic.none')) : h('span', { className: 'veer-tip', text: '?', title: T('traffic.none') })]);
       }
 
       function renderRules() {
@@ -1453,24 +1528,23 @@
       }
 
       function renderEvents() {
-        eventsBody.textContent = '';
         const evs = statusData.events || [];
         if (!evs.length) {
-          eventsBody.appendChild(h('p', { className: 'veer-empty' }, [T('events.empty')]));
+          redraw(eventsBody, [h('p', { className: 'veer-empty' }, [T('events.empty')])]);
           return;
         }
-        eventsBody.appendChild(table(
+        redraw(eventsBody, [table(
           [T('col.time'), T('col.kind'), T('col.wan'), T('col.detail')],
-          evs.slice(0, 20).map(function (ev) {
+          evs.map(function (ev) {
             return [
-              ev.at ? new Date(ev.at).toLocaleString() : '-',
-              String(ev.kind || '-'),
+              ev.at ? new Date(ev.at).toLocaleString(F.locale === 'en-US' ? 'en-US' : 'zh-CN') : '-',
+              ev.kind ? word('event.', ev.kind) : '-',
               String(ev.wan || '-'),
               String(ev.detail || '-')
             ];
           }),
           [null, null, 'wrap', 'wrap']
-        ));
+        )]);
       }
 
       function syncButtons() {
@@ -1559,9 +1633,9 @@
       ]);
       const settingsGrid = h('div', { className: 'mwan-form-grid' }, [
         checkBox(fEnabled, 'field.enabled'),
-        fieldBox('field.lanInterfaces', fLanIfaces, 'mwan-wide', 'help.lanInterfaces'),
+        fieldBox('field.lanInterfaces', fLanIfaces, '', 'help.lanInterfaces'),
         fieldBox('field.ipv6LanPrefix', fIpv6LanPrefix, 'mwan-wide', 'help.ipv6LanPrefix'),
-        fieldBox('field.stickyMode', fSticky),
+        fieldBox('field.stickyMode', fSticky, 'mwan-wide'),
         fieldBox('field.stickySeed', fSeed),
         fieldBox('field.failPolicy', fFailPolicy),
         fieldBox('field.probeInterval', fInterval, '', 'help.probeDefaults'),
@@ -1584,9 +1658,9 @@
       watchDirty(ruleEditor, 'rule');
       syncTitles();
 
-      document.body.appendChild(h('main', { className: F.classes.page + ' mwan-page' }, [F.stack([intro, roBanner, kpiStrip, wansCard, rulesCard, settingsCard, eventsCard])]));
+      document.body.appendChild(h('main', { className: F.classes.page + ' mwan-page' }, [F.stack([h('section', { className: 'veer-context' }, [h('div', { className: F.classes.toolbar }, [intro])]), roBanner, kpiStrip, wansCard, rulesCard, settingsCard, eventsCard])]));
       if (typeof F.headerActions === 'function') {
-        F.headerActions([saveSettingsBtn, refreshBtn]);
+        F.headerActions([refreshBtn, saveSettingsBtn]);
       }
 
       F.onReadOnlyChange(function () { wansShape = ''; rulesShape = ''; syncButtons(); renderAll(); });
@@ -1597,6 +1671,7 @@
         textBindings.forEach(function (b) { b.el.textContent = T(b.key, b.params); });
         attrBindings.forEach(function (b) { b.el.setAttribute(b.attr, T(b.key)); });
         syncTitles();
+        syncWanFields();
         renderAll();
       });
 

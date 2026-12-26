@@ -9,8 +9,12 @@
 #createResourceBtn { gap: 8px; padding: 6px 14px 6px 12px; }
 #createResourceBtn::before { content: '+'; font: 400 18px/1 var(--font-ui); margin-top: -2px; }
 
-/* KPI strip: live throughput leads, counts follow. Hairlines only, no cards. */
-.kpi-strip { grid-template-columns: minmax(0, 1.8fr) repeat(3, minmax(0, 1fr)); padding: 0; }
+/* KPI strip: live throughput leads, counts follow. Hairlines only, no cards. Four even columns;
+   only a strip led by the throughput hero (its sparkline beside the value) widens the first one. */
+.kpi-strip { padding: 0; }
+@media (min-width: 860px) {
+    .kpi-strip:has(> .kpi-hero) { grid-template-columns: minmax(0, 1.8fr) repeat(3, minmax(0, 1fr)); }
+}
 .kpi { align-content: center; gap: 6px; padding: 18px 24px; }
 .kpi-head { display: flex; align-items: baseline; gap: 12px; min-width: 0; }
 .kpi-label { flex: none; color: var(--ink-2); font-size: var(--fs-sm); }
@@ -20,6 +24,18 @@
 .kpi-hero { grid-template-columns: minmax(0, 1fr) auto; column-gap: 20px; }
 .kpi-hero > :not(svg) { grid-column: 1; }
 .kpi-hero > .sparkline { grid-column: 2; grid-row: 1 / span 2; align-self: center; }
+/* A narrower content column: no sparkline; then four even cells, their figures small enough to keep
+   the unit, without the detail beside the label. */
+@media (min-width: 860px) and (max-width: 1399px) {
+    .kpi-strip:has(> .kpi-hero) { grid-template-columns: minmax(0, 1.4fr) repeat(3, minmax(0, 1fr)); }
+    .kpi-hero > .sparkline { display: none; }
+    .kpi { padding-inline: 16px; }
+}
+@media (min-width: 860px) and (max-width: 1199px) {
+    .kpi-strip:has(> .kpi-hero) { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .kpi > .kpi-value { font-size: 20px; }
+    .kpi-detail { display: none; }
+}
 
 /* Sparklines take the resource's jacket colour; idle ones fall back to the off tone. */
 .sparkline { display: block; flex: none; overflow: visible; }
@@ -32,10 +48,10 @@
 .sparkline:not(.is-live) .spark-dot { fill: var(--off); }
 
 /* Resource rows */
-.patchbay .resource-table th { padding: 12px 10px; color: var(--ink-3); letter-spacing: .08em; }
+.patchbay .resource-table th { padding: 6px 10px; color: var(--ink-3); letter-spacing: .08em; }
 /* Cells are vertically centred: a single-line value sits in the middle of a row that grew
    because another cell has two lines (name + tags, or a wrapped route), so no row is top-heavy. */
-.patchbay .resource-table td { padding: 12px 10px; vertical-align: middle; }
+.patchbay .resource-table td { vertical-align: middle; }
 .patchbay .resource-table tbody tr { transition: background-color .12s var(--ease); }
 .patchbay .resource-table .cell-select input { display: block; margin: 0; }
 .resource-table .resource-status { line-height: 28px; }
@@ -47,6 +63,9 @@
 .resource-name-line { display: flex; align-items: center; gap: 6px; min-width: 0; line-height: 20px; }
 .resource-name-line > strong, .resource-name-line > .network-detail-link { min-width: 0; overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .resource-name-line > :not(strong):not(.network-detail-link) { flex: none; }
+/* A long tag gives way before the name does; the tooltip has all of it. It is as high as the
+   line, so a tag never makes its row taller than the others. */
+.resource-name-line > .tag-badge.tag-badge { display: block; flex: 0 1000 auto; min-width: 44px; min-height: 20px; overflow: hidden; padding: 0 8px; font-size: var(--fs-xs); line-height: 18px; text-align: center; text-overflow: ellipsis; }
 .resource-id { color: var(--ink-3); }
 .resource-reason { display: block; min-width: 0; overflow: hidden; font-size: var(--fs-xs); line-height: 20px; text-overflow: ellipsis; white-space: nowrap; }
 /* One line of tags; tags that do not fit drop out of view and stay readable in the tooltip. */
@@ -56,7 +75,7 @@
 .resource-table .resource-protocol { color: var(--ink-2); line-height: 28px; white-space: nowrap; }
 .resource-table .resource-traffic { width: 176px; white-space: nowrap; }
 .traffic { display: flex; align-items: center; gap: 10px; min-height: 28px; }
-.traffic-rate { min-width: 76px; color: var(--ink); font-size: var(--fs-sm); text-align: right; white-space: nowrap; }
+.traffic-rate { min-width: 76px; margin-left: auto; color: var(--ink); font-size: var(--fs-sm); text-align: right; white-space: nowrap; }
 .traffic-rate.is-idle { color: var(--ink-3); }
 
 /* Cables carry a moving dash while traffic flows. */
@@ -66,20 +85,22 @@
 /* Row actions: two quiet 28px icon buttons (edit, more), always on one line. */
 .resource-table .resource-actions { width: 76px; white-space: nowrap; }
 .row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 2px; min-height: 28px; }
-.patchbay .resource-actions .icon-only, .patchbay .resource-actions .action-dropdown-trigger { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; min-height: 28px; margin: 0; padding: 0; border: 1px solid transparent; border-radius: var(--r-md); background: transparent; color: var(--ink-2); }
+.patchbay .resource-actions .icon-only, .patchbay .cell-actions .action-dropdown-trigger { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; min-height: 28px; margin: 0; padding: 0; border: 1px solid transparent; border-radius: var(--r-md); background: transparent; color: var(--ink-2); }
 .patchbay .resource-actions .icon-only:hover, .patchbay .resource-actions .icon-only:focus-visible { color: var(--ink); background: var(--accent-soft); border-color: transparent; }
-.resource-actions .action-dropdown-trigger { font-size: 0; letter-spacing: 0; }
-.resource-actions .action-dropdown-trigger::before { content: '\2022\2022\2022'; font-size: 7px; letter-spacing: 2px; margin-right: -2px; }
-.resource-actions .action-dropdown-trigger:hover, .resource-actions .action-dropdown-trigger:focus-visible, .resource-actions .action-dropdown-trigger[aria-expanded='true'] { color: var(--ink); background: var(--accent-soft); border-color: transparent; }
+.patchbay .cell-actions .action-dropdown-trigger { font-size: 0; letter-spacing: 0; }
+.cell-actions .action-dropdown-trigger::before { content: '\2022\2022\2022'; font-size: 7px; letter-spacing: 2px; margin-right: -2px; }
+.patchbay .cell-actions .action-dropdown-trigger:is(:hover, :focus-visible, [aria-expanded='true']) { color: var(--ink); background: var(--accent-soft); border-color: transparent; }
 
 /* Sidebar: quieter group labels, a live host dot, firmer current item. */
 .nav-group { color: var(--ink-3); font-size: 10.5px; font-weight: 600; letter-spacing: .14em; text-transform: uppercase; }
 .patchbay .tab.active { font-weight: 600; }
 .host-card strong { display: flex; align-items: center; gap: 8px; }
+/* The dot is live only while the host answers. */
+.host-card.is-unread strong::before { background: var(--line-strong); box-shadow: none; }
 .host-card strong::before { content: ''; width: 7px; height: 7px; flex: none; border-radius: var(--r-pill); background: var(--live); box-shadow: 0 0 0 3px var(--live-soft); }
 
 @media (max-width: 859px) {
-    .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 0; }
     .kpi { padding: 16px 16px 16px 0; }
     .kpi:nth-child(even) { padding-left: 16px; }
     .kpi:nth-child(n+3) { border-top: 1px solid var(--line); }
@@ -88,28 +109,69 @@
 @media (max-width: 679px) {
     .patchbay .resource-table td, .patchbay .resource-table .cell-select { padding: 0; }
     .patchbay .resource-table .cell-select input { margin-top: 6px; }
+    .patchbay .resource-table .resource-name { padding-top: 4px; }
+    /* No tooltip under a finger: the reason has up to four lines here. */
+    .resource-meta { height: auto; }
+    .resource-reason { display: -webkit-box; overflow-wrap: anywhere; white-space: normal; -webkit-box-orient: vertical; -webkit-line-clamp: 4; }
+    .patchbay .resource-table tbody tr:hover:not(:has(input:checked)) { background: transparent; }
+    .patchbay .resource-table tbody tr:has(input:checked) { box-shadow: -8px 0 var(--accent-soft), 8px 0 var(--accent-soft); }
+    /* The card's own edge closes a list that has no pager. */
+    .patchbay .table-scroll:not(:has(+ .table-pagination:not([hidden]))) > .resource-table tbody tr:last-child { border-bottom: 0; padding-bottom: 0; }
+    .status-chip { padding: 4px 6px; gap: 6px; }
+    /* Search on its own line; under it what the filter leaves and, beside that, the way back. */
+    .patchbay .table-toolbar-main { display: contents; }
+    .patchbay .table-toolbar .table-search { flex: 1 0 100%; max-width: none; }
+    .patchbay .table-toolbar :is(.table-meta, .table-meta-row) { flex: 1 1 auto; }
+    /* What acts on ticked rows takes the search box's line; the list below stays where it is. */
+    .has-selection .status-chips { display: flex; }
+    .patchbay .table-toolbar.has-selection { min-height: calc(2 * var(--h-ctl) + 8px); }
+    .page-heading { align-items: flex-start; }
     .page-heading h1 { font-size: 26px; }
     .kpi > .kpi-value { font-size: 22px; }
     .patchbay .resource-table .resource-traffic { grid-column: 1 / 3; grid-row: 3; align-self: center; width: auto; }
     .patchbay .resource-table .resource-traffic ~ .resource-actions { grid-column: 3; }
     .patchbay .resource-table .resource-protocol { display: none; }
-    .traffic .sparkline { display: block; }
+    .traffic { justify-content: flex-start; }
+    .traffic-rate { min-width: 0; margin-left: 0; }
+    .traffic-rate.is-idle { font-family: var(--font-ui); }
 }
 
 /* Column priority: the route never wraps on wide screens; protocol yields first, then the sparkline. */
 @media (min-width: 680px) {
     .resource-table .resource-route .port-label { flex-wrap: nowrap; white-space: nowrap; }
     .resource-table .resource-name { max-width: 200px; }
+    .resource-table .resource-name:has(.tag-badge) { min-width: 140px; }
+    /* Stacked route: inbound label on line one, arrow + outbound label on line two. */
+    .resource-table .resource-route .patch-route.is-wide { display: grid; grid-template-columns: 20px max-content; align-items: center; justify-content: start; row-gap: 4px; }
+    .resource-table .resource-route .patch-route.is-wide > .port-label { justify-self: start; }
+    .resource-table .resource-route .patch-route.is-wide > .port-label:first-child { grid-column: 1 / -1; }
+    .resource-table .resource-route .patch-route.is-wide .patch-cable { width: 14px; }
 }
-/* Below 1200px the content column is too narrow for a one-line route plus traffic: the route
+/* Where even one IPv6 label is too long for the column, it breaks inside the address. */
+@media (max-width: 1439px) {
+    .resource-table .resource-route:has(.is-wide, .is-long) { min-width: 220px; }
+    .resource-table .resource-route .patch-route:is(.is-wide, .is-long) { display: grid; grid-template-columns: 20px minmax(0, max-content); align-items: center; justify-content: start; row-gap: 4px; }
+    .resource-table .resource-route .patch-route.is-long > .port-label { justify-self: start; }
+    .resource-table .resource-route .patch-route.is-long > .port-label:first-child { grid-column: 1 / -1; }
+    .resource-table .resource-route .patch-route.is-long .patch-cable { width: 14px; }
+    .resource-table .resource-route .patch-route:is(.is-wide, .is-long) .port-label { display: inline-block; white-space: normal; }
+    .resource-table .resource-route .patch-route:is(.is-wide, .is-long) .port-interface { white-space: nowrap; }
+}
+/* Below 1280px the content column is too narrow for a one-line route plus traffic: the route
    breaks between its two labels (never inside one) and the sparklines step aside. */
-@media (min-width: 680px) and (max-width: 1199px) {
+@media (max-width: 1279px) {
     /* Stacked route: inbound label on line one, arrow + outbound label on line two, every row alike. */
-    .resource-table .resource-route .patch-route { display: grid; grid-template-columns: 20px max-content; align-items: center; justify-content: start; row-gap: 4px; }
-    .resource-table .resource-route .patch-route > .port-label:first-child { grid-column: 1 / -1; justify-self: start; }
+    .resource-table .resource-route .patch-route { display: grid; grid-template-columns: 20px minmax(0, max-content); align-items: center; justify-content: start; row-gap: 4px; }
+    .resource-table .resource-route .patch-route > .port-label { justify-self: start; }
+    .resource-table .resource-route .patch-route > .port-label:first-child { grid-column: 1 / -1; }
     .resource-table .resource-route .patch-cable { width: 14px; }
+}
+@media (min-width: 680px) and (max-width: 1279px) {
+    .resource-table .resource-route .patch-route { grid-template-columns: 20px max-content; }
     .resource-table .resource-traffic { width: auto; }
-    .traffic .sparkline, .kpi-hero > .sparkline { display: none; }
+    .patchbay .resource-table th { letter-spacing: 0; }
+    .patchbay .resource-table th.resource-traffic { text-align: right; }
+    .traffic .sparkline { display: none; }
     .traffic-rate { min-width: 0; }
     .resource-name-line > .resource-id { display: none; }
 }
@@ -122,6 +184,11 @@
 .patchbay .plugin-page-toolbar { display: flex; align-items: flex-end; gap: 24px; padding: 0 0 24px; margin: 0; border: 0; }
 .patchbay .plugin-page-toolbar h1 { font-size: 32px; font-weight: 600; line-height: 1.15; letter-spacing: -.025em; }
 .patchbay .plugin-page-title-block { min-width: 0; }
+/* The page's records could not be read: nothing it shows may be saved until it loads again. */
+.plugin-page-notice { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; margin: 0 0 16px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--surface-2); color: var(--ink-2); font-size: var(--fs-md); }
+.plugin-page-notice[hidden] { display: none; }
+.plugin-page-notice::before { content: ''; width: 7px; height: 7px; flex: none; border-radius: var(--r-pill); background: var(--danger); }
+.plugin-page-notice > span { flex: 1 1 280px; min-width: 0; }
 /* Bundled plugins render a localized context line, so the manifest description (developer-facing) stays out of the header. */
 .patchbay .plugin-page-title-block .section-desc { display: none; }
 .patchbay .plugin-header-meta { margin-top: 12px; }
@@ -161,6 +228,7 @@
 .patchbay .plugin-header-actions button { height: var(--h-ctl); min-height: var(--h-ctl); padding: 0 14px; border-radius: var(--r-md); font-size: var(--fs-md); font-weight: 500; }
 .patchbay .plugin-header-actions .mini-btn { border-color: var(--line-strong); background: var(--surface); color: var(--ink); }
 .patchbay .plugin-header-actions .mini-btn:hover { background: var(--surface-2); color: var(--ink); }
+.patchbay .plugin-header-actions .mini-btn-danger, .patchbay .plugin-header-actions .mini-btn-danger:hover { border-color: var(--danger-border); color: var(--danger); }
 /* Mirrored plugin buttons look disabled the way they do inside the page. */
 .patchbay .plugin-header-actions button:disabled { opacity: .52; cursor: not-allowed; }
 .patchbay .plugin-header-actions .mini-btn:disabled:hover { background: var(--surface); }
@@ -212,8 +280,10 @@
 
 /* Page header actions: secondary tools, then the single primary action. */
 .page-heading-actions { display: flex; flex: none; align-items: center; gap: 8px; }
+/* No action to offer: no empty line either. */
+.page-heading-actions:not(:has(> button:not([hidden]), > div:not([hidden]) > :not([hidden]))) { display: none; }
 .page-heading-tools { display: flex; align-items: center; gap: 8px; }
-.patchbay .page-heading-tools button { height: var(--h-ctl); min-height: var(--h-ctl); padding: 0 12px; border: 1px solid var(--line-strong); border-radius: var(--r-md); background: var(--surface); color: var(--ink); font-size: var(--fs-md); font-weight: 500; }
+.patchbay .page-heading-tools button { white-space: nowrap; height: var(--h-ctl); min-height: var(--h-ctl); padding: 0 12px; border: 1px solid var(--line-strong); border-radius: var(--r-md); background: var(--surface); color: var(--ink); font-size: var(--fs-md); font-weight: 500; }
 .patchbay .page-heading-tools button:hover { background: var(--surface-2); }
 .patchbay .page-heading-tools button:disabled { cursor: not-allowed; opacity: .6; }
 .patchbay .page-heading-tools button:disabled:hover { background: var(--surface); }
@@ -223,6 +293,7 @@
 .patchbay .devices-cleanup-setting select:disabled { cursor: not-allowed; opacity: .6; }
 @media (max-width: 679px) {
     .page-heading-actions { flex-wrap: wrap; }
+    .page-heading-actions > .page-heading-tools:not([hidden]) { display: contents; }
 }
 
 /* Managed network detail: the page header carries the name, so the in-panel heading steps aside
@@ -237,6 +308,9 @@
 .network-overview .patch-route { flex-wrap: nowrap; }
 .network-facts { grid-template-columns: max-content minmax(0, 1fr); gap: 10px 32px; margin: 0; padding-top: 16px; border-top: 1px solid var(--line); }
 .network-facts dd { font-size: var(--fs-md); }
+@media (max-width: 479px) {
+    .network-facts { grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 10px 16px; }
+}
 #networkDetail-leases, #networkDetail-devices { margin: 0; }
 
 /* Lease and device tables inside a network: same row language as the main lists. The network
@@ -247,15 +321,12 @@
 .patchbay .network-detail #addNetworkReservationBtn { order: 2; height: var(--h-ctl); margin: 0 0 0 auto; padding: 0 12px; border-color: var(--line-strong); color: var(--ink); font-size: var(--fs-md); }
 .network-detail table { width: 100%; min-width: 0; border-collapse: collapse; }
 .network-detail th { padding: 12px 10px; border-bottom: 1px solid var(--line); background: transparent; color: var(--ink-3); font-size: var(--fs-xs); font-weight: 600; letter-spacing: .08em; text-align: left; text-transform: uppercase; white-space: nowrap; }
-.network-detail td { height: 53px; padding: 12px 10px; border-bottom: 1px solid var(--line); background: transparent; font-size: var(--fs-md); vertical-align: middle; white-space: nowrap; }
+.network-detail td { height: var(--h-row); padding: 8px 10px; border-bottom: 1px solid var(--line); background: transparent; font-size: var(--fs-md); vertical-align: middle; white-space: nowrap; }
 .network-detail tbody tr:hover td { background: var(--surface-2); }
 .network-detail td:not(.cell-actions) { max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
 #managedNetworkReservationsTable :is(th, td):nth-child(-n+3), #managedNetworkReservationCandidatesTable :is(th, td):nth-child(-n+2) { display: none; }
 #managedNetworkReservationsTable td:nth-child(4), #managedNetworkReservationsTable td:nth-child(5), #managedNetworkReservationCandidatesTable td:nth-child(5) { font-family: var(--font-mono); }
 .network-detail .cell-actions { width: 48px; text-align: right; }
-.network-detail .action-dropdown-trigger { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; min-height: 28px; padding: 0; border: 1px solid transparent; border-radius: var(--r-md); background: transparent; color: var(--ink-2); font-size: 0; letter-spacing: 0; }
-.network-detail .action-dropdown-trigger::before { content: '\2022\2022\2022'; margin-right: -2px; font-size: 7px; letter-spacing: 2px; }
-.network-detail .action-dropdown-trigger:hover, .network-detail .action-dropdown-trigger[aria-expanded='true'] { color: var(--ink); background: var(--accent-soft); border-color: transparent; }
 .network-detail .table-scroll { overflow-x: auto; }
 .patchbay .network-detail #addNetworkReservationBtn { font-weight: 500; }
 /* Inline empty hints read as quiet text, not as a filled box. */
@@ -267,6 +338,7 @@
 .plugin-manager-nav-btn { min-height: 40px !important; padding: 0 !important; border: 0 !important; border-bottom: 2px solid transparent !important; border-radius: 0 !important; background: transparent !important; color: var(--ink-2) !important; font-size: var(--fs-md) !important; font-weight: 500 !important; }
 .plugin-manager-nav-btn:hover, .plugin-manager-nav-btn:focus-visible { color: var(--ink) !important; }
 .plugin-manager-nav-btn.is-active { border-bottom-color: var(--ink) !important; color: var(--ink) !important; font-weight: 600 !important; }
+.plugin-manager-back { margin-block: 8px; }
 .plugin-manager-fact { grid-template-columns: max-content minmax(0, 1fr); gap: 16px; padding: 10px 12px; }
 .plugin-manager-fact dt { white-space: nowrap; }
 .plugin-manager-fact dd { font-family: var(--font-mono); }
@@ -276,6 +348,7 @@
 .plugin-manager-body :is(.mini-btn, .ghost-btn, .btn-cancel) { height: var(--h-ctl); min-height: var(--h-ctl); padding: 0 12px; }
 
 /* Diagnostics summary: hairline-separated cells like the KPI strip, status as a dot and a word. */
+.kernel-runtime-summary:empty { display: none; }
 .kernel-runtime-summary { gap: 0; margin: 0 0 20px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); align-items: stretch; }
 .kernel-runtime-card { gap: 6px; padding: 16px 20px; border: 0; border-left: 1px solid var(--line); border-radius: 0; background: transparent; box-shadow: none; }
 .kernel-runtime-card:first-child { padding-left: 0; border-left: 0; }
@@ -284,24 +357,25 @@
 .kernel-runtime-sub { display: grid; gap: 2px; color: var(--ink-2); font-size: var(--fs-xs); line-height: 1.6; }
 .kernel-runtime-card :is(.stat-pill, .badge) { display: inline-flex; align-items: center; gap: 6px; min-width: 0; min-height: 0; padding: 0; border: 0; background: transparent; font-size: var(--fs-sm); font-weight: 500; }
 .kernel-runtime-card :is(.stat-pill, .badge)::before { content: ''; width: 6px; height: 6px; border-radius: var(--r-pill); background: currentColor; }
-.kernel-runtime-card .kernel-runtime-inline { gap: 12px; }
+.kernel-runtime-card .kernel-runtime-inline { gap: 2px 12px; }
 .kernel-runtime-sub-label { color: var(--ink-2); }
 .kernel-runtime-sub-label + * { color: var(--ink); }
-/* Label and value on one line; a long value (the capability summary) wraps under itself, not under the label. */
-.kernel-runtime-sub > .kernel-runtime-inline:has(> .kernel-runtime-sub-label) { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: baseline; gap: 2px 10px; }
+/* Label and value on one line, the values of a card under each other; a long value (the capability
+   summary) wraps under itself, not under the label. */
+.kernel-runtime-sub:has(> .kernel-runtime-inline > .kernel-runtime-sub-label) { grid-template-columns: max-content minmax(0, 1fr); column-gap: 10px; }
+.kernel-runtime-sub > * { grid-column: 1 / -1; }
+.kernel-runtime-sub > .kernel-runtime-inline:has(> .kernel-runtime-sub-label) { display: grid; grid-template-columns: subgrid; align-items: baseline; }
 .kernel-runtime-engine-order { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
-.kernel-runtime-sub > .kernel-runtime-inline:has(> .kernel-runtime-status-trigger) { margin-top: 4px; }
-@media (max-width: 479px) {
-    .kernel-runtime-sub > .kernel-runtime-inline:has(> .kernel-runtime-sub-label) { grid-template-columns: minmax(0, 1fr); gap: 0; }
-}
-@media (max-width: 1079px) {
+/* The cards of a row are equally tall, so the detail buttons share one line at their bottom right. */
+.kernel-runtime-card-foot { display: flex; justify-content: flex-end; margin-top: auto; }
+@media (max-width: 1100px) {
     .kernel-runtime-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .kernel-runtime-card:nth-child(3) { padding-left: 0; border-left: 0; }
     .kernel-runtime-card:nth-child(n+3) { border-top: 1px solid var(--line); }
 }
 @media (max-width: 679px) {
     .kernel-runtime-summary { grid-template-columns: minmax(0, 1fr); }
-    .kernel-runtime-card { padding-left: 0; border-left: 0; }
+    .kernel-runtime-card { padding-inline: 0; border-left: 0; }
     .kernel-runtime-card + .kernel-runtime-card { border-top: 1px solid var(--line); }
 }
 @media (max-width: 679px) {
@@ -321,3 +395,209 @@
 .patchbay .page-heading-tools #managedNetworkRuntimeStatusBtn:is(.is-warning, .is-pending)::before { background: var(--warn); }
 .patchbay .page-heading-tools #managedNetworkRuntimeStatusBtn:hover .runtime-status-value, .patchbay .page-heading-tools #managedNetworkRuntimeStatusBtn[aria-expanded='true'] .runtime-status-value { text-decoration: underline dotted; text-underline-offset: 4px; }
 .runtime-status-label { color: var(--ink-2); font-weight: 400; }
+
+/* Data tables: devices, plugins, the engines, the traffic figures and the workers. The same header,
+   hairlines and row height as the resource lists; figures align right, under their headers. */
+.patchbay .data-table th { height: 36px; padding: 12px 10px; border-bottom: 1px solid var(--line); background: transparent; box-shadow: none; color: var(--ink-3); font-size: var(--fs-xs); font-weight: 600; letter-spacing: .08em; text-transform: uppercase; white-space: nowrap; }
+.patchbay .data-table td { height: var(--h-row); padding: 8px 10px; border-bottom: 1px solid var(--line); background: transparent; white-space: nowrap; }
+.patchbay .data-table tbody tr:hover td { background: var(--surface-2); }
+/* The arrow stands in the cell's own padding, so a header stays above its figures; it shows on the
+   sorted column and under the pointer. */
+.patchbay .data-table th.sortable::after { position: absolute; width: 8px; margin-left: 0; letter-spacing: 0; line-height: 1.5; overflow: hidden; text-align: center; opacity: 0; }
+.patchbay .data-table th.sortable:is(:hover, :focus-visible, .sort-asc, .sort-desc)::after { opacity: 1; }
+.patchbay .data-table th.sortable:is(.sort-asc, .sort-desc) { color: var(--ink); }
+.patchbay .data-table th.sortable:focus-visible { outline-offset: -2px; }
+#devicesTable :is(th, td):nth-child(n+4):nth-child(-n+7), #devicesTable :is(th, td):last-child, #pluginsTable :is(th, td):last-child { text-align: right; }
+#devicesTable .cell-actions { width: 48px; }
+.patchbay #pluginsTable .plugin-cell-tight > .plugin-text-truncate { white-space: normal; }
+/* Without the device table there are no figures: their columns step aside. */
+#devicesTable.is-uncounted :is(th, td):nth-child(n+4):nth-child(-n+7) { display: none; }
+.device-name { font-weight: 600; }
+.device-name.cell-empty { color: var(--ink-3); font-weight: 400; }
+.device-connections .device-sub { font-size: var(--fs-xs); }
+.plugin-table-actions { justify-content: flex-end; }
+
+/* Devices, narrower: long names and IPv6 addresses yield first (the cell's title has them whole), then
+   the interface, the totals and the connections, so the state and the menu stay in view. The state is
+   the column that gives way in between: its badges go under each other, then break between words, so
+   the table fits whatever the fonts of the system make of the other columns. */
+@media (min-width: 680px) {
+    #devicesTable .device-status .badge { white-space: normal; word-break: keep-all; }
+    #devicesTable .device-name { max-width: 20ch; }
+    #devicesTable :is(.device-addresses, .device-interface) > span:first-child { display: inline-block; max-width: 17ch; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+}
+@media (min-width: 680px) and (max-width: 1519px) {
+    .patchbay #devicesTable :is(th, td) { padding-inline: 8px; letter-spacing: 0; }
+    /* The menu's column is as wide as the menu, not as its title. */
+    #devicesTable th:last-child { font-size: 0; }
+}
+@media (min-width: 680px) and (max-width: 1359px) {
+    #devicesTable:not(.is-uncounted) :is(th, td):nth-child(3) { display: none; }
+}
+@media (min-width: 680px) and (max-width: 1199px) {
+    #devicesTable :is(th, td):nth-child(6) { display: none; }
+}
+@media (min-width: 680px) and (max-width: 1119px) {
+    #devicesTable :is(th, td):nth-child(7) { display: none; }
+}
+
+/* A list is narrowest just above a phone and again where the sidebar takes its place beside it: the live
+   traffic steps aside, a tag that has no room goes under its name, and a device's name is as wide as its MAC. */
+@media (min-width: 680px) and (max-width: 767px), (min-width: 860px) and (max-width: 1023px) {
+    .patchbay .resource-table .resource-traffic { display: none; }
+    .resource-name-line { flex-wrap: wrap; }
+    .patchbay #devicesTable :is(th, td) { padding-inline: 6px; }
+    #devicesTable .device-name { max-width: 112px; }
+    #devicesTable .device-addresses > span:first-child { max-width: 15ch; }
+}
+/* The first windows with a sidebar have the least room of all: smaller gutters too. */
+@media (min-width: 860px) and (max-width: 939px) {
+    .page-content, .topbar { padding-inline: 16px; }
+    .patchbay :is(.resource-table, #pluginsTable) :is(th, td) { padding-inline: 6px; }
+    .resource-table .resource-name:has(.tag-badge) { min-width: 100px; }
+    .patchbay #pluginsTable { min-width: 0; }
+    #devicesTable .device-more { display: none; }
+}
+/* Even a limit of 1048.576 Mbit/s, which cannot break, fits there, also where glyphs are as wide as whole pixels. */
+@media (min-width: 860px) and (max-width: 899px) {
+    .patchbay #devicesTable :is(th, td) { padding-inline: 4px; }
+    #devicesTable .device-status .badge { padding-inline: 6px; }
+}
+
+/* A state is a dot and a word, as in the summary above; what opens a panel is underlined. How full a
+   map is stays a pill in the colour of its level: names and figures in a row need the frame. */
+.kernel-runtime-table :is(.stat-pill, .badge), #workersTable .badge { display: inline-flex; align-items: center; gap: 6px; min-width: 0; min-height: 20px; padding: 0; border: 0; background: transparent; font-size: var(--fs-sm); font-weight: 500; line-height: 20px; vertical-align: top; }
+.kernel-runtime-table :is(.stat-pill, .badge)::before, #workersTable .badge::before { content: ''; width: 6px; height: 6px; flex: none; border-radius: var(--r-pill); background: currentColor; }
+.kernel-runtime-table td:first-child .badge { color: var(--ink); font-weight: 600; }
+.kernel-runtime-table td:first-child .badge::before, .kernel-runtime-table .kernel-runtime-reconcile-badge::before { content: none; }
+.kernel-runtime-table .kernel-runtime-reconcile-badge { border-radius: var(--r-sm); text-decoration: underline dotted; text-decoration-color: var(--off); text-underline-offset: 4px; }
+#kernelRuntimeTable :is(th, td):is(:nth-child(5), :nth-child(6)) { text-align: right; }
+#kernelRuntimeTable td:is(:nth-child(5), :nth-child(6)) { font: 400 var(--fs-sm)/20px var(--font-ui); font-variant-numeric: tabular-nums; }
+
+.patchbay .stats-table td { height: 52px; padding-block: 7px; font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
+.stats-table :is(th, td) { text-align: right; }
+.stats-table :is(th, td):nth-child(-n+3), #egressNATStatsTable :is(th, td):nth-child(-n+7) { text-align: left; }
+.stats-table :is(th, td):first-child { width: 1%; }
+/* A long name breaks between its words before the table outgrows the page. */
+.patchbay .stats-table:not(#egressNATStatsTable) td:nth-child(2) { min-width: 120px; max-width: 280px; font-weight: 500; overflow-wrap: anywhere; white-space: normal; }
+.stats-table .stats-inline-compact { display: inline; }
+.stats-target-cell { max-width: 290px; }
+.stats-target-sub { font-size: var(--fs-xs); }
+#egressNATStatsTable td:first-child > span { display: block; max-width: 120px; overflow: hidden; text-overflow: ellipsis; }
+
+/* Workers: one quiet line per entry; a worker's own figures stand on its first line. */
+.patchbay #workersTable td { height: auto; padding: 14px 10px; line-height: 20px; vertical-align: top; }
+.worker-type { font-weight: 600; }
+.patchbay .worker-hash { min-height: 20px; padding: 0; border: 0; background: transparent; font-family: var(--font-mono); }
+.worker-hash.hash-match { color: var(--ink-2); }
+.worker-detail-list { display: grid; gap: 6px; }
+.worker-detail-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; }
+.worker-route { font-family: var(--font-mono); font-size: var(--fs-sm); overflow-wrap: anywhere; white-space: normal; }
+.worker-proto { color: var(--ink-2); font: 400 var(--fs-xs)/20px var(--font-mono); }
+.worker-meta { color: var(--ink-2); font-size: var(--fs-sm); overflow-wrap: anywhere; white-space: normal; }
+.worker-meta.is-error { color: var(--danger); }
+/* Narrower, an entry's route takes the line under its state, protocol and name. */
+@media (max-width: 1099px) {
+    #workersTable .worker-route { order: 1; flex: 1 0 100%; }
+    #workersTable .worker-meta.is-error { order: 1; }
+}
+
+/* Diagnostics: the table's own hairline closes a section's title. */
+#tab-diagnostics > .rule-list { padding-top: 16px; }
+#tab-diagnostics > .rule-list > h2 { margin: 0; padding: 0 0 4px; border: 0; line-height: 32px; }
+#tab-diagnostics > .rule-list > .kernel-runtime-summary { margin: 8px 0; }
+#tab-diagnostics > .rule-list:has(> .table-toolbar) { display: flex; flex-wrap: wrap; align-items: center; gap: 0 24px; }
+#tab-diagnostics > .rule-list:has(> .table-toolbar) > h2 { flex: 1 1 auto; }
+#tab-diagnostics > .rule-list > .table-toolbar { flex: 0 1 auto; margin: 0; }
+#tab-diagnostics > .rule-list > .table-toolbar .table-toolbar-main { flex-direction: row-reverse; }
+#tab-diagnostics > .rule-list > .table-toolbar .table-search { width: 280px; }
+#tab-diagnostics > .rule-list > .table-toolbar ~ * { flex: 1 0 100%; min-width: 0; }
+
+/* On a phone every row of a data table is a card: what it is and its state first, then the figures,
+   each under its column's name. */
+@media (max-width: 679px) {
+    .patchbay .data-table, .patchbay .data-table tbody { display: block !important; width: 100%; min-width: 0; }
+    .patchbay .data-table[style*='none'] { display: none !important; }
+    .patchbay .data-table thead { display: none; }
+    /* Devices and traffic sort here too, by their figures and, devices, by address, their default:
+       those headers stand above the cards. */
+    .patchbay :is(#devicesTable, .stats-table):has(tbody tr:nth-child(2)) thead { display: block; }
+    .patchbay :is(#devicesTable, .stats-table) thead tr { display: flex; flex-wrap: wrap; gap: 0 14px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+    .patchbay .data-table.data-table th { display: none; width: auto; height: auto; padding: 0; border: 0; color: var(--ink-2); font-weight: 400; letter-spacing: 0; line-height: 26px; text-transform: none; }
+    .patchbay :is(#devicesTable th:is(:nth-child(2), :nth-child(n+4):nth-child(-n+7)), .stats-table:not(#egressNATStatsTable) th:nth-child(n+4), #egressNATStatsTable th:nth-child(n+8)) { display: block; }
+    .patchbay .data-table th.sortable::after { position: static; margin-left: 2px; opacity: .45; }
+    .patchbay .data-table th.sortable:is(.sort-asc, .sort-desc) { font-weight: 600; }
+    .patchbay .table-scroll:has(> .data-table) { overflow: visible; }
+    .patchbay .data-table tbody tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: start; gap: 10px 12px; padding: 14px 0; border-bottom: 1px solid var(--line); }
+    .patchbay .table-scroll:not(:has(+ .table-pagination:not([hidden]))) > .data-table tbody tr:last-child { border-bottom: 0; padding-bottom: 0; }
+    .patchbay .data-table tbody tr:hover td { background: transparent; }
+    .patchbay .data-table.data-table td { display: block; width: auto; min-width: 0; max-width: none; height: auto; padding: 0; border: 0; text-align: left; }
+    .patchbay .data-table td[data-label]::before { content: attr(data-label); display: block; overflow: hidden; color: var(--ink-3); font: 400 var(--fs-xs)/18px var(--font-ui); text-overflow: ellipsis; white-space: nowrap; }
+
+    .patchbay #devicesTable tbody tr { grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 10px 0; }
+    .patchbay #devicesTable td:is(.device-rate, .device-total, .device-connections) { grid-column-end: span 3; font-size: var(--fs-sm); text-align: left; }
+    .patchbay #devicesTable :is(.device-cell, .device-addresses, .device-interface, .device-state, .cell-actions)::before { content: none; }
+    #devicesTable .device-cell { grid-column: 1 / 8; grid-row: 1; }
+    #devicesTable .device-name { max-width: none; overflow-wrap: anywhere; white-space: normal; }
+    #devicesTable .device-state { grid-column: 8 / -1; grid-row: 1; justify-self: end; margin-right: 36px; }
+    #devicesTable tr:has(.device-status > :nth-child(2)) .device-cell { grid-column-end: 10; }
+    #devicesTable tr:has(.device-status > :nth-child(2)) .device-state { grid-column: 1 / -1; grid-row: 2; justify-self: start; margin-right: 0; }
+    #devicesTable tr:has(.device-status > :nth-child(2)) :is(.device-addresses, .device-interface) { grid-row: 3; }
+    #devicesTable tr:has(> .cell-actions:empty) .device-state { margin-right: 0; }
+    #devicesTable .device-status { flex-wrap: wrap; justify-content: flex-end; min-height: 28px; align-items: center; }
+    #devicesTable .cell-actions { grid-column: 10 / -1; grid-row: 1; justify-self: end; }
+    .patchbay #devicesTable :is(.device-addresses, .device-interface) { white-space: normal; overflow-wrap: anywhere; }
+    #devicesTable .device-addresses { grid-column: 1 / 8; grid-row: 2; }
+    .patchbay #devicesTable .device-interface { grid-column: 8 / -1; grid-row: 2; justify-self: end; text-align: right; }
+    .device-more { white-space: nowrap; }
+    #devicesTable .device-connections .device-sub { white-space: normal; text-wrap: balance; }
+    .patchbay .table-scroll > #devicesTable.is-uncounted th:nth-child(n+4) { display: none; }
+
+    /* Leases and discovered devices of a network. */
+    .patchbay .network-detail .data-table tbody tr { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .patchbay .network-detail .data-table td:not(.cell-actions) { overflow-wrap: anywhere; white-space: normal; }
+    .patchbay .network-detail .data-table .cell-actions { grid-column: 2; grid-row: 1; justify-self: end; }
+    .patchbay .network-detail .data-table .cell-actions::before { content: none; }
+
+    #pluginsTable.data-table { min-width: 0; }
+    .patchbay #pluginsTable.data-table td { width: auto; overflow: visible; }
+    .patchbay #pluginsTable tbody tr { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+    .patchbay #pluginsTable td:empty { display: none; }
+    .patchbay #pluginsTable td::before { content: none; }
+    .patchbay #pluginsTable td:nth-child(3) { grid-column: 2; grid-row: 1; place-self: start end; color: var(--ink-2); font-family: var(--font-mono); }
+
+    /* Traffic: name and number, target, a line of connections, a line of speeds and totals. */
+    .patchbay .stats-table tbody tr { grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 10px 0; }
+    .patchbay .stats-table.stats-table td { grid-column-end: span 4; padding-right: 8px; overflow-wrap: anywhere; white-space: normal; }
+    .patchbay .stats-table.stats-table td:nth-last-child(-n+4) { grid-column-end: span 3; }
+    .patchbay .stats-table td:nth-last-child(4) { grid-column-start: 1; }
+    .patchbay .stats-table td:first-child::before { content: '#'; display: inline; color: inherit; font: inherit; }
+    .patchbay .stats-table:not(#egressNATStatsTable) td:first-child { grid-column: 11 / -1; grid-row: 1; justify-self: end; padding: 0; color: var(--ink-3); }
+    .patchbay .stats-table:not(#egressNATStatsTable) td:nth-child(2) { grid-column: 1 / 11; grid-row: 1; max-width: none; font-size: var(--fs-md); font-weight: 600; }
+    .patchbay .stats-table:not(#egressNATStatsTable) td:nth-child(3) { grid-column: 1 / -1; }
+    .patchbay .stats-table:not(#egressNATStatsTable) td:nth-child(-n+3):not(:first-child)::before { content: none; }
+    .stats-target-cell { max-width: none; }
+    .stats-table .stats-inline-compact { white-space: normal; }
+    .patchbay #egressNATStatsTable td:first-child { grid-column: 1 / -1; font-size: var(--fs-md); font-weight: 600; }
+    .patchbay #egressNATStatsTable td:first-child:not(.stat-mono)::before { content: none; }
+    #egressNATStatsTable td:first-child > span { max-width: none; }
+    /* A plugin's exit has no interfaces of its own to name. */
+    .patchbay #egressNATStatsTable tr:has(> td:nth-child(2) > .cell-empty) > td:nth-child(-n+7):has(> .cell-empty) { display: none; }
+
+    #kernelRuntimeTable td:first-child { grid-column: 1 / 3; }
+    #kernelRuntimeTable td:is(:first-child, :last-child) { align-self: center; }
+    #kernelRuntimeTable td:is(:nth-child(5), :nth-child(6)) { text-align: left; }
+    .patchbay #kernelRuntimeTable td:last-child { grid-column: 3; grid-row: 1; justify-self: end; }
+    #kernelRuntimeTable .kernel-runtime-maps { grid-column: 1 / -1; }
+    .patchbay #kernelRuntimeTable td:is(:first-child, :last-child)::before { content: none; }
+
+    .patchbay #workersTable td { padding: 0; }
+    #workersTable td:first-child { grid-column: 1 / 3; grid-row: 1; }
+    .patchbay #workersTable td:nth-child(3) { grid-column: 3; grid-row: 1; justify-self: end; }
+    #workersTable td:last-child { grid-column: 1 / -1; }
+    .patchbay #workersTable td:is(:first-child, :nth-child(3), :last-child)::before { content: none; }
+    /* What has no number of its own, or no entries, shows no dash for it. */
+    .patchbay #workersTable td:is(:nth-child(2), :last-child):has(> .cell-empty) { display: none; }
+    #tab-diagnostics > .rule-list > .table-toolbar { flex: 1 0 100%; margin-bottom: 8px; }
+    #tab-diagnostics > .rule-list > .table-toolbar .table-search { width: 100%; }
+}

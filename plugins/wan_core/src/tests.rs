@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use veer_plugin::testing::{FakeHost, Harness};
+use veer_plugin::testing::{interrupt_everywhere, FakeHost, Harness};
 use veer_plugin::{json, Value};
 
 use super::*;
@@ -46,6 +46,8 @@ enum Fail {
 /// plus route, rule and neighbor sets keyed the way wan_core replaces them.
 struct Kernel {
     links: BTreeMap<String, Link>,
+    /// The host's books: the links this plugin created.
+    owned: BTreeSet<String>,
     routes: BTreeMap<String, Value>,
     rules: BTreeMap<String, Value>,
     neigh: BTreeMap<String, Value>,
@@ -91,6 +93,15 @@ impl Kernel {
         self.links.get_mut(name).ok_or_else(|| format!("link not found: {name}"))
     }
 
+    /// The host takes no rule, not to delete it either, that names a link
+    /// which is not there.
+    fn need_rule_links(&self, rule: &Value) -> Result<(), String> {
+        match ["iif", "oif"].iter().map(|field| js::text(&rule[*field])).find(|name| !name.is_empty() && !self.links.contains_key(name)) {
+            Some(name) => Err(format!("inspect network transaction interfaces: inspect transaction interface {name}: link not found")),
+            None => Ok(()),
+        }
+    }
+
     fn delete(&mut self, name: &str) -> Result<(), String> {
         if self.fail_delete {
             return Err("net.link.delete: link is owned by another plugin".to_string());
@@ -100,6 +111,7 @@ impl Kernel {
             self.links.remove(&peer);
         }
         self.routes.retain(|_, route| route["dev"] != json!(name));
+        self.neigh.retain(|_, neighbor| neighbor["interface"] != json!(name));
         Ok(())
     }
 
@@ -121,6 +133,7 @@ impl Kernel {
         if !self.links.contains_key(&host) && !self.links.contains_key(&peer) {
             self.add(&host, "veth", mtu, up, Some(&peer));
             self.add(&peer, "veth", mtu, up, Some(&host));
+            self.owned.insert(host.clone());
             created = true;
         }
         for name in [&host, &peer] {
@@ -143,6 +156,7 @@ type SharedKernel = Arc<Mutex<Kernel>>;
 fn kernel(fake: &Arc<FakeHost>) -> SharedKernel {
     let k: SharedKernel = Arc::new(Mutex::new(Kernel {
         links: BTreeMap::new(),
+        owned: BTreeSet::new(),
         routes: BTreeMap::new(),
         rules: BTreeMap::new(),
         neigh: BTreeMap::new(),
@@ -167,6 +181,7 @@ fn kernel(fake: &Arc<FakeHost>) -> SharedKernel {
         let mut created = false;
         if !k.links.contains_key(&name) {
             k.add(&name, "dummy", req["mtu"].as_i64().unwrap_or(0), req["up"].as_bool().unwrap_or(false), None);
+            k.owned.insert(name.clone());
             created = true;
         }
         let link = k.need(&name)?;
@@ -208,7 +223,23 @@ fn kernel(fake: &Arc<FakeHost>) -> SharedKernel {
         Ok(Value::Null)
     });
     let m = k.clone();
-    fake.adapter("net.link.delete", move |args| m.lock().unwrap().delete(args[0].as_str().unwrap_or("")).map(|_| Value::Null));
+    fake.adapter("net.link.owned", move |_| {
+        Ok(json!(m.lock().unwrap().owned.iter().map(|name| json!({"name": name, "namespace": "host", "key": name, "type": "net.link"})).collect::<Vec<_>>()))
+    });
+    let m = k.clone();
+    fake.adapter("net.link.delete", move |args| {
+        let mut k = m.lock().unwrap();
+        let name = args[0].as_str().unwrap_or("");
+        if !k.owned.contains(name) {
+            return Err("net.link.delete: only links created and owned by this plugin may be deleted".to_string());
+        }
+        // The host only clears its books when the link is gone already.
+        if k.links.contains_key(name) || k.fail_delete {
+            k.delete(name)?;
+        }
+        k.owned.remove(name);
+        Ok(Value::Null)
+    });
     let m = k.clone();
     fake.adapter("net.addr.replace", move |args| {
         let mut k = m.lock().unwrap();
@@ -240,12 +271,16 @@ fn kernel(fake: &Arc<FakeHost>) -> SharedKernel {
     });
     let m = k.clone();
     fake.adapter("net.rule.replace", move |args| {
-        m.lock().unwrap().rules.insert(key(&args[0], "family", "priority"), args[0].clone());
+        let mut k = m.lock().unwrap();
+        k.need_rule_links(&args[0])?;
+        k.rules.insert(key(&args[0], "family", "priority"), args[0].clone());
         Ok(Value::Null)
     });
     let m = k.clone();
     fake.adapter("net.rule.delete", move |args| {
-        m.lock().unwrap().rules.remove(&key(&args[0], "family", "priority"));
+        let mut k = m.lock().unwrap();
+        k.need_rule_links(&args[0])?;
+        k.rules.remove(&key(&args[0], "family", "priority"));
         Ok(Value::Null)
     });
     let m = k.clone();
@@ -557,6 +592,77 @@ fn a_skipped_session_keeps_what_it_installed_for_the_next_apply_to_clean_up() {
     assert!(!has(&f, "192.0.2.2"), "the address of the session before the skip is left behind");
 }
 
+/// Router Wizard asks for the IPv6 default route before it dials, for whatever
+/// the session gets.
+#[test]
+fn a_session_without_ipv6_is_applied_though_its_profile_asks_for_the_ipv6_route() {
+    let fake = FakeHost::new();
+    let k = kernel(&fake);
+    let mut h = Harness::<WanCore>::load(concat!(env!("CARGO_MANIFEST_DIR"), "/plugin.json"), fake);
+    let payload = json!({
+        "key": "default", "wan_id": "default", "profile_key": "default", "driver": "pppoe_client", "driver_plugin": "pppoe_client",
+        "state": "prepared", "usable": false, "real_interface": "eth0", "wan_interface": LOCAL, "local_interface": LOCAL, "mtu": 1492,
+        "handoff_mode": "segmented_veth", "install_default_route": true, "install_default_route_v6": true,
+    });
+    h.query("prepare_handoff", payload.clone());
+    // What PPPoE Client publishes of a session with IPv4 only.
+    let link = json!({
+        "wan_id": "default", "profile_key": "default", "driver": "pppoe", "driver_plugin": "pppoe_client", "state": "up", "usable": true,
+        "real_interface": "eth0", "wan_interface": LOCAL, "local_interface": LOCAL, "pipeline_interface": PIPE, "handoff_mode": "segmented_veth",
+        "peer_mac": "02:00:00:00:00:01", "mtu": 1492, "ipv4": "192.0.2.2", "ipv4_peer": "192.0.2.1", "ipv6": "", "ipv6_link_local": "",
+        "ipv6_gateway": "", "ipv6_prefix": "", "pd_prefix": "", "pd_prefixes": [], "install_default_route_v6": false,
+    });
+    for (link_local, prefix) in [("", ""), ("fe80::1", ""), ("fe80::1", "2001:db8:100::/56")] {
+        h.fake.put_record("sessions", "default", js::merge(&link, &json!({"ipv6_peer_link_local": link_local, "ipv6_gateway": link_local, "pd_prefix": prefix})), true);
+        h.reconcile().unwrap();
+        let status = h.fake.data("status", "default");
+        assert_eq!(status["phase"], "applied", "{status}");
+        let routed = js::array(&status["routes"]).iter().any(|route| route["dst"] == "::/0");
+        assert_eq!(routed, !prefix.is_empty(), "{link_local} {prefix}");
+    }
+
+    // Taking it away needs none of it either.
+    h.fake.put_record("sessions", "default", link, false);
+    h.action("teardown", js::merge(&payload, &json!({"state": "down"}))).unwrap();
+    assert_eq!(h.fake.data("status", "default")["phase"], "deleted");
+    assert!(k.lock().unwrap().links.is_empty());
+}
+
+/// The LAN's network comes out of the same field.
+#[test]
+fn an_uplink_cannot_claim_the_ipv6_internet() {
+    for (prefix, used) in [
+        ("::/0", ""),
+        ("2000::/3", ""),
+        ("2001:db8::/19", ""),
+        ("fe80::/64", ""),
+        ("ff00::/24", ""),
+        ("64:ff9b::/96", ""),
+        ("nonsense", ""),
+        ("2001:db8::/20", "2001:db8::/20"),
+        ("fd00:1:2::/48", "fd00:1:2::/48"),
+    ] {
+        let mut payload = session();
+        payload["pd_prefix"] = json!(prefix);
+        let f = Fixture::new(payload);
+        let status = f.h.fake.data("status", "default");
+        assert_eq!((&status["phase"], &status["pd_prefix"]), (&json!("applied"), &json!(used)), "{prefix}");
+        // Nor by the list, from which the LAN takes the first one otherwise.
+        payload = session();
+        payload["pd_prefix"] = json!(prefix);
+        payload["pd_prefixes"] = json!([{"prefix": prefix, "valid_lifetime": 3600}, {"prefix": "2001:db8:7::/56", "valid_lifetime": 3600}]);
+        let f = Fixture::new(payload);
+        let listed = f.h.fake.data("status", "default");
+        let all: Vec<&str> = listed["pd_prefixes"].as_array().unwrap().iter().filter_map(|item| item["prefix"].as_str()).collect();
+        let want = if used.is_empty() { vec!["2001:db8:7::/56"] } else { vec![used, "2001:db8:7::/56"] };
+        assert_eq!((listed["pd_prefix"].as_str(), all), (Some(want[0]), want.clone()), "{prefix}");
+        // The line still works for the address of the router itself.
+        let source = if used.is_empty() { "2001:db8::2/128" } else { used };
+        let rules: Vec<Value> = js::array(&status["rules"]).into_iter().filter(|rule| rule["family"] == "ipv6").collect();
+        assert!(rules.len() == 2 && rules[0]["dst"] == source && rules[1]["src"] == source, "{prefix}: {rules:?}");
+    }
+}
+
 #[test]
 fn each_session_backs_off_on_its_own() {
     let mut f = Fixture::new(session());
@@ -594,11 +700,14 @@ fn an_unfinished_teardown_keeps_naming_its_driver_so_the_driver_can_retry_it() {
     driven["profile_key"] = json!("default");
     let mut f = Fixture::new(driven.clone());
     f.k.lock().unwrap().fail_delete = true;
+    // Another plugin holds it in the host's books: WAN Core owns nothing then.
+    f.h.fake.adapter("net.link.owned", |_| Ok(json!([])));
     let mut down = driven.clone();
     down["state"] = json!("down");
     down["usable"] = json!(false);
     f.h.action("teardown", json!({"key": "default", "session": down})).unwrap();
     assert_eq!(f.status()["phase"], "delete_failed");
+    assert_eq!(f.status()["managed_link"], true, "the link is there, a retry has to look for it");
     assert_eq!(f.status()["driver_plugin"], "vpn_core");
     assert_eq!(f.status()["driver"], "wireguard");
     assert_eq!(f.status()["profile_key"], "default");
@@ -706,6 +815,7 @@ fn teardown_marks_delete_partial_when_unmanaged_arp_restore_fails() {
         data["arp_disabled_by_plugin"] = json!(true);
         data["original_arp"] = json!(true);
     });
+    f.k.lock().unwrap().owned.clear();
     f.h.fake.adapter("net.link.setARP", |_| Err("EPERM".to_string()));
     f.h.action("teardown", json!({"key": "default"})).unwrap();
     let status = f.status();
@@ -713,6 +823,35 @@ fn teardown_marks_delete_partial_when_unmanaged_arp_restore_fails() {
     assert_eq!(status["link_delete_skipped"], true);
     assert!(status["link_delete_skip_reason"].as_str().is_some_and(|s| !s.is_empty()));
     assert!(status["last_error"].as_str().is_some_and(|s| s.contains("restore ARP")));
+}
+
+#[test]
+fn a_teardown_can_be_repeated_until_it_is_done() {
+    let mut f = Fixture::new(session());
+    f.h.fake.adapter("net.rule.delete", |_| Err("net.rule.delete: device or resource busy".to_string()));
+    f.h.action("teardown", json!({"key": "default"})).unwrap();
+    let status = f.status();
+    assert_eq!((status["phase"].clone(), status["managed_link"].clone()), (json!("delete_partial"), json!(false)), "{status}");
+    assert!(f.link(LOCAL, |_| ()).is_none(), "the link is gone");
+    f.h.fake.adapter("net.rule.delete", |_| Ok(Value::Null));
+    f.h.action("teardown", json!({"key": "default"})).unwrap();
+    let status = f.status();
+    assert_eq!((status["phase"].clone(), status["last_error"].clone()), (json!("deleted"), Value::Null), "{status}");
+
+    // Not being able to look is not the same as a link that is gone.
+    let mut f = Fixture::new(session());
+    f.k.lock().unwrap().fail_delete = true;
+    f.h.fake.adapter("net.link.get", |_| Err("net.link.get: resolve link: too many open files".to_string()));
+    f.h.action("teardown", json!({"key": "default"})).unwrap();
+    assert_eq!((f.status()["phase"].clone(), f.status()["managed_link"].clone()), (json!("delete_failed"), json!(true)), "{}", f.status());
+
+    // Somebody else deleted the link before.
+    let mut f = Fixture::new(session());
+    f.k.lock().unwrap().delete(LOCAL).unwrap();
+    for _ in 0..2 {
+        f.h.action("teardown", json!({"key": "default"})).unwrap();
+    }
+    assert_eq!(f.status()["phase"], "deleted", "{}", f.status());
 }
 
 #[test]
@@ -731,4 +870,328 @@ fn disabled_session_error_does_not_abort_other_sessions() {
     f.h.reconcile().unwrap();
     assert_eq!(f.h.fake.data("status", "bad_disabled")["phase"], "error");
     assert_eq!(f.h.fake.data("status", "second")["phase"], "applied");
+}
+
+/// A session as pppoe_client publishes it, with another address and prefix.
+fn redialed() -> Value {
+    js::merge(
+        &session(),
+        &json!({"ipv4": "192.0.2.9", "ipv4_peer": "192.0.2.254", "ipv6": "2001:db8::9", "ipv6_link_local": "fe80::9", "pd_prefix": "2001:db8:900::/56"}),
+    )
+}
+
+/// Everything the kernel holds, without the numbers that differ between two
+/// links of the same name.
+fn holds(k: &SharedKernel) -> Value {
+    let k = k.lock().unwrap();
+    let links: Vec<Value> = k
+        .links
+        .values()
+        .map(|link| {
+            let mut addresses = link.addresses.clone();
+            addresses.sort();
+            json!([link.name, link.kind, link.mtu, link.up, link.arp, addresses, link.peer, link.gso_max_size, link.gso_max_segs, link.offloads])
+        })
+        .collect();
+    json!({"links": links, "routes": k.routes.values().collect::<Vec<_>>(), "rules": k.rules.values().collect::<Vec<_>>(), "neigh": k.neigh.values().collect::<Vec<_>>()})
+}
+
+/// Runs what the timers wait for until nothing but the safety repair is left.
+fn settle(h: &mut Harness<WanCore>) {
+    for _ in 0..12 {
+        let Some(name) = h.fake.timers().into_iter().find(|(_, timer)| timer["kind"] == "timeout").map(|(name, _)| name) else { return };
+        h.fire_timer(&name).expect("timer");
+    }
+    panic!("still at work: {:?}, {}", h.fake.timers(), h.fake.data("status", "default"));
+}
+
+type Step = fn(&mut Harness<WanCore>) -> veer_plugin::Result<()>;
+
+/// Interrupts `last` at every host call it makes, lets the plugin recover,
+/// and expects what the kernel holds to be what a run without interruption
+/// leaves: when the driver asks again, when it goes on with another session,
+/// and nothing at all after a teardown.
+fn interrupted_at_every_call(before: &[Step], last: Step, another: Step) {
+    let start = || {
+        let fake = FakeHost::new();
+        let k = kernel(&fake);
+        let mut h = Harness::<WanCore>::load(concat!(env!("CARGO_MANIFEST_DIR"), "/plugin.json"), fake);
+        for step in before {
+            step(&mut h).expect("step before");
+            settle(&mut h);
+        }
+        (k, h)
+    };
+    for next in [Some(last), Some(another), None] {
+        let expected = next.map(|next| {
+            let (k, mut clean) = start();
+            for step in [last, next] {
+                step(&mut clean).expect("clean run");
+            }
+            settle(&mut clean);
+            holds(&k)
+        });
+        interrupt_everywhere(
+            start,
+            |h| drop(last(h)),
+            |k, h, at| {
+                if let (Some(next), Some(expected)) = (next, &expected) {
+                    next(h).unwrap_or_else(|err| panic!("{at}: next: {err}"));
+                    settle(h);
+                    let status = h.fake.data("status", "default");
+                    assert_eq!(&holds(k), expected, "{at}: status {status}");
+                    assert!(status["pending"].is_null(), "{at}: {status}");
+                }
+                for _ in 0..2 {
+                    h.action("teardown", json!({"key": "default", "session": {"state": "down", "usable": false}})).unwrap_or_else(|err| panic!("{at}: teardown: {err}"));
+                }
+                let (left, status) = (holds(k), h.fake.data("status", "default"));
+                assert_eq!(left, json!({"links": [], "routes": [], "rules": [], "neigh": []}), "{at}: {status}");
+                assert_eq!((status["phase"].clone(), status["pending"].clone()), (json!("deleted"), Value::Null), "{at}: {status}");
+            },
+        );
+    }
+}
+
+fn publish(h: &mut Harness<WanCore>, session: Value) -> veer_plugin::Result<()> {
+    h.action("apply_session", session).map(|_| ())
+}
+
+/// The session after the next redial, on the same kind of boundary.
+fn once_more(boundary: Value) -> Value {
+    let session = json!({"ipv4": "192.0.2.77", "ipv6": "2001:db8::77", "ipv6_link_local": "fe80::77", "pd_prefix": ""});
+    js::merge(&js::merge(&redialed(), &session), &boundary)
+}
+
+#[test]
+fn a_first_apply_interrupted_anywhere_leaves_a_boundary_a_teardown_takes_away() {
+    interrupted_at_every_call(&[], |h| publish(h, session()), |h| publish(h, once_more(json!({}))));
+}
+
+#[test]
+fn a_redial_interrupted_anywhere_leaves_nothing_of_the_old_session() {
+    interrupted_at_every_call(&[|h| publish(h, session())], |h| publish(h, redialed()), |h| publish(h, once_more(json!({}))));
+}
+
+fn direct() -> Value {
+    json!({"handoff_mode": "direct", "pipeline_interface": ""})
+}
+
+fn renamed() -> Value {
+    json!({"local_interface": "veerlocal5", "pipeline_interface": "veerpipe5"})
+}
+
+#[test]
+fn another_boundary_interrupted_anywhere_replaces_the_old_one() {
+    interrupted_at_every_call(&[|h| publish(h, session())], |h| publish(h, js::merge(&redialed(), &direct())), |h| publish(h, once_more(direct())));
+}
+
+#[test]
+fn a_boundary_of_another_name_interrupted_anywhere_replaces_the_old_one() {
+    interrupted_at_every_call(&[|h| publish(h, session())], |h| publish(h, js::merge(&redialed(), &renamed())), |h| publish(h, once_more(renamed())));
+}
+
+#[test]
+fn another_boundary_interrupted_anywhere_lets_the_old_kind_come_back() {
+    interrupted_at_every_call(&[|h| publish(h, session())], |h| publish(h, js::merge(&redialed(), &direct())), |h| {
+        publish(h, once_more(json!({"handoff_mode": "segmented_veth", "pipeline_interface": PIPE})))
+    });
+}
+
+#[test]
+fn a_teardown_interrupted_anywhere_can_be_finished() {
+    interrupted_at_every_call(
+        &[|h| publish(h, session())],
+        |h| h.action("teardown", json!({"key": "default", "session": {"state": "down", "usable": false}})).map(|_| ()),
+        |h| publish(h, once_more(json!({}))),
+    );
+}
+
+/// An exit as vpn_core hands it over: it takes the session down, prepares the
+/// boundary for the new settings, and publishes the session again.
+fn exit(address: &str, network: &str) -> Value {
+    json!({
+        "key": "default", "driver": "wireguard", "driver_plugin": "vpn_core", "state": "up", "usable": true, "local_interface": LOCAL,
+        "handoff_mode": "direct", "addresses": [address], "routes": [{"dst": network}],
+        "rules": [{"priority": 900, "table": 90, "dst": network}], "mtu": 1420,
+    })
+}
+
+fn reapply(h: &mut Harness<WanCore>, exit: Value) -> veer_plugin::Result<()> {
+    let down = js::merge(&h.fake.data("sessions", "default"), &json!({"usable": false, "state": "down"}));
+    h.fake.put_record("sessions", "default", down, false);
+    h.reconcile()?;
+    h.action("prepare_handoff", js::merge(&exit, &json!({"usable": false, "state": "prepared"})))?;
+    publish(h, exit)
+}
+
+#[test]
+fn an_exit_with_other_networks_leaves_nothing_of_the_old_ones() {
+    interrupted_at_every_call(
+        &[|h| publish(h, exit("10.77.0.1/32", "10.1.0.0/16"))],
+        |h| reapply(h, exit("10.77.0.9/32", "10.2.0.0/16")),
+        |h| reapply(h, exit("10.77.0.5/32", "10.3.0.0/16")),
+    );
+}
+
+/// The kernel keeps a rule whose link is gone, and the host deletes none that
+/// names a link which is not there.
+#[test]
+fn a_rule_that_names_the_boundary_goes_before_it() {
+    fn first(h: &mut Harness<WanCore>, local: &'static str, address: &'static str) -> veer_plugin::Result<()> {
+        publish(h, js::merge(&exit(address, "10.1.0.0/16"), &json!({"local_interface": local, "rules": [{"priority": 900, "table": 90, "iif": local}, {"priority": 901, "table": 90, "oif": local}]})))
+    }
+    interrupted_at_every_call(&[|h| first(h, LOCAL, "10.77.0.1/32")], |h| first(h, "veerlocal5", "10.77.0.2/32"), |h| first(h, "veerlocal6", "10.77.0.3/32"));
+
+    // Not without the rule: nothing could take that away then.
+    for teardown in [false, true] {
+        let mut f = Fixture::new(exit("10.77.0.1/32", "10.1.0.0/16"));
+        first(&mut f.h, LOCAL, "10.77.0.1/32").unwrap();
+        let end = |f: &mut Fixture| if teardown { f.h.action("teardown", json!({"key": "default"})).map(|_| ()) } else { first(&mut f.h, "veerlocal5", "10.77.0.2/32") };
+        let k = f.k.clone();
+        f.h.fake.adapter("net.rule.delete", |_| Err("net.rule.delete: device or resource busy".to_string()));
+        end(&mut f).unwrap();
+        assert!(f.link(LOCAL, |_| ()).is_some(), "{}", f.status());
+        f.h.fake.adapter("net.rule.delete", move |args| {
+            let mut k = k.lock().unwrap();
+            k.need_rule_links(&args[0])?;
+            k.rules.retain(|_, rule| rule_key(rule) != rule_key(&args[0]));
+            Ok(Value::Null)
+        });
+        end(&mut f).unwrap();
+        assert!(f.link(LOCAL, |_| ()).is_none(), "{}", f.status());
+        assert!(f.k.lock().unwrap().rules.values().all(|rule| rule["iif"] != LOCAL && rule["oif"] != LOCAL));
+        assert_eq!((f.status()["cleanup_errors"].clone(), f.status()["pending"].clone()), (json!([]), Value::Null), "{}", f.status());
+    }
+
+    // The session goes down and the boundary gets another name meanwhile.
+    let mut f = Fixture::new(exit("10.77.0.1/32", "10.1.0.0/16"));
+    first(&mut f.h, LOCAL, "10.77.0.1/32").unwrap();
+    let other = json!({"local_interface": "veerlocal5", "addresses": [], "routes": [], "rules": []});
+    f.h.fake.edit_record("profiles", "default", |profile| *profile = js::merge(profile, &other));
+    let down = js::merge(&f.h.fake.data("sessions", "default"), &other);
+    f.h.fake.put_record("sessions", "default", down, false);
+    f.h.reconcile().unwrap();
+    assert_eq!(holds(&f.k), json!({"links": [], "routes": [], "rules": [], "neigh": []}), "{}", f.status());
+}
+
+/// What a session that is down leaves pending waits for the next one: trying
+/// again changes nothing.
+#[test]
+fn a_session_that_is_down_is_in_place_whatever_is_pending() {
+    let mut f = Fixture::new(exit("10.77.0.1/32", "10.1.0.0/16"));
+    let fake = f.h.fake.clone();
+    fake.adapter("net.rule.delete", |_| Err("net.rule.delete: device or resource busy".to_string()));
+    f.h.action("apply_session", exit("10.77.0.1/32", "10.2.0.0/16")).unwrap();
+    assert!(f.h.fake.timer(RETRY_TIMER).is_some() || !js::array(&f.status()["cleanup_errors"]).is_empty());
+    f.h.action("apply_session", js::merge(&exit("10.77.0.1/32", "10.2.0.0/16"), &json!({"state": "down", "usable": false}))).unwrap();
+    f.safety();
+    assert_eq!((f.status()["phase"].clone(), f.status()["pending"].is_null()), (json!("skipped"), false), "{}", f.status());
+    assert!(f.h.fake.timer(RETRY_TIMER).is_none(), "{:?}", f.timers());
+
+    let k = f.k.clone();
+    fake.adapter("net.rule.delete", move |args| {
+        k.lock().unwrap().rules.retain(|_, rule| rule["dst"] != args[0]["dst"]);
+        Ok(Value::Null)
+    });
+    f.h.action("apply_session", exit("10.77.0.1/32", "10.3.0.0/16")).unwrap();
+    let rules: Vec<Value> = f.k.lock().unwrap().rules.values().map(|rule| rule["dst"].clone()).collect();
+    assert_eq!((rules, f.status()["pending"].clone()), (vec![json!("10.3.0.0/16")], Value::Null), "{}", f.status());
+}
+
+#[test]
+fn a_link_that_could_not_be_deleted_is_told_once() {
+    let mut f = Fixture::new(session());
+    f.k.lock().unwrap().fail_delete = true;
+    f.h.action("apply_session", js::merge(&session(), &renamed())).unwrap();
+    assert_eq!(js::array(&f.status()["cleanup_errors"]).len(), 1, "{}", f.status());
+    f.h.action("prepare_handoff", js::merge(&session(), &js::merge(&renamed(), &json!({"usable": false, "state": "prepared"})))).unwrap();
+    assert_eq!(js::array(&f.status()["cleanup_errors"]).len(), 1, "{}", f.status());
+}
+
+/// What is about to be added is stored beside what is there.
+#[test]
+fn a_session_with_as_many_routes_as_its_record_takes_fits_the_status() {
+    let routes = |net: u8| (0..600).map(|index| json!({"dst": format!("{net}.{}.{}.0/24", index / 256, index % 256)})).collect::<Vec<_>>();
+    let mut f = Fixture::new(js::merge(&exit("10.77.0.1/32", "10.1.0.0/16"), &json!({"routes": routes(100)})));
+    f.h.action("apply_session", js::merge(&exit("10.77.0.1/32", "10.1.0.0/16"), &json!({"routes": routes(110)}))).unwrap();
+    assert_eq!((f.status()["phase"].clone(), f.k.lock().unwrap().routes.len()), (json!("applied"), 600));
+    assert!(f.h.fake.data("profiles", "default").to_string().len() > 14_000, "{}", f.h.fake.data("profiles", "default").to_string().len());
+}
+
+/// Rules are not bound to the link: deleting it does not take them along.
+#[test]
+fn a_teardown_after_a_disable_takes_the_rules_of_the_profile() {
+    let mut f = Fixture::new(exit("10.77.0.1/32", "10.1.0.0/16"));
+    let session = f.h.fake.data("sessions", "default");
+    f.h.fake.put_record("sessions", "default", session, false);
+    f.h.reconcile().unwrap();
+    assert_eq!(f.status()["phase"], "disabled");
+    assert_eq!(f.k.lock().unwrap().rules.len(), 1, "what the profile names stays on the boundary");
+    f.h.action("teardown", json!({"key": "default"})).unwrap();
+    assert_eq!(holds(&f.k), json!({"links": [], "routes": [], "rules": [], "neigh": []}), "{}", f.status());
+}
+
+#[test]
+fn a_disabled_session_with_another_boundary_drops_the_old_one() {
+    let mut f = Fixture::new(session());
+    f.h.fake.edit_record("profiles", "default", |data| {
+        data["local_interface"] = json!("veerlocal9");
+        data["pipeline_interface"] = json!("veerpipe9");
+    });
+    let mut down = f.h.fake.data("sessions", "default");
+    down["local_interface"] = json!("veerlocal9");
+    f.h.fake.put_record("sessions", "default", down, false);
+    f.h.reconcile().unwrap();
+    assert_eq!((f.status()["phase"].clone(), f.status()["managed_link"].clone()), (json!("disabled"), json!(false)));
+    assert_eq!(holds(&f.k), json!({"links": [], "routes": [], "rules": [], "neigh": []}), "{}", f.status());
+}
+
+#[test]
+fn what_could_not_be_removed_is_tried_again() {
+    for teardown in [false, true] {
+        let mut f = Fixture::new(session());
+        let fake = f.h.fake.clone();
+        fake.adapter("net.rule.delete", |_| Err("net.rule.delete: device or resource busy".to_string()));
+        if teardown {
+            f.h.action("teardown", json!({"key": "default"})).unwrap();
+            assert_eq!(f.status()["phase"], "delete_partial");
+        } else {
+            f.h.action("apply_session", redialed()).unwrap();
+            assert!(!js::array(&f.status()["cleanup_errors"]).is_empty());
+        }
+        let k = f.k.clone();
+        fake.adapter("net.rule.delete", move |args| {
+            let key = format!("{}|{}", js::string(&args[0]["family"]), js::string(&args[0]["priority"]));
+            k.lock().unwrap().rules.retain(|name, rule| *name != key || rule["src"] != args[0]["src"] || rule["dst"] != args[0]["dst"]);
+            Ok(Value::Null)
+        });
+        if teardown {
+            f.h.action("teardown", json!({"key": "default"})).unwrap();
+            assert_eq!(f.status()["phase"], "deleted");
+            assert!(f.k.lock().unwrap().rules.is_empty(), "{}", f.status());
+        } else {
+            f.safety();
+            let wanted: Vec<String> = js::array(&f.status()["rules"]).iter().filter_map(rule_request).map(|rule| rule_key(&rule)).collect();
+            let have: Vec<String> = f.k.lock().unwrap().rules.values().map(rule_key).collect();
+            assert_eq!(have.len(), wanted.len(), "{have:?}");
+            assert!(have.iter().all(|rule| wanted.contains(rule)), "{have:?} instead of {wanted:?}");
+            assert_eq!((f.status()["cleanup_errors"].clone(), f.status()["pending"].clone()), (json!([]), Value::Null));
+        }
+    }
+}
+
+/// Everything WAN Core knows is in the status: with one that was applied
+/// before and nothing changed, no apply writes.
+#[test]
+fn an_apply_of_something_in_place_writes_no_record() {
+    for payload in [session(), exit("10.77.0.1/32", "10.1.0.0/16")] {
+        let mut f = Fixture::new(payload.clone());
+        f.h.action("apply_session", payload.clone()).unwrap();
+        f.h.fake.clear_calls();
+        f.h.action("apply_session", payload).unwrap();
+        f.safety();
+        let records = f.calls().iter().filter(|name| name.starts_with("resources.set")).count();
+        assert_eq!(records, 0, "{:?}", f.calls());
+    }
 }

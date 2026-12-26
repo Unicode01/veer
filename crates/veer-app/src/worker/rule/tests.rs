@@ -2,20 +2,18 @@
 //! driven through a fake daemon on the control connection (the IPC is the
 //! contract between the Go and the Rust daemon and workers).
 
-use std::future::Future;
-use std::io;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::engine::{drain_ticker, run_userspace_worker_with, CancelOnDrain, RangeWorkerKind, RuleWorkerKind, UserspaceWorker};
-use super::ipc::{encode_ipc_line, IpcDialer, IpcRead, IpcWrite};
+use super::engine::{run_userspace_worker_with, CancelOnDrain, RangeWorkerKind, RuleWorkerKind, UserspaceWorker};
 use super::*;
 use crate::model::PortRange;
 use crate::range_worker::{diff_range_configs, retry_unavailable_range_bindings, RangeBinding};
+use crate::worker::drain_ticker;
+use crate::worker::test_support::{free_port, port_guard, FakeDaemon, TcpDialerForTests};
 
 fn rule(id: i64, iface: &str, ip: &str, port: i64, out_iface: &str, out_ip: &str, out_source: &str, out_port: i64, transparent: bool) -> Rule {
     Rule {
@@ -146,56 +144,6 @@ fn stats_reports_and_speeds() {
 
 // ---- the processes against a fake daemon ----
 
-/// A daemon end of the control connection: a TCP listener the worker
-/// dials (any stream will do; production uses the unix socket).
-pub(crate) struct TcpDialerForTests(pub(crate) SocketAddr);
-
-impl IpcDialer for TcpDialerForTests {
-    fn dial(&self) -> Pin<Box<dyn Future<Output = io::Result<(IpcRead, IpcWrite)>> + Send + '_>> {
-        Box::pin(async move {
-            let stream = TcpStream::connect(self.0).await?;
-            let (r, w) = stream.into_split();
-            Ok((Box::new(r) as IpcRead, Box::new(w) as IpcWrite))
-        })
-    }
-}
-
-/// The daemon side of one connection.
-pub(crate) struct FakeDaemon {
-    lines: tokio::io::Lines<BufReader<tokio::net::tcp::OwnedReadHalf>>,
-    writer: tokio::net::tcp::OwnedWriteHalf,
-}
-
-impl FakeDaemon {
-    pub(crate) async fn accept(listener: &TcpListener) -> FakeDaemon {
-        let (stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept()).await.expect("worker dials").unwrap();
-        let (r, w) = stream.into_split();
-        FakeDaemon { lines: BufReader::new(r).lines(), writer: w }
-    }
-
-    pub(crate) async fn line(&mut self) -> String {
-        tokio::time::timeout(Duration::from_secs(10), self.lines.next_line()).await.expect("line in time").unwrap().expect("line")
-    }
-
-    /// The next line of the given type.
-    pub(crate) async fn expect_type(&mut self, ty: &str) -> String {
-        loop {
-            let line = self.line().await;
-            if line.starts_with(&format!("{{\"type\":\"{ty}\"")) {
-                return line;
-            }
-        }
-    }
-
-    pub(crate) async fn send(&mut self, msg: &IPCMessage) {
-        self.writer.write_all(&encode_ipc_line(msg).unwrap()).await.unwrap();
-    }
-}
-
-pub(crate) fn free_port() -> i64 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port() as i64
-}
-
 async fn echo_server() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -228,7 +176,7 @@ async fn udp_echo_server() -> u16 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rule_worker_speaks_the_daemon_protocol() {
-    let _ports = crate::userspace_binding::tests::port_guard().await;
+    let _ports = port_guard().await;
     let daemon = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dialer = TcpDialerForTests(daemon.local_addr().unwrap());
     let ctx = Ctx::background();
@@ -321,7 +269,7 @@ async fn rule_worker_idles_stops_and_reconnects() {
 
 #[tokio::test]
 async fn range_worker_speaks_the_daemon_protocol() {
-    let _ports = crate::userspace_binding::tests::port_guard().await;
+    let _ports = port_guard().await;
     let daemon = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dialer = TcpDialerForTests(daemon.local_addr().unwrap());
     let ctx = Ctx::background();
@@ -591,4 +539,80 @@ async fn drain_ticker_waits_for_the_upgrade_and_keeps_the_grid() {
     };
     ctx.cancel();
     assert!(tokio::time::timeout(Duration::from_secs(1), idle).await.expect("ends on cancel").unwrap());
+}
+
+/// Whoever sends one datagram from many addresses, forged or not, does not
+/// lock the others out: their sessions make room, a session in use stays.
+#[tokio::test]
+async fn one_datagram_sessions_make_room_for_others() {
+    let sessions: &'static UdpSessions = Box::leak(Box::new(UdpSessions::new(3)));
+    // A backend that answers those who ask it to.
+    let backend = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let rule = Rule { id: 1, in_ip: "127.0.0.1".into(), in_port: 0, out_ip: "127.0.0.1".into(), out_port: backend.local_addr().unwrap().port() as i64, ..Default::default() };
+    let listener = listen_udp(&rule).unwrap();
+    let proxy = listener.socket.local_addr().unwrap();
+    let stats = Arc::new(RuleStats::default());
+    let ctx = Ctx::background();
+    let serve = {
+        let (ctx, stats) = (ctx.clone(), stats.clone());
+        tokio::spawn(async move { serve_udp_within(sessions, &ctx, &Ctx::background(), listener, Arc::new(rule), Some(stats)).await })
+    };
+    let mut buf = [0u8; 64];
+    let mut ask = async |client: &tokio::net::UdpSocket, text: &str| {
+        client.send_to(text.as_bytes(), proxy).await.unwrap();
+        let (n, from) = tokio::time::timeout(Duration::from_secs(5), backend.recv_from(&mut buf)).await.expect(text).unwrap();
+        assert_eq!(&buf[..n], text.as_bytes());
+        if text.starts_with("answer") {
+            backend.send_to(b"yes", from).await.unwrap();
+            assert_eq!(tokio::time::timeout(Duration::from_secs(5), client.recv(&mut buf)).await.expect("answer").unwrap(), 3);
+        }
+        from
+    };
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let from = ask(&client, "answer 1").await;
+    // The relay notes the answer once it has passed it on.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(ask(&client, "answer 2").await, from);
+    let mut silent = Vec::new();
+    for i in 0..10 {
+        let other = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        ask(&other, &format!("silent {i}")).await;
+        silent.push(other);
+    }
+    assert_eq!((stats.nat_table_size.load(Ordering::Relaxed), stats.rejected_conns.load(Ordering::Relaxed)), (3, 0));
+    assert_eq!(ask(&client, "answer 3").await, from, "the session in use was ended");
+
+    // One that asked once and is sent a stream since is in use too.
+    let viewer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let from = ask(&viewer, "answer viewer").await;
+    let mut part = [0u8; 8];
+    for round in 0..4 {
+        tokio::time::sleep(UDP_SESSION_MOVE_INTERVAL + Duration::from_millis(20)).await;
+        backend.send_to(b"part", from).await.unwrap();
+        let read = tokio::time::timeout(Duration::from_secs(5), viewer.recv(&mut part)).await;
+        assert_eq!(read.unwrap_or_else(|_| panic!("the stream has ended in round {round}")).unwrap(), 4);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let other = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        ask(&other, "silent").await;
+    }
+    ctx.cancel();
+    serve.await.unwrap().unwrap();
+    assert!(sessions.try_acquire() && sessions.try_acquire() && sessions.try_acquire(), "every session gives its place back");
+}
+
+#[tokio::test]
+async fn sessions_without_an_answer_end_sooner() {
+    let conn = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let now = Instant::now();
+    let entry = |id, answered| NatEntry { id, conn: conn.clone(), last_active: now, answered, confirmed: false, place: (id, now), closed: Ctx::background() };
+    let entries = [("asked".to_string(), entry(1, false)), ("answered".to_string(), entry(2, true))].into();
+    let table = NatTable { entries: Mutex::new(entries), sessions: Box::leak(Box::new(UdpSessions::new(2))), stats: None };
+    let left = |after| {
+        table.cleanup(now + Duration::from_secs(after));
+        table.entries.lock().keys().cloned().collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(left(29).len(), "asked answered".len());
+    assert_eq!(left(31), "answered");
+    assert_eq!(left(119), "answered");
+    assert_eq!(left(121), "");
 }

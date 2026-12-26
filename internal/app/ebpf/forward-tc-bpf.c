@@ -195,14 +195,27 @@ struct tc_l2_value_v4 {
 	__u32 out_ifindex;
 	/* Largest non-GSO IPv4 length the FIB accepted for this next hop. */
 	__u32 max_len;
+	__u32 pad;
+	/*
+	 * When the FIB last named this next hop, in the entries of transparent
+	 * forwards (TC_REDIRECT_CONFIRM); 0 in the others'.
+	 */
+	__u64 confirmed_ns;
 };
 
 struct tc_flow_cache_state_v4 {
 	/* A fast-path record made under another generation is stale. */
 	__u32 generation;
-	/* Whether the core records fast-path records at all (kernel_tc_flow_cache). */
+	/*
+	 * Whether the core records fast-path records at all (kernel_tc_flow_cache):
+	 * 0, or FORWARD_TC_FLOW_CACHE_ON with the settings the fast paths read here.
+	 */
 	__u32 enabled;
 };
+
+#define FORWARD_TC_FLOW_CACHE_ON 0x1U
+/* FORWARD_NAT_CONFIG_FLAG_MARK_LAN_SENDER, for the fast paths. */
+#define FORWARD_TC_FLOW_CACHE_MARK_LAN_SENDER 0x2U
 
 struct rule_key_v6 {
 	__u32 ifindex;
@@ -351,6 +364,8 @@ struct kernel_diag_value_v4 {
 	__u64 fragment_forwarded;
 	/* Packets sent from a flow entry's fast-path record (the flow cache). */
 	__u64 flow_cache_hit;
+	/* New flow records and NAT reservations that failed for lack of memory (count_map_alloc_fail). */
+	__u64 map_alloc_fail;
 };
 
 struct kernel_occupancy_value_v4 {
@@ -386,6 +401,8 @@ struct redirect_target_v4 {
 	__u32 dst_addr;
 	__u16 src_port;
 	__u16 dst_port;
+	/* What a first fragment's record says of its terminal: FORWARD_TC_FRAGMENT_*. */
+	__u32 fragment;
 };
 
 struct redirect_target_v6 {
@@ -395,6 +412,8 @@ struct redirect_target_v6 {
 	__u16 src_port;
 	__u16 dst_port;
 };
+
+#define FORWARD_VLAN_ID_MASK 0x0fff
 
 struct forward_vlan_hdr {
 	__be16 h_vlan_TCI;
@@ -415,6 +434,22 @@ volatile const __u32 forward_load_traffic_stats = 0;
 /* The terminal table: per-device counters, rate limits and blocking. */
 volatile const __u32 forward_load_terminals = 0;
 #define FORWARD_TERMINALS_ON (forward_load_terminals != 0)
+/*
+ * Pacing of the terminal table's rate limits (Linux 5.18, bpf_skb_set_tstamp;
+ * only with the table on): see struct terminal_limit.
+ */
+volatile const __u32 forward_load_terminal_pacing = 0;
+#define FORWARD_TERMINAL_PACING_ON (forward_load_terminal_pacing != 0)
+/* The handshake times of egress NAT connections: see tcp_latency_v4. */
+volatile const __u32 forward_load_tcp_latency = 0;
+#define FORWARD_TCP_LATENCY_ON (forward_load_tcp_latency != 0)
+/*
+ * bpf_ktime_get_ns for what needs better than the tick of the coarse clock,
+ * which the loader puts in place of that helper everywhere else: a number of
+ * its own (KTIME_GET_NS_PRECISE, veer-ebpf/src/asm.rs) that the loader turns
+ * into the helper's after that.
+ */
+static __u64 (*const forward_ktime_get_ns_precise)(void) = (void *)0x7eec105;
 /*
  * The bridge path kfunc of the optional kernel module (tc_bridge_links). Off,
  * the loader also turns its call into the poison helper call, so the
@@ -695,6 +730,8 @@ struct tc_plugin_metric_value {
 /* packet_ctx.ip_flags */
 #define FORWARD_IP_FLAG_DF 0x1
 #define FORWARD_IP_FLAG_FIRST_FRAGMENT 0x2
+/* The first fragment was dropped for its length and that is on record. */
+#define FORWARD_IP_FLAG_DROP_RECORDED 0x4
 /*
  * Packets up to this size fit every IPv4 link in practice (every host must
  * accept 576-byte datagrams), so the path MTU check skips them.
@@ -706,8 +743,17 @@ struct tc_plugin_metric_value {
 #define FORWARD_TC_PATH_UNCHECKED 0xffffU
 /* How long the later fragments of a datagram follow its first one. */
 #define FORWARD_TC_FRAGMENT_TTL_NS (5ULL * 1000000000ULL)
-#define FORWARD_TC_FRAGMENT_SEND 0
-#define FORWARD_TC_FRAGMENT_DROP 1
+/*
+ * tc_fragment_value_v4's action: whether the later fragments go or are
+ * dropped, their direction, and in the bits above the terminal they count
+ * into, 0 for none.
+ */
+#define FORWARD_TC_FRAGMENT_SEND 0x0U
+#define FORWARD_TC_FRAGMENT_DROP 0x1U
+#define FORWARD_TC_FRAGMENT_DOWN 0x2U
+#define FORWARD_TC_FRAGMENT_TERMINAL_SHIFT 8
+/* In place of an index: the terminal their source MAC names. */
+#define FORWARD_TC_FRAGMENT_OF_SOURCE (0xffffffU << FORWARD_TC_FRAGMENT_TERMINAL_SHIFT)
 #define FORWARD_FLOW_FLAG_FRONT_CLOSING 0x1
 #define FORWARD_FLOW_FLAG_REPLY_SEEN 0x2
 #define FORWARD_FLOW_FLAG_FULL_NAT 0x4
@@ -722,6 +768,8 @@ struct tc_plugin_metric_value {
  * before ports were shared.
  */
 #define FORWARD_FLOW_FLAG_NAT_PEER 0x200
+/* The reply's SYN-ACK has passed and the client has not answered it. */
+#define FORWARD_FLOW_FLAG_HALF_OPEN 0x400
 #define FORWARD_RULE_FLAG_FULL_NAT 0x1
 #define FORWARD_RULE_FLAG_BRIDGE_L2 0x2
 #define FORWARD_RULE_FLAG_EGRESS_NAT 0x8
@@ -729,6 +777,8 @@ struct tc_plugin_metric_value {
 #define FORWARD_RULE_FLAG_FULL_CONE 0x20
 #define FORWARD_RULE_FLAG_PREPARED_L2 0x40
 #define FORWARD_RULE_FLAG_DROP 0x80
+/* An egress target whose TCP goes to a listener on this host (forward_local_listener_v4). */
+#define FORWARD_RULE_FLAG_LOCAL_TCP 0x100
 #define FORWARD_TCP_FLOW_REFRESH_NS (30ULL * 1000000000ULL)
 /*
  * An established flow whose own direction was fully processed within this
@@ -776,6 +826,20 @@ struct tc_plugin_metric_value {
 #define FORWARD_TC_FLOW_BANK_OLD 1
 #define FORWARD_NAT_CONFIG_FLAG_TC_REDIRECT_NEIGH_FAST 0x1U
 #define FORWARD_NAT_CONFIG_FLAG_TC_REPLY_L2_CACHE 0x2U
+/* A shaper reads the marks of mark_lan_sender_v4. */
+#define FORWARD_NAT_CONFIG_FLAG_MARK_LAN_SENDER 0x4U
+/*
+ * skb->mark of a packet whose source address is no longer its LAN sender's:
+ * this, plus 1 to 1024 for the sender (mark_lan_sender_v4).
+ */
+#define FORWARD_LAN_SENDER_MARK 0x76660000U
+/*
+ * skb->mark of a packet for a TCP connection a listener on this host took
+ * (forward_local_listener_v4): a policy rule routes it to the local stack,
+ * whatever its destination address.
+ */
+#define FORWARD_LOCAL_LISTENER_MARK 0x76670000U
+#define FORWARD_LOCAL_LISTENER_MARK_MASK 0xffff0000U
 #define FORWARD_TC_FLOW_BANK_MASK 0x1
 #define FORWARD_TC_FLOW_BANK_DISPATCH_SNAPSHOT 0x80
 #define FORWARD_TC_FLOW_MIGRATION_V4_OLD 0x1
@@ -832,7 +896,7 @@ static __always_inline int transparent_flow_matches_rule_v4(const struct flow_va
 #define FORWARD_EGRESS_TARGET_RULE_ID_BASE 0xffff0000U
 #define FORWARD_EGRESS_TARGET_ID_MASK 0xffffU
 /* The rule flags an egress target replaces in the Egress NAT it overrides. */
-#define FORWARD_EGRESS_TARGET_EXIT_FLAGS (FORWARD_RULE_FLAG_PREPARED_L2 | FORWARD_RULE_FLAG_DROP | FORWARD_RULE_FLAG_TRAFFIC_STATS)
+#define FORWARD_EGRESS_TARGET_EXIT_FLAGS (FORWARD_RULE_FLAG_PREPARED_L2 | FORWARD_RULE_FLAG_DROP | FORWARD_RULE_FLAG_TRAFFIC_STATS | FORWARD_RULE_FLAG_LOCAL_TCP)
 
 struct bpf_map_def SEC("maps") rules_v4 = {
 	.type = BPF_MAP_TYPE_HASH,
@@ -983,6 +1047,10 @@ struct bpf_map_def SEC("maps") tc_flow_cache_state_v4 = {
 #define FORWARD_TC_IFINDEX_HINT_FULL_CONE 0x200
 /* An egress NAT rule receives packets here, which may be hairpin traffic. */
 #define FORWARD_TC_IFINDEX_HINT_HAIRPIN 0x400
+/* A transparent IPv4 port forward receives packets here. */
+#define FORWARD_TC_IFINDEX_HINT_TRANSPARENT 0x800
+/* An IPv4 rule whose flows have front entries (full NAT) receives packets here. */
+#define FORWARD_TC_IFINDEX_HINT_FRONT 0x1000
 #define FORWARD_TC_IFINDEX_HINT_KNOWN 0x80000000U
 
 struct bpf_map_def SEC("maps") tc_ifindex_hints = {
@@ -1110,6 +1178,18 @@ struct bpf_map_def SEC("maps") terminal_ids = {
 #define FORWARD_TERMINAL_UP 0
 #define FORWARD_TERMINAL_DOWN 1
 #define FORWARD_TERMINAL_FLAG_BLOCKED 0x1U
+/* FORWARD_TERMINAL_FLAG_PACE_UP << direction: the direction is paced. */
+#define FORWARD_TERMINAL_FLAG_PACE_UP 0x2U
+#define FORWARD_TERMINAL_FLAG_PACE_DOWN 0x4U
+
+/*
+ * bpf_skb_set_tstamp (Linux 5.18) by number, as UAPI headers older than the
+ * kernel lack it, and its BPF_SKB_TSTAMP_DELIVERY_MONO (since 6.11 named
+ * BPF_SKB_CLOCK_MONOTONIC): a delivery time on the monotonic clock, which a
+ * redirect keeps.
+ */
+static long (*const forward_skb_set_tstamp)(struct __sk_buff *skb, __u64 tstamp, __u32 tstamp_type) = (void *)192;
+#define FORWARD_SKB_TSTAMP_DELIVERY_MONO 1
 
 /*
  * A rate limit without a lock: tat_ns is when the bytes let through so far
@@ -1118,6 +1198,11 @@ struct bpf_map_def SEC("maps") terminal_ids = {
  * more than burst_ns ahead of the clock, and then moves it by its own cost.
  * Two CPUs that pass a packet at once both add theirs (an atomic add); the
  * store that restarts an idle limit may lose one packet's cost to a race.
+ * In a paced direction (FORWARD_TERMINAL_PACING_ON and the direction's flag,
+ * which user space sets when fq is the root qdisc of the interfaces the
+ * direction leaves by) a packet that passes ahead of the clock gets tat_ns
+ * as its delivery time: fq holds it until it is paid for (Earliest Departure
+ * Time), and burst_ns is how long it may wait there.
  */
 struct terminal_limit {
 	__u64 cost_q16;
@@ -1152,6 +1237,51 @@ struct bpf_map_def SEC("maps") terminal_stats = {
 };
 
 /*
+ * How long TCP handshakes take (FORWARD_TCP_LATENCY_ON): the time from the
+ * SYN of an IPv4 egress NAT connection to the SYN-ACK that answers it, by
+ * the interface it leaves on and the device it comes from (0 while the
+ * terminal table is off or does not know it). The reply program counts it
+ * once per connection, when the SYN-ACK passes; note_tcp_latency_v4.
+ *
+ * buckets are times: bucket 0 is below 256 us, and then two for each
+ * doubling, [2^e, 1.5 * 2^e) and [1.5 * 2^e, 2^(e+1)) us, up to one second.
+ * An answer later than that is counted in late instead, as the client has
+ * sent its SYN again by then (RFC 6298 starts at one second), and which one
+ * was answered is not known.
+ *
+ * Nothing has to clear the counters: time is cut into slots of 2^36 ns
+ * (69 s), a window belongs to one slot, and the first handshake of a new
+ * slot takes over the older window. User space adds up the windows of the
+ * current slot and the one before it (kernel_tcp_latency_linux.rs).
+ */
+#define FORWARD_TCP_LATENCY_SLOT_SHIFT 36
+#define FORWARD_TCP_LATENCY_BUCKETS 25
+#define FORWARD_TCP_LATENCY_LATE_US 1000000
+
+struct tcp_latency_key {
+	__u32 ifindex;
+	__u32 terminal;
+};
+
+struct tcp_latency_window {
+	__u32 slot;
+	__u32 late;
+	__u32 buckets[FORWARD_TCP_LATENCY_BUCKETS];
+	__u32 pad;
+};
+
+struct tcp_latency_value {
+	struct tcp_latency_window windows[2];
+};
+
+struct bpf_map_def SEC("maps") tcp_latency_v4 = {
+	.type = BPF_MAP_TYPE_LRU_PERCPU_HASH,
+	.key_size = sizeof(struct tcp_latency_key),
+	.value_size = sizeof(struct tcp_latency_value),
+	.max_entries = 2048,
+};
+
+/*
  * Keys and values the NAT paths and the next-hop cache build for map calls.
  * They live here rather than on the stack: 5.15 verifiers do not count a
  * store narrower than 8 bytes as a write of its stack slot, so paths that
@@ -1162,15 +1292,21 @@ struct bpf_map_def SEC("maps") terminal_stats = {
  *
  * Each field has one user at a time: l2_key and l2_value are the next-hop
  * cache's (lookup_tc_l2_v4, remember_tc_l2_v4, egress_nat_check_mtu_v4),
- * fast_reply_key try_egress_nat_forward_fast's, front_key, reply_key and
- * nat_key handle_egress_nat_forward_existing's, which it holds across the
- * fast path and the redirect, reply_or_nat_v6 handle_fullnat_forward_v6's
- * and bridge_port_key, bridge_link_key and bridge_path tc_bridge_port_of's,
- * terminal_key terminal_of_source's.
+ * rule_hop port_forward_rule_hop's, rule_key and transparent_key
+ * try_transparent_forward_fast_v4's, fast_reply_key
+ * try_egress_nat_forward_fast's, front_key, reply_key and nat_key
+ * handle_egress_nat_forward_existing's, which it holds across the fast path
+ * and the redirect, reply_or_nat_v6 handle_fullnat_forward_v6's and
+ * bridge_port_key, bridge_link_key and bridge_path tc_bridge_port_of's,
+ * terminal_key terminal_of_source's, latency_key note_tcp_latency_v4's.
+ * Nothing writes latency_zero: it is the value new entries start with.
  */
 struct tc_scratch_keys {
 	struct tc_l2_key_v4 l2_key;
 	struct tc_l2_value_v4 l2_value;
+	struct tc_l2_value_v4 rule_hop;
+	struct rule_key_v4 rule_key;
+	struct flow_key_v4 transparent_key;
 	struct flow_key_v4 fast_reply_key;
 	struct flow_key_v4 front_key;
 	struct flow_key_v4 reply_key;
@@ -1180,6 +1316,8 @@ struct tc_scratch_keys {
 	struct terminal_id_key terminal_key;
 	__u32 bridge_link_key;
 	struct veer_bridge_path_v1 bridge_path;
+	struct tcp_latency_key latency_key;
+	struct tcp_latency_value latency_zero;
 };
 
 struct bpf_map_def SEC("maps") scratch_keys = {
@@ -1228,14 +1366,19 @@ struct bpf_map_def SEC("maps") tc_icmp_error_chain_v4 = {
 /*
  * Opening an egress NAT flow, in a program of its own (see
  * handle_forward_ingress_v4_egress_nat_new), which gets a chain of its own
- * for the same reason as the ICMP error translators.
+ * for the same reason as the ICMP error translators. Its second place is for
+ * TCP a listener on this host takes instead (forward_local_listener_v4):
+ * user space loads that program, and puts it here, only while an egress
+ * target has a listener; without it the tail call falls through. (A chain of
+ * its own would be the 65th map of the largest program; the kernel takes 64.)
  */
 #define FORWARD_TC_EGRESS_NAT_NEW_V4 0
+#define FORWARD_TC_LOCAL_LISTENER_V4 1
 struct bpf_map_def SEC("maps") tc_egress_nat_new_chain_v4 = {
 	.type = BPF_MAP_TYPE_PROG_ARRAY,
 	.key_size = sizeof(__u32),
 	.value_size = sizeof(__u32),
-	.max_entries = 1,
+	.max_entries = 2,
 };
 
 /*
@@ -1705,6 +1848,7 @@ static __always_inline int handle_reply_ingress_v4_fullnat(struct __sk_buff *skb
 
 #define FORWARD_NAT_OLD_BANK_ENABLED_V4() tc_flow_old_bank_enabled_v4()
 #define FORWARD_NAT_OLD_BANK_ENABLED_V6() tc_flow_old_bank_enabled_v6()
+#define FORWARD_DIAG_V4() lookup_tc_diag_v4()
 #include "include/forward_common.h"
 
 static __always_inline struct flow_value_v4 *lookup_scratch_flow_v4(void)
@@ -2393,15 +2537,15 @@ static __always_inline struct flow_value_v6 *lookup_flow_v6_copy_active_or_old(c
 static __always_inline int update_flow_v4_in_bank(__u8 bank, const struct flow_key_v4 *key, const struct flow_value_v4 *value, __u64 flags)
 {
 	if (bank == FORWARD_TC_FLOW_BANK_OLD)
-		return bpf_map_update_elem(&flows_old_v4, key, value, flags);
-	return bpf_map_update_elem(&flows_v4, key, value, flags);
+		return update_flow_entry(&flows_old_v4, key, value, flags);
+	return update_flow_entry(&flows_v4, key, value, flags);
 }
 
 static __always_inline int update_flow_v6_in_bank(__u8 bank, const struct flow_key_v6 *key, const struct flow_value_v6 *value, __u64 flags)
 {
 	if (bank == FORWARD_TC_FLOW_BANK_OLD)
-		return bpf_map_update_elem(&flows_old_v6, key, value, flags);
-	return bpf_map_update_elem(&flows_v6, key, value, flags);
+		return update_flow_entry(&flows_old_v6, key, value, flags);
+	return update_flow_entry(&flows_v6, key, value, flags);
 }
 
 static __always_inline int update_nat_port_v4_in_bank(__u8 bank, const struct nat_port_key_v4 *key, const struct nat_port_value_v4 *value, __u64 flags)
@@ -2721,6 +2865,17 @@ static __always_inline int update_l4_port_checksum_v6(struct __sk_buff *skb, con
 	return bpf_l4_csum_replace(skb, ctx->l4_check_off, old_port, new_port, ctx->l4_port_csum_flags);
 }
 
+/*
+ * A frame of a VLAN. Ahead of these hooks the kernel moves the tag out of the
+ * frame, which then looks like an untagged one of this interface, and hands it
+ * to the VLAN's own interface only after them. VLAN 0 is a mere priority.
+ * vlan_tci alone keeps the last tag on older kernels.
+ */
+static __always_inline int tc_frame_of_vlan(struct __sk_buff *skb)
+{
+	return skb->vlan_present && (skb->vlan_tci & FORWARD_VLAN_ID_MASK) != 0;
+}
+
 static __always_inline int parse_eth_proto(struct __sk_buff *skb, __u16 *proto, int *l3_off)
 {
 	void *data = (void *)(long)skb->data;
@@ -2728,6 +2883,8 @@ static __always_inline int parse_eth_proto(struct __sk_buff *skb, __u16 *proto, 
 	struct ethhdr *eth;
 	struct forward_vlan_hdr *vh;
 
+	if (tc_frame_of_vlan(skb))
+		return -1;
 	eth = data;
 	if ((void *)(eth + 1) > data_end)
 		return -1;
@@ -2736,6 +2893,8 @@ static __always_inline int parse_eth_proto(struct __sk_buff *skb, __u16 *proto, 
 	if (*proto == bpf_htons(ETH_P_8021Q) || *proto == bpf_htons(ETH_P_8021AD)) {
 		vh = (void *)(eth + 1);
 		if ((void *)(vh + 1) > data_end)
+			return -1;
+		if ((vh->h_vlan_TCI & bpf_htons(FORWARD_VLAN_ID_MASK)) != 0)
 			return -1;
 		*proto = vh->h_vlan_encapsulated_proto;
 		*l3_off = (int)(sizeof(*eth) + sizeof(*vh));
@@ -3362,6 +3521,21 @@ static __always_inline int prefer_reply_l2_cache(__u32 nat_cfg_flags)
 	return (nat_cfg_flags & FORWARD_NAT_CONFIG_FLAG_TC_REPLY_L2_CACHE) != 0;
 }
 
+/*
+ * Names the LAN host a packet comes from, before its source address becomes
+ * the router's: cake on the uplink shares the upload between hosts by this
+ * mark (crates/veer-app/src/lan_sender_mark_linux.rs attaches the classifier
+ * that reads it). The number is the address folded to 10 bits, so that the
+ * hosts of one /22 never share one. Only while a shaper asks for it (on).
+ */
+static __always_inline void mark_lan_sender_v4(struct __sk_buff *skb, __u32 sender, __u32 on)
+{
+	if (!on)
+		return;
+	sender = bpf_ntohl(sender);
+	skb->mark = FORWARD_LAN_SENDER_MARK + ((sender ^ (sender >> 10) ^ (sender >> 20)) & 0x3ff) + 1;
+}
+
 static __always_inline void update_reply_l2_cache_v4(struct __sk_buff *skb, const struct flow_key_v4 *reply_key, __u32 nat_cfg_flags)
 {
 	struct reply_l2_value_v4 value = {};
@@ -3387,8 +3561,11 @@ static __always_inline void build_tc_l2_key_v4(__u32 ifindex, __u32 src_addr, __
 	key->dst_addr = dst_addr;
 }
 
-/* Records the next hop fib resolved for the path keys->l2_key names. */
-static __always_inline void remember_tc_l2_key_v4(struct tc_scratch_keys *keys, const struct bpf_fib_lookup *fib, __u32 out_ifindex, __u32 tot_len)
+/*
+ * Records the next hop fib resolved for the path keys->l2_key names, and with
+ * confirmed_ns when it did (see lookup_confirmed_tc_l2_v4).
+ */
+static __always_inline void remember_tc_l2_key_v4(struct tc_scratch_keys *keys, const struct bpf_fib_lookup *fib, __u32 out_ifindex, __u32 tot_len, __u64 confirmed_ns)
 {
 	struct tc_l2_value_v4 *current;
 
@@ -3396,23 +3573,26 @@ static __always_inline void remember_tc_l2_key_v4(struct tc_scratch_keys *keys, 
 	if (current && current->out_ifindex == out_ifindex && mac_equal(current->dmac, fib->dmac) && mac_equal(current->smac, fib->smac)) {
 		if (tot_len > current->max_len)
 			current->max_len = tot_len;
+		if (confirmed_ns)
+			current->confirmed_ns = confirmed_ns;
 		return;
 	}
 	__builtin_memcpy(keys->l2_value.dmac, fib->dmac, ETH_ALEN);
 	__builtin_memcpy(keys->l2_value.smac, fib->smac, ETH_ALEN);
 	keys->l2_value.out_ifindex = out_ifindex;
 	keys->l2_value.max_len = tot_len;
+	keys->l2_value.confirmed_ns = confirmed_ns;
 	bpf_map_update_elem(&tc_l2_cache_v4, &keys->l2_key, &keys->l2_value, BPF_ANY);
 }
 
-static __always_inline void remember_tc_l2_v4(const struct redirect_target_v4 *target, const struct bpf_fib_lookup *fib, __u32 out_ifindex, __u32 tot_len)
+static __always_inline void remember_tc_l2_v4(const struct redirect_target_v4 *target, const struct bpf_fib_lookup *fib, __u32 out_ifindex, __u32 tot_len, __u64 confirmed_ns)
 {
 	struct tc_scratch_keys *keys = lookup_scratch_keys();
 
 	if (!keys)
 		return;
 	build_tc_l2_key_v4(target->ifindex, target->src_addr, target->dst_addr, &keys->l2_key);
-	remember_tc_l2_key_v4(keys, fib, out_ifindex, tot_len);
+	remember_tc_l2_key_v4(keys, fib, out_ifindex, tot_len, confirmed_ns);
 }
 
 static __always_inline void forget_tc_l2_v4(const struct redirect_target_v4 *target)
@@ -3440,7 +3620,7 @@ static __always_inline __u32 tc_wire_len_v4(struct __sk_buff *skb, const struct 
  * A first fragment carries the ports the NAT translates by; the later ones of
  * its datagram (same addresses, protocol and IP ID) carry none. Record where
  * the first one went, so handle_ipv4_later_fragment sends the rest the same
- * way, or drops them along with it.
+ * way, or drops them along with it. action is made of FORWARD_TC_FRAGMENT_*.
  */
 static __always_inline void remember_ipv4_fragment(struct __sk_buff *skb, const struct packet_ctx *ctx, __u32 out_ifindex, __u32 src_addr, __u32 dst_addr, __u32 action)
 {
@@ -3465,6 +3645,18 @@ static __always_inline void remember_ipv4_fragment(struct __sk_buff *skb, const 
 	bpf_map_update_elem(&tc_fragments_v4, &key, &value, BPF_ANY);
 }
 
+/*
+ * For what egress NAT did with a packet from the LAN: when it dropped a first
+ * fragment, for whatever reason, the later ones go with it. The kernel would
+ * forward them as they are, with the LAN's address as their source.
+ */
+static __always_inline int drop_later_fragments_v4(struct __sk_buff *skb, const struct packet_ctx *ctx, int action)
+{
+	if (action == TC_ACT_SHOT && (ctx->ip_flags & (FORWARD_IP_FLAG_FIRST_FRAGMENT | FORWARD_IP_FLAG_DROP_RECORDED)) == FORWARD_IP_FLAG_FIRST_FRAGMENT)
+		remember_ipv4_fragment(skb, ctx, 0, 0, 0, FORWARD_TC_FRAGMENT_DROP | FORWARD_TC_FRAGMENT_OF_SOURCE);
+	return action;
+}
+
 /* The next hop a slow path resolved for this target, if this packet fits it. */
 static __always_inline const struct tc_l2_value_v4 *lookup_tc_l2_v4(struct __sk_buff *skb, const struct packet_ctx *ctx, __u32 ifindex, __u32 src_addr, __u32 dst_addr)
 {
@@ -3479,6 +3671,23 @@ static __always_inline const struct tc_l2_value_v4 *lookup_tc_l2_v4(struct __sk_
 		return 0;
 	/* max_len is the largest wire length the FIB accepted for this path. */
 	if (tc_wire_len_v4(skb, ctx) > value->max_len)
+		return 0;
+	return value;
+}
+
+/*
+ * lookup_tc_l2_v4 for the two directions of a transparent forward, which
+ * share one flow entry: its window, which either direction renews, does not
+ * tell when this one last asked the FIB. The next hop must therefore have
+ * been confirmed within a window itself.
+ */
+static __always_inline const struct tc_l2_value_v4 *lookup_confirmed_tc_l2_v4(struct __sk_buff *skb, const struct packet_ctx *ctx, __u32 ifindex, __u32 src_addr, __u32 dst_addr, __u64 now)
+{
+	const struct tc_l2_value_v4 *value = lookup_tc_l2_v4(skb, ctx, ifindex, src_addr, dst_addr);
+
+	/* See fullnat_forward_fast_hop_v4. */
+	asm volatile("" : "+r"(value));
+	if (!value || now - value->confirmed_ns >= FORWARD_TC_FAST_PATH_WINDOW_NS)
 		return 0;
 	return value;
 }
@@ -3589,16 +3798,18 @@ static __always_inline int tc_bridge_tag(struct __sk_buff *skb, __u16 vlan)
 /* redirect_ifindex_l2's how. */
 #define TC_REDIRECT_REMEMBER 0x1
 #define TC_REDIRECT_BRIDGE_PORT 0x2
+#define TC_REDIRECT_CONFIRM (TC_REDIRECT_REMEMBER | 0x4)
 
 /*
  * how, TC_REDIRECT_REMEMBER: also record a successful FIB result in
  * tc_l2_cache_v4 for the fast paths, and drop a recorded next hop the FIB no
- * longer confirms. TC_REDIRECT_BRIDGE_PORT: a next hop behind a bridge is
- * sent straight to the member port tc_bridge_ports names for it, for a path
- * that never reaches the flow cache (a transparent forward's packets toward
- * the backend), or to the port and with the VLAN tag the kernel module
- * resolves; the record keeps the bridge, which flow_fast_out_ifindex maps
- * itself.
+ * longer confirms. TC_REDIRECT_CONFIRM: and when it was confirmed (see
+ * lookup_confirmed_tc_l2_v4). TC_REDIRECT_BRIDGE_PORT: a next hop behind a
+ * bridge is sent straight to the member port tc_bridge_ports names for it, or
+ * to the port and with the VLAN tag the kernel module resolves, for a path
+ * without a fast-path record (a transparent forward's packets toward the
+ * backend); tc_l2_cache_v4 keeps the bridge, which the fast paths map
+ * themselves.
  */
 static __always_inline int redirect_ifindex_l2(struct __sk_buff *skb, const struct packet_ctx *ctx, const struct redirect_target_v4 *target, __u32 nat_cfg_flags, int how)
 {
@@ -3606,7 +3817,7 @@ static __always_inline int redirect_ifindex_l2(struct __sk_buff *skb, const stru
 
 	if (!ctx || !target || !target->ifindex)
 		return TC_ACT_SHOT;
-	remember_ipv4_fragment(skb, ctx, target->ifindex, target->src_addr, target->dst_addr, FORWARD_TC_FRAGMENT_SEND);
+	remember_ipv4_fragment(skb, ctx, target->ifindex, target->src_addr, target->dst_addr, FORWARD_TC_FRAGMENT_SEND | target->fragment);
 	if (prefer_redirect_neigh_fast(nat_cfg_flags)) {
 		tc_diag_redirect_neigh_used();
 		act = bpf_redirect_neigh(target->ifindex, 0, 0, 0);
@@ -3643,7 +3854,7 @@ static __always_inline int redirect_ifindex_l2(struct __sk_buff *skb, const stru
 		if (act == BPF_FIB_LKUP_RET_SUCCESS) {
 			out_ifindex = fib->ifindex ? fib->ifindex : target->ifindex;
 			if ((how & TC_REDIRECT_REMEMBER) && ctx->l3_off != 0)
-				remember_tc_l2_v4(target, fib, out_ifindex, wire);
+				remember_tc_l2_v4(target, fib, out_ifindex, wire, (how & TC_REDIRECT_CONFIRM) == TC_REDIRECT_CONFIRM ? bpf_ktime_get_ns() : 0);
 			if (how & TC_REDIRECT_BRIDGE_PORT)
 				out_ifindex = tc_bridge_port_of(skb, out_ifindex, fib->dmac, &vlan);
 			if (rewrite_eth_addrs(skb, fib->dmac, fib->smac) < 0 || tc_bridge_tag(skb, vlan) < 0) {
@@ -3727,7 +3938,7 @@ static __always_inline int egress_nat_check_mtu_v4(struct __sk_buff *skb, const 
 	fib->ifindex = rule->out_ifindex;
 	act = bpf_fib_lookup(skb, fib, sizeof(*fib), BPF_FIB_LOOKUP_DIRECT | BPF_FIB_LOOKUP_OUTPUT);
 	if (act == BPF_FIB_LKUP_RET_SUCCESS) {
-		remember_tc_l2_key_v4(keys, fib, fib->ifindex ? fib->ifindex : rule->out_ifindex, wire);
+		remember_tc_l2_key_v4(keys, fib, fib->ifindex ? fib->ifindex : rule->out_ifindex, wire, 0);
 		return FORWARD_TC_MTU_FITS;
 	}
 	if (act != BPF_FIB_LKUP_RET_FRAG_NEEDED) {
@@ -3743,12 +3954,17 @@ static __always_inline int egress_nat_check_mtu_v4(struct __sk_buff *skb, const 
 	}
 	if (known && !known->out_ifindex)
 		bpf_map_delete_elem(&tc_l2_cache_v4, &keys->l2_key);
+	/*
+	 * The stack gets the later fragments too: where it puts datagrams
+	 * together first, it answers for a whole one only.
+	 */
 	if ((ctx->ip_flags & FORWARD_IP_FLAG_DF) != 0) {
 		tc_diag_pmtu_to_stack();
 		return TC_ACT_OK;
 	}
-	tc_diag_oversize_drop();
 	remember_ipv4_fragment(skb, ctx, 0, 0, 0, FORWARD_TC_FRAGMENT_DROP);
+	tc_diag_oversize_drop();
+	((struct packet_ctx *)ctx)->ip_flags |= FORWARD_IP_FLAG_DROP_RECORDED;
 	return TC_ACT_SHOT;
 }
 
@@ -4194,30 +4410,36 @@ static __always_inline __u32 load_kernel_nat_config_flags(void)
 
 #include "include/forward_nat_probe.h"
 
+/* Returns 0, or the error of the insert. */
 static __always_inline int try_reserve_nat_port(__u32 candidate, struct nat_port_key_v4 *nat_key, const struct nat_port_value_v4 *nat_value, __u16 *nat_port)
 {
+	int err;
+
 	nat_key->nat_port = (__u16)candidate;
-	if (update_nat_port_v4_in_bank(FORWARD_TC_FLOW_BANK_ACTIVE, nat_key, nat_value, BPF_NOEXIST) == 0) {
+	err = update_nat_port_v4_in_bank(FORWARD_TC_FLOW_BANK_ACTIVE, nat_key, nat_value, BPF_NOEXIST);
+	if (err == 0) {
 		*nat_port = (__u16)candidate;
 		bump_kernel_nat_occupancy();
-		return 0;
 	}
-	return -1;
+	return err;
 }
 
+/* Returns 0, or the error of the last port probed. */
 static __always_inline int reserve_nat_port_window(const struct nat_probe_window_v4 *window, struct nat_port_key_v4 *nat_key, const struct nat_port_value_v4 *nat_value, __u16 *nat_port)
 {
+	int err = -1;
 	int i;
 
 #pragma clang loop unroll(full)
 	for (i = 0; i < FORWARD_NAT_PORT_PROBE_WINDOW; i++) {
 		__u32 candidate = window->port_min + ((window->start + ((__u32)i * window->stride)) % window->port_range);
 
-		if (try_reserve_nat_port(candidate, nat_key, nat_value, nat_port) == 0)
+		err = try_reserve_nat_port(candidate, nat_key, nat_value, nat_port);
+		if (err == 0)
 			return 0;
 	}
 
-	return -1;
+	return err;
 }
 
 static __always_inline int reserve_nat_port_fullcone(const struct rule_value_v4 *rule, const struct packet_ctx *ctx, struct nat_port_key_v4 *nat_key, __u16 *nat_port, __u64 session_id)
@@ -4231,6 +4453,7 @@ static __always_inline int reserve_nat_port_fullcone(const struct rule_value_v4 
 	__u32 port_min = 0;
 	__u32 port_range = 0;
 	struct nat_probe_window_v4 window = {};
+	int err;
 
 	nat_key->ifindex = rule->out_ifindex;
 	nat_key->nat_addr = rule->nat_addr;
@@ -4252,40 +4475,51 @@ static __always_inline int reserve_nat_port_fullcone(const struct rule_value_v4 
 	window.port_range = port_range;
 	window.start = round_seed % port_range;
 	window.stride = nat_probe_stride(round_seed ^ 0x9e3779b9U, port_range);
-	if (reserve_nat_port_window(&window, nat_key, &nat_value, nat_port) == 0)
+	err = reserve_nat_port_window(&window, nat_key, &nat_value, nat_port);
+	if (err == 0)
 		return 0;
 	round_seed = mix_nat_probe_seed(round_seed ^ 0x9e3779b9U);
 
 	if (FORWARD_NAT_PORT_PROBE_ROUNDS <= 1)
-		return -1;
+		goto failed;
 	window.start = (round_seed + ((__u32)ctx->src_port << 1)) % port_range;
 	window.stride = nat_probe_stride(round_seed ^ 0x85ebca6bU, port_range);
-	if (reserve_nat_port_window(&window, nat_key, &nat_value, nat_port) == 0)
+	err = reserve_nat_port_window(&window, nat_key, &nat_value, nat_port);
+	if (err == 0)
 		return 0;
 	round_seed = mix_nat_probe_seed(round_seed ^ 0x23c2a438U);
 
 	if (FORWARD_NAT_PORT_PROBE_ROUNDS <= 2)
-		return -1;
+		goto failed;
 	window.start = (round_seed + ((__u32)ctx->dst_port << 1)) % port_range;
 	window.stride = nat_probe_stride(round_seed ^ 0xc2b2ae35U, port_range);
-	if (reserve_nat_port_window(&window, nat_key, &nat_value, nat_port) == 0)
+	err = reserve_nat_port_window(&window, nat_key, &nat_value, nat_port);
+	if (err == 0)
 		return 0;
 
+failed:
+	count_map_alloc_fail(err);
 	return -1;
 }
 
-/* Probes upwards from window->start: shared reservations take ports in turn. */
+/*
+ * Probes upwards from window->start: shared reservations take ports in
+ * turn. Returns 0, or the error of the last port probed.
+ */
 static __always_inline int reserve_nat_peer_window(const struct nat_probe_window_v4 *window, struct nat_peer_key_v4 *peer_key, const struct nat_peer_value *peer_value, const struct nat_port_value_v4 *shared, int old_bank)
 {
+	int err = -1;
+
 #pragma clang loop unroll(full)
 	for (int i = 0; i < FORWARD_NAT_PEER_PROBE_WINDOW; i++) {
 		__u32 candidate = window->port_min + ((window->start + (__u32)i) % window->port_range);
 
-		if (try_reserve_nat_peer(candidate, peer_key, peer_value, shared, old_bank) == 0)
+		err = try_reserve_nat_peer(candidate, peer_key, peer_value, shared, old_bank);
+		if (err == 0)
 			return 0;
 	}
 
-	return -1;
+	return err;
 }
 
 /*
@@ -4318,6 +4552,7 @@ static __always_inline int reserve_nat_peer(struct __sk_buff *skb, const struct 
 	__u16 retry_port;
 	__u64 now;
 	int old_bank = FORWARD_NAT_OLD_BANK_ENABLED_V4();
+	int err;
 
 	build_nat_port_key(rule->out_ifindex, rule->nat_addr, 0, ctx->proto, &peer_key->port);
 	peer_key->peer_addr = peer_addr;
@@ -4349,20 +4584,24 @@ static __always_inline int reserve_nat_peer(struct __sk_buff *skb, const struct 
 	window.port_range = port_range;
 	start = nat_port_cursor_start(cursor, port_range);
 	window.start = start;
-	if (reserve_nat_peer_window(&window, peer_key, &peer_value, &shared, old_bank) == 0)
+	err = reserve_nat_peer_window(&window, peer_key, &peer_value, &shared, old_bank);
+	if (err == 0)
 		goto advance;
 #if FORWARD_NAT_PEER_PROBE_ROUNDS > 1
 	window.start = (window.start + FORWARD_NAT_PEER_PROBE_WINDOW) % port_range;
-	if (reserve_nat_peer_window(&window, peer_key, &peer_value, &shared, old_bank) == 0)
+	err = reserve_nat_peer_window(&window, peer_key, &peer_value, &shared, old_bank);
+	if (err == 0)
 		goto advance;
 #endif
 #if FORWARD_NAT_PEER_PROBE_ROUNDS > 2
 	window.start = (window.start + FORWARD_NAT_PEER_PROBE_WINDOW) % port_range;
-	if (reserve_nat_peer_window(&window, peer_key, &peer_value, &shared, old_bank) == 0)
+	err = reserve_nat_peer_window(&window, peer_key, &peer_value, &shared, old_bank);
+	if (err == 0)
 		goto advance;
 #endif
 	if (reserve_nat_peer_outside(skb, (__u32)ctx->src_port, mix_nat_probe_seed(retry_key ^ ((__u32)ctx->src_port << 16)), port_min, port_range, peer_key, &peer_value, &shared, old_bank) == 0)
 		goto reserved;
+	count_map_alloc_fail(err);
 	return -1;
 
 advance:
@@ -4376,15 +4615,18 @@ reserved:
 
 static __always_inline int reserve_nat_peer_window_v6(const struct nat_probe_window_v4 *window, struct nat_peer_key_v6 *peer_key, const struct nat_peer_value *peer_value, const struct nat_port_value_v6 *shared, int old_bank)
 {
+	int err = -1;
+
 #pragma clang loop unroll(full)
 	for (int i = 0; i < FORWARD_NAT_PORT_PROBE_WINDOW; i++) {
 		__u32 candidate = window->port_min + ((window->start + (__u32)i) % window->port_range);
 
-		if (try_reserve_nat_peer_v6(candidate, peer_key, peer_value, shared, old_bank) == 0)
+		err = try_reserve_nat_peer_v6(candidate, peer_key, peer_value, shared, old_bank);
+		if (err == 0)
 			return 0;
 	}
 
-	return -1;
+	return err;
 }
 
 /* reserve_nat_peer for an IPv6 port forward, whose peer is the rule's backend. */
@@ -4407,6 +4649,7 @@ static __always_inline int reserve_nat_peer_v6(const struct rule_value_v6 *rule,
 	__u16 retry_port;
 	__u64 now;
 	int old_bank = FORWARD_NAT_OLD_BANK_ENABLED_V6();
+	int err;
 
 	build_nat_port_key_v6(rule->out_ifindex, rule->nat_addr, 0, ctx->proto, &peer_key->port);
 	copy_ipv6_addr(peer_key->peer_addr, rule->backend_addr);
@@ -4438,18 +4681,22 @@ static __always_inline int reserve_nat_peer_v6(const struct rule_value_v6 *rule,
 	window.port_range = port_range;
 	start = nat_port_cursor_start(cursor, port_range);
 	window.start = start;
-	if (reserve_nat_peer_window_v6(&window, peer_key, &peer_value, &shared, old_bank) == 0)
+	err = reserve_nat_peer_window_v6(&window, peer_key, &peer_value, &shared, old_bank);
+	if (err == 0)
 		goto advance;
 #if FORWARD_NAT_PEER_PROBE_ROUNDS > 1
 	window.start = (window.start + FORWARD_NAT_PORT_PROBE_WINDOW) % port_range;
-	if (reserve_nat_peer_window_v6(&window, peer_key, &peer_value, &shared, old_bank) == 0)
+	err = reserve_nat_peer_window_v6(&window, peer_key, &peer_value, &shared, old_bank);
+	if (err == 0)
 		goto advance;
 #endif
 #if FORWARD_NAT_PEER_PROBE_ROUNDS > 2
 	window.start = (window.start + FORWARD_NAT_PORT_PROBE_WINDOW) % port_range;
-	if (reserve_nat_peer_window_v6(&window, peer_key, &peer_value, &shared, old_bank) == 0)
+	err = reserve_nat_peer_window_v6(&window, peer_key, &peer_value, &shared, old_bank);
+	if (err == 0)
 		goto advance;
 #endif
+	count_map_alloc_fail(err);
 	return -1;
 
 advance:
@@ -4814,8 +5061,11 @@ static __always_inline int handle_transparent_forward(struct __sk_buff *skb, con
 			close_rule_id = existing->rule_id;
 			close_flags = existing->flags;
 			close_complete = 1;
-		} else if (existing->last_seen_ns == 0 || now < existing->last_seen_ns || (now - existing->last_seen_ns) >= FORWARD_TCP_FLOW_REFRESH_NS) {
+		} else if (existing->last_seen_ns == 0 || now < existing->last_seen_ns || (now - existing->last_seen_ns) >= FORWARD_TCP_FLOW_REFRESH_NS ||
+			tcp_flow_answered(existing->flags, ctx->tcp_flags)) {
 			*flow_value = *existing;
+			if ((ctx->tcp_flags & FORWARD_TCP_FLAG_ACK) != 0)
+				flow_value->flags &= ~FORWARD_FLOW_FLAG_HALF_OPEN;
 			flow_value->last_seen_ns = now;
 			update_flow = 1;
 		}
@@ -4859,9 +5109,11 @@ static __always_inline int handle_transparent_forward(struct __sk_buff *skb, con
 	flow_key->dst_addr = rule->backend_addr;
 	flow_key->src_port = ctx->src_port;
 	flow_key->dst_port = rule->backend_port;
+	/* Where a redirect_target_v4 names the terminal of a fragment: none. */
+	flow_key->proto = 0;
 	{
-		/* No record serves these packets: see TC_REDIRECT_BRIDGE_PORT. */
-		int action = redirect_ifindex_l2(skb, ctx, (const struct redirect_target_v4 *)flow_key, nat_cfg_flags, TC_REDIRECT_BRIDGE_PORT);
+		/* These packets have no fast-path record: see TC_REDIRECT_BRIDGE_PORT. */
+		int action = redirect_ifindex_l2(skb, ctx, (const struct redirect_target_v4 *)flow_key, nat_cfg_flags, TC_REDIRECT_BRIDGE_PORT | TC_REDIRECT_CONFIRM);
 
 		if (close_complete && action == TC_ACT_REDIRECT &&
 			delete_flow_v4_session_in_bank(flow_bank, &close_key, close_session_id) == 0) {
@@ -4907,12 +5159,32 @@ static __always_inline int redirect_fullnat_forward(struct __sk_buff *skb, const
 }
 
 /*
+ * The next hop a port forward's rule names itself (BRIDGE_L2: the member port
+ * its bridge learned for the backend; PREPARED_L2), for the flow cache's
+ * record. The core sends such packets whatever their length
+ * (redirect_prepared_l2_ifindex), so the record takes any length too.
+ */
+static __always_inline const struct tc_l2_value_v4 *port_forward_rule_hop(__u32 out_ifindex, const __u8 *dst_mac, const __u8 *src_mac)
+{
+	struct tc_scratch_keys *keys = lookup_scratch_keys();
+
+	if (!keys || !out_ifindex)
+		return 0;
+	__builtin_memcpy(keys->rule_hop.dmac, dst_mac, ETH_ALEN);
+	__builtin_memcpy(keys->rule_hop.smac, src_mac, ETH_ALEN);
+	keys->rule_hop.out_ifindex = out_ifindex;
+	keys->rule_hop.max_len = 0xffff;
+	return &keys->rule_hop;
+}
+
+/*
  * A port forward's full-NAT packet inside its front entry's fast-path window
  * (the window's first packet looked the next hop up): the next hop the FIB
  * resolved, if the packet fits it, and the flow cache's record of it in the
- * front entry, with the backend the dispatcher translates to. Packets that
- * change TCP state, first fragments and rules with a prepared next hop take
- * the full path. front is a checked copy of the entry under front_key.
+ * front entry, with the backend the dispatcher translates to. A rule that
+ * names its next hop is recorded with that one. Packets that change TCP state
+ * and first fragments take the full path. front is a checked copy of the
+ * entry under front_key.
  */
 static __always_inline const struct tc_l2_value_v4 *fullnat_forward_fast_hop_v4(struct __sk_buff *skb, const struct packet_ctx *ctx, const struct rule_value_v4 *rule, const struct flow_value_v4 *front, __u8 bank, const struct flow_key_v4 *front_key)
 {
@@ -4920,10 +5192,12 @@ static __always_inline const struct tc_l2_value_v4 *fullnat_forward_fast_hop_v4(
 
 	if (tcp_packet_changes_state(ctx) || (ctx->ip_flags & FORWARD_IP_FLAG_FIRST_FRAGMENT) != 0)
 		return 0;
-	if ((rule->flags & (FORWARD_RULE_FLAG_BRIDGE_L2 | FORWARD_RULE_FLAG_PREPARED_L2)) != 0 ||
-		prefer_redirect_neigh_fast(load_kernel_nat_config_flags()))
+	if (prefer_redirect_neigh_fast(load_kernel_nat_config_flags()))
 		return 0;
-	l2 = lookup_tc_l2_v4(skb, ctx, rule->out_ifindex, front->nat_addr, rule->backend_addr);
+	if ((rule->flags & (FORWARD_RULE_FLAG_BRIDGE_L2 | FORWARD_RULE_FLAG_PREPARED_L2)) != 0)
+		l2 = port_forward_rule_hop(rule->out_ifindex, rule->dst_mac, rule->src_mac);
+	else
+		l2 = lookup_tc_l2_v4(skb, ctx, rule->out_ifindex, front->nat_addr, rule->backend_addr);
 	/*
 	 * lookup_tc_l2_v4 returns 0 on several paths; clang 14 then tests one
 	 * register and reads l2 from a spilled copy the old verifiers take for
@@ -5164,7 +5438,7 @@ static __always_inline int send_egress_nat_forward(struct __sk_buff *skb, const 
 			tc_diag_redirect_drop();
 			return TC_ACT_SHOT;
 		}
-		remember_ipv4_fragment(skb, ctx, rule->out_ifindex, nat_addr, front_addr, FORWARD_TC_FRAGMENT_SEND);
+		remember_ipv4_fragment(skb, ctx, rule->out_ifindex, nat_addr, front_addr, FORWARD_TC_FRAGMENT_SEND | FORWARD_TC_FRAGMENT_OF_SOURCE);
 		act = bpf_redirect(rule->out_ifindex, 0);
 		if (act == TC_ACT_REDIRECT)
 			return (int)act;
@@ -5179,6 +5453,7 @@ static __always_inline int send_egress_nat_forward(struct __sk_buff *skb, const 
 	redirect.dst_addr = front_addr;
 	redirect.src_port = nat_port;
 	redirect.dst_port = front_port;
+	redirect.fragment = FORWARD_TC_FRAGMENT_OF_SOURCE;
 	return redirect_ifindex_l2(skb, ctx, &redirect, nat_cfg_flags, 1);
 }
 
@@ -5204,6 +5479,7 @@ static __always_inline int redirect_egress_nat_forward(struct __sk_buff *skb, co
 
 	if (action != FORWARD_TC_MTU_FITS)
 		return action;
+	mark_lan_sender_v4(skb, ctx->src_addr, nat_cfg_flags & FORWARD_NAT_CONFIG_FLAG_MARK_LAN_SENDER);
 	if (rewrite_l4_snat(skb, ctx, front_value->nat_addr, front_value->nat_port) < 0)
 		return TC_ACT_SHOT;
 	return send_egress_nat_forward(skb, ctx, rule, front_value->nat_addr, front_value->nat_port,
@@ -5296,7 +5572,7 @@ static __always_inline struct flow_value_v4 *flow_fast_live_v4(struct flow_value
  * names for the MAC. Where tc_bridge_ports has that port, the record names it
  * and the fast path's packets go straight to it. The slow path keeps sending
  * through the bridge (but for a transparent forward's packets toward the
- * backend, which no record serves: TC_REDIRECT_BRIDGE_PORT), so a record is
+ * backend, which have no record: TC_REDIRECT_BRIDGE_PORT), so a record is
  * at most one fast-path window behind a station that moved (user space also
  * retires the records, see settle_kernel_tc_flow_cache), and a next hop the
  * map does not have is sent through the bridge as before.
@@ -5479,13 +5755,18 @@ static __always_inline int flow_fast_current_v6(const struct flow_value_v6 *flow
 
 /* A fast path declined the packet; run the full handler. */
 #define FORWARD_TC_SLOW_PATH (-2)
+/* No rule of the interface takes the packet: the core has nothing to do. */
+#define FORWARD_TC_NO_RULE (-3)
 
-/* Whether a flow entry was fully processed recently enough to trust its partner. */
+/*
+ * Whether a flow entry was fully processed recently enough to trust its
+ * partner. Packets of a half-open or closing flow all take the full path.
+ */
 static __always_inline int flow_within_fast_path_window(const struct flow_value_v4 *flow, __u64 now)
 {
 	__u64 seen = flow->last_seen_ns;
 
-	if ((flow->flags & (FORWARD_FLOW_FLAG_FRONT_CLOSING | FORWARD_FLOW_FLAG_REPLY_CLOSING)) != 0)
+	if ((flow->flags & (FORWARD_FLOW_FLAG_FRONT_CLOSING | FORWARD_FLOW_FLAG_REPLY_CLOSING | FORWARD_FLOW_FLAG_HALF_OPEN)) != 0)
 		return 0;
 	return seen != 0 && now >= seen && now - seen < FORWARD_TC_FAST_PATH_WINDOW_NS;
 }
@@ -5506,7 +5787,7 @@ static __always_inline int flow_within_fast_path_window_v6(const struct flow_val
 {
 	__u64 seen = flow->last_seen_ns;
 
-	if ((flow->flags & (FORWARD_FLOW_FLAG_FRONT_CLOSING | FORWARD_FLOW_FLAG_REPLY_CLOSING)) != 0)
+	if ((flow->flags & (FORWARD_FLOW_FLAG_FRONT_CLOSING | FORWARD_FLOW_FLAG_REPLY_CLOSING | FORWARD_FLOW_FLAG_HALF_OPEN)) != 0)
 		return 0;
 	return seen != 0 && now >= seen && now - seen < FORWARD_TC_FAST_PATH_WINDOW_NS;
 }
@@ -5519,9 +5800,12 @@ static __always_inline const struct tc_l2_value_v4 *fullnat_forward_fast_hop_v6(
 {
 	const struct tc_l2_value_v4 *l2;
 
-	if (tcp_packet_changes_state_v6(ctx) || (rule->flags & (FORWARD_RULE_FLAG_BRIDGE_L2 | FORWARD_RULE_FLAG_PREPARED_L2)) != 0)
+	if (tcp_packet_changes_state_v6(ctx))
 		return 0;
-	l2 = lookup_tc_l2_v6(skb, ctx, rule->out_ifindex, front->nat_addr, rule->backend_addr);
+	if ((rule->flags & (FORWARD_RULE_FLAG_BRIDGE_L2 | FORWARD_RULE_FLAG_PREPARED_L2)) != 0)
+		l2 = port_forward_rule_hop(rule->out_ifindex, rule->dst_mac, rule->src_mac);
+	else
+		l2 = lookup_tc_l2_v6(skb, ctx, rule->out_ifindex, front->nat_addr, rule->backend_addr);
 	/* See fullnat_forward_fast_hop_v4. */
 	asm volatile("" : "+r"(l2));
 	if (!l2)
@@ -5622,7 +5906,7 @@ static __always_inline int terminal_admit(struct __sk_buff *skb, const struct pa
 	segs = terminal_packet_segs(skb, ctx, headers);
 	if ((state->flags & FORWARD_TERMINAL_FLAG_BLOCKED) != 0)
 		goto drop;
-	/* The IPv4 bytes on the wire: each segment carries the headers. */
+	/* The IP bytes on the wire: each segment carries the headers. */
 	bytes = ctx->tot_len + (__u64)(segs - 1) * headers;
 	limit = &state->limit[direction];
 	cost = limit->cost_q16;
@@ -5630,12 +5914,15 @@ static __always_inline int terminal_admit(struct __sk_buff *skb, const struct pa
 		now = bpf_ktime_get_ns();
 		cost = (cost * bytes) >> 16;
 		tat = limit->tat_ns;
-		if (tat <= now)
+		if (tat <= now) {
 			limit->tat_ns = now + cost;
-		else if (tat - now > limit->burst_ns)
+		} else if (tat - now > limit->burst_ns) {
 			goto drop;
-		else
+		} else {
 			__sync_fetch_and_add(&limit->tat_ns, cost);
+			if (FORWARD_TERMINAL_PACING_ON && (state->flags & (FORWARD_TERMINAL_FLAG_PACE_UP << direction)) != 0)
+				forward_skb_set_tstamp(skb, tat, FORWARD_SKB_TSTAMP_DELIVERY_MONO);
+		}
 	}
 	stats->bytes[direction] += bytes;
 	stats->packets[direction] += segs;
@@ -5744,6 +6031,7 @@ static __always_inline int try_egress_nat_forward_fast(struct __sk_buff *skb, co
 		add_rule_traffic_bytes(rule->rule_id, FORWARD_GET_PAYLOAD_LEN(ctx), 0);
 	if (!prefer_reply_l2_cache(nat_cfg_flags) && nat_addr == front_flow->nat_addr)
 		remember_flow_fast_v4(skb, ctx, live, front_flow->session_id, l2, bpf_ntohl(ctx->dst_addr), 0);
+	mark_lan_sender_v4(skb, ctx->src_addr, nat_cfg_flags & FORWARD_NAT_CONFIG_FLAG_MARK_LAN_SENDER);
 	if (rewrite_l4_snat(skb, ctx, nat_addr, front_flow->nat_port) < 0)
 		return TC_ACT_SHOT;
 	if (l2)
@@ -5903,6 +6191,12 @@ static __always_inline int handle_egress_nat_forward_existing(struct __sk_buff *
 	}
 }
 
+/* When an egress NAT connection opens, precise where its handshake is timed. */
+static __always_inline __u64 flow_open_time(void)
+{
+	return FORWARD_TCP_LATENCY_ON ? forward_ktime_get_ns_precise() : bpf_ktime_get_ns();
+}
+
 static __always_inline int handle_egress_nat_forward_new(struct __sk_buff *skb, const struct packet_ctx *ctx, const struct rule_value_v4 *rule, const struct flow_key_v4 *front_key)
 {
 	struct flow_key_v4 reply_key = {};
@@ -5910,7 +6204,7 @@ static __always_inline int handle_egress_nat_forward_new(struct __sk_buff *skb, 
 	struct flow_value_v4 *front_value = lookup_scratch_flow_v4();
 	struct flow_value_v4 *reply_value = lookup_scratch_flow_aux_v4();
 	struct flow_value_v4 *front_flow;
-	__u64 now = bpf_ktime_get_ns();
+	__u64 now = flow_open_time();
 	__u64 session_id = new_flow_session_id();
 	__u16 nat_port = 0;
 	__u8 created_front = 0;
@@ -5996,7 +6290,7 @@ static __always_inline int handle_egress_nat_forward_full_cone_new(struct __sk_b
 	struct flow_value_v4 *front_value = lookup_scratch_flow_v4();
 	struct flow_value_v4 *reply_value = lookup_scratch_flow_aux_v4();
 	struct flow_value_v4 *front_flow;
-	__u64 now = bpf_ktime_get_ns();
+	__u64 now = flow_open_time();
 	__u64 session_id = new_flow_session_id();
 	__u16 nat_port = 0;
 	__u8 count_udp_now = 0;
@@ -6073,6 +6367,7 @@ static __always_inline int handle_egress_nat_forward_full_cone_new(struct __sk_b
 		if (action != FORWARD_TC_MTU_FITS)
 			return action;
 	}
+	mark_lan_sender_v4(skb, ctx->src_addr, nat_cfg_flags & FORWARD_NAT_CONFIG_FLAG_MARK_LAN_SENDER);
 	if (rewrite_l4_snat(skb, ctx, front_value->nat_addr, front_value->nat_port) < 0)
 		return TC_ACT_SHOT;
 	/* The packet's own destination selects the next hop. */
@@ -6185,7 +6480,7 @@ static __always_inline int handle_egress_nat_forward_full_cone(struct __sk_buff 
 			update_reply = 1;
 		}
 	} else {
-		int close_action = update_tcp_flow_pair_close_v4(front_value, reply_value, ctx->proto, ctx->tcp_flags, FORWARD_FLOW_FLAG_FRONT_CLOSING, now);
+		int close_action = update_full_cone_close_v4(front_value, reply_value, ctx, now);
 
 		if (close_action == FORWARD_TCP_CLOSE_UPDATE) {
 			update_front = 1;
@@ -6246,6 +6541,7 @@ static __always_inline int handle_egress_nat_forward_full_cone(struct __sk_buff 
 		if (action != FORWARD_TC_MTU_FITS)
 			return action;
 	}
+	mark_lan_sender_v4(skb, ctx->src_addr, nat_cfg_flags & FORWARD_NAT_CONFIG_FLAG_MARK_LAN_SENDER);
 	if (rewrite_l4_snat(skb, ctx, front_value->nat_addr, front_value->nat_port) < 0)
 		return TC_ACT_SHOT;
 
@@ -6284,11 +6580,11 @@ static __always_inline __u32 resolve_reply_redirect_ifindex(const struct flow_va
  * A transparent reply inside its entry's fast-path window (the window's first
  * packet looked the next hop up): the next hop the FIB resolved, if the
  * packet fits it, and the flow cache's record of it in the entry. Only this
- * direction is recorded: the entry is keyed by the reply, so the dispatcher
- * finds no entry for a forward packet before its rule lookup. flow is a
+ * direction is recorded: the entry is keyed by the reply, and a forward packet
+ * finds it through its rule (try_transparent_forward_fast_v4). flow is a
  * checked copy of the entry under flow_key.
  */
-static __always_inline const struct tc_l2_value_v4 *transparent_reply_fast_hop_v4(struct __sk_buff *skb, const struct packet_ctx *ctx, const struct flow_value_v4 *flow, __u8 bank, const struct flow_key_v4 *flow_key, __u32 nat_cfg_flags)
+static __always_inline const struct tc_l2_value_v4 *transparent_reply_fast_hop_v4(struct __sk_buff *skb, const struct packet_ctx *ctx, const struct flow_value_v4 *flow, __u8 bank, const struct flow_key_v4 *flow_key, __u32 nat_cfg_flags, __u64 now)
 {
 	const struct tc_l2_value_v4 *l2;
 
@@ -6298,7 +6594,7 @@ static __always_inline const struct tc_l2_value_v4 *transparent_reply_fast_hop_v
 		return 0;
 	if (prefer_reply_l2_cache(nat_cfg_flags) || prefer_redirect_neigh_fast(nat_cfg_flags))
 		return 0;
-	l2 = lookup_tc_l2_v4(skb, ctx, resolve_reply_redirect_ifindex(flow), flow->front_addr, bpf_ntohl(ctx->dst_addr));
+	l2 = lookup_confirmed_tc_l2_v4(skb, ctx, resolve_reply_redirect_ifindex(flow), flow->front_addr, bpf_ntohl(ctx->dst_addr), now);
 	/* See fullnat_forward_fast_hop_v4. */
 	asm volatile("" : "+r"(l2));
 	if (!l2)
@@ -6350,7 +6646,7 @@ static __always_inline int handle_transparent_reply(struct __sk_buff *skb, const
 		if (tcp_packet_is_rst(ctx->proto, ctx->tcp_flags)) {
 			close_complete = 1;
 		} else if ((flow_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0) {
-			flow_value->flags |= FORWARD_FLOW_FLAG_REPLY_SEEN;
+			flow_value->flags |= tcp_reply_seen_flags(ctx->tcp_flags);
 			flow_value->flags |= FORWARD_FLOW_FLAG_COUNTED;
 			flow_value->last_seen_ns = now;
 			count_tcp_now = 1;
@@ -6380,13 +6676,14 @@ static __always_inline int handle_transparent_reply(struct __sk_buff *skb, const
 	} else if (touch_flow) {
 		touch_flow_v4(flow_live ? flow : lookup_flow_v4_in_bank(bank, flow_key), flow_value->session_id, now);
 	} else if (!close_complete && flow_within_fast_path_window(flow_value, now)) {
-		l2 = transparent_reply_fast_hop_v4(skb, ctx, flow_value, bank, flow_key, nat_cfg_flags);
+		l2 = transparent_reply_fast_hop_v4(skb, ctx, flow_value, bank, flow_key, nat_cfg_flags, now);
 	}
 	if (count_tcp_now)
 		bump_rule_tcp_active(flow_value->rule_id);
 	if (FORWARD_FLOW_TRAFFIC_ENABLED(flow_value))
 		add_rule_traffic_bytes(flow_value->rule_id, 0, FORWARD_GET_PAYLOAD_LEN(ctx));
 
+	mark_lan_sender_v4(skb, ctx->src_addr, nat_cfg_flags & FORWARD_NAT_CONFIG_FLAG_MARK_LAN_SENDER);
 	if (rewrite_l4_snat(skb, ctx, flow_value->front_addr, flow_value->front_port) < 0)
 		return TC_ACT_SHOT;
 	if (l2)
@@ -6413,7 +6710,7 @@ static __always_inline int handle_transparent_reply(struct __sk_buff *skb, const
 	redirect.src_port = flow_value->front_port;
 	redirect.dst_port = ctx->dst_port;
 	{
-		int action = redirect_ifindex_l2(skb, ctx, &redirect, nat_cfg_flags, 1);
+		int action = redirect_ifindex_l2(skb, ctx, &redirect, nat_cfg_flags, TC_REDIRECT_CONFIRM);
 
 		if (close_complete && action == TC_ACT_REDIRECT &&
 			delete_flow_v4_session_in_bank(bank, flow_key, flow_value->session_id) == 0) {
@@ -6479,6 +6776,8 @@ static __always_inline int try_fullnat_reply_fast(struct __sk_buff *skb, const s
 		remember_flow_fast_v4(skb, ctx, lookup_flow_v4_in_bank(FORWARD_TC_FLOW_BANK_ACTIVE, reply_key),
 			flow->session_id, l2, 0, 0);
 	if (!full_cone) {
+		if (!is_egress_nat_flow(flow))
+			mark_lan_sender_v4(skb, ctx->src_addr, nat_cfg_flags & FORWARD_NAT_CONFIG_FLAG_MARK_LAN_SENDER);
 		if (rewrite_l4_snat(skb, ctx, flow->front_addr, flow->front_port) < 0)
 			return TC_ACT_SHOT;
 	}
@@ -6499,6 +6798,76 @@ static __always_inline int try_fullnat_reply_fast(struct __sk_buff *skb, const s
 		redirect.dst_port = flow->client_port;
 		return redirect_ifindex_l2(skb, ctx, &redirect, nat_cfg_flags, 1);
 	}
+}
+
+/*
+ * Counts the handshake that this SYN-ACK completes on the far side (see
+ * tcp_latency_v4). reply is the flow's reply entry as the SYN left it, so its
+ * last_seen_ns is when that passed: a SYN that is sent again does not renew
+ * it.
+ */
+static __always_inline void note_tcp_latency_v4(const struct packet_ctx *ctx, const struct flow_key_v4 *reply_key, const struct flow_value_v4 *reply)
+{
+	const __u8 syn_ack = FORWARD_TCP_FLAG_SYN | FORWARD_TCP_FLAG_ACK;
+	struct tc_scratch_keys *keys = lookup_scratch_keys();
+	struct tcp_latency_value *value;
+	struct tcp_latency_window *window;
+	__u64 now = forward_ktime_get_ns_precise();
+	__u64 us;
+	__u32 bucket = 0;
+	__u32 slot = now >> FORWARD_TCP_LATENCY_SLOT_SHIFT;
+
+	if (!keys || (reply->flags & FORWARD_FLOW_FLAG_EGRESS_NAT) == 0 || (ctx->tcp_flags & syn_ack) != syn_ack)
+		return;
+	if (reply->last_seen_ns == 0 || now <= reply->last_seen_ns)
+		return;
+	us = (now - reply->last_seen_ns) / 1000;
+
+	keys->latency_key.ifindex = reply_key->ifindex;
+	keys->latency_key.terminal = reply->terminal;
+	value = bpf_map_lookup_elem(&tcp_latency_v4, &keys->latency_key);
+	if (!value) {
+		bpf_map_update_elem(&tcp_latency_v4, &keys->latency_key, &keys->latency_zero, BPF_NOEXIST);
+		value = bpf_map_lookup_elem(&tcp_latency_v4, &keys->latency_key);
+		if (!value)
+			return;
+	}
+	window = &value->windows[slot & 1];
+	if (window->slot != slot) {
+		__builtin_memset(window, 0, sizeof(*window));
+		window->slot = slot;
+	}
+	if (us >= FORWARD_TCP_LATENCY_LATE_US) {
+		window->late++;
+		return;
+	}
+	if (us >= 256) {
+		__u32 v = us >> 7;
+
+		/* v becomes 2 or 3: the leading bit and the one that halves its range. */
+		bucket = 1;
+		if (v >= 2 << 8) {
+			v >>= 8;
+			bucket += 16;
+		}
+		if (v >= 2 << 4) {
+			v >>= 4;
+			bucket += 8;
+		}
+		if (v >= 2 << 2) {
+			v >>= 2;
+			bucket += 4;
+		}
+		if (v >= 2 << 1) {
+			v >>= 1;
+			bucket += 2;
+		}
+		bucket += v & 1;
+	}
+	/* The verifier does not follow the sum above. */
+	asm volatile("" : "+r"(bucket));
+	if (bucket < FORWARD_TCP_LATENCY_BUCKETS)
+		window->buckets[bucket]++;
 }
 
 static __always_inline int handle_fullnat_reply(struct __sk_buff *skb, const struct packet_ctx *ctx, const struct flow_key_v4 *reply_key, struct flow_value_v4 *flow, __u8 flow_bank)
@@ -6530,8 +6899,11 @@ static __always_inline int handle_fullnat_reply(struct __sk_buff *skb, const str
 		*reply_value = *flow;
 	else if (copy_flow_v4(flow, reply_key, reply_value) < 0)
 		return TC_ACT_SHOT;
-	if (!terminal_admit(skb, ctx, &reply_value->terminal, FORWARD_TERMINAL_DOWN))
+	if (!terminal_admit(skb, ctx, &reply_value->terminal, FORWARD_TERMINAL_DOWN)) {
+		remember_ipv4_fragment(skb, ctx, 0, 0, 0,
+			FORWARD_TC_FRAGMENT_DROP | FORWARD_TC_FRAGMENT_DOWN | reply_value->terminal << FORWARD_TC_FRAGMENT_TERMINAL_SHIFT);
 		return TC_ACT_SHOT;
+	}
 	fast = try_fullnat_reply_fast(skb, ctx, reply_key, reply_value, bank, now, nat_cfg_flags);
 	if (fast != FORWARD_TC_SLOW_PATH)
 		return fast;
@@ -6578,19 +6950,29 @@ static __always_inline int handle_fullnat_reply(struct __sk_buff *skb, const str
 			update_reply = 1;
 		}
 	} else if (tcp_packet_is_rst(ctx->proto, ctx->tcp_flags)) {
-		close_complete = 1;
+		/* From the Internet, and with full cone from anybody there. */
+		if (is_egress_nat_flow(reply_value) && (reply_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) != 0) {
+			if (mark_tcp_flow_reset_v4(front_value, reply_value, now)) {
+				update_front = 1;
+				update_reply = 1;
+			}
+		} else {
+			close_complete = 1;
+		}
 	} else {
 		int close_action;
 
 		if ((reply_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0) {
-			reply_value->flags |= FORWARD_FLOW_FLAG_REPLY_SEEN;
+			if (FORWARD_TCP_LATENCY_ON)
+				note_tcp_latency_v4(ctx, reply_key, reply_value);
+			reply_value->flags |= tcp_reply_seen_flags(ctx->tcp_flags);
 			reply_value->flags |= FORWARD_FLOW_FLAG_COUNTED;
 			reply_value->last_seen_ns = now;
 			update_reply = 1;
 			count_tcp_now = 1;
 		}
 		if ((front_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0) {
-			front_value->flags |= FORWARD_FLOW_FLAG_REPLY_SEEN;
+			front_value->flags |= tcp_reply_seen_flags(ctx->tcp_flags);
 			front_value->last_seen_ns = now;
 			update_front = 1;
 		}
@@ -6599,9 +6981,10 @@ static __always_inline int handle_fullnat_reply(struct __sk_buff *skb, const str
 		if (close_action == FORWARD_TCP_CLOSE_UPDATE) {
 			update_front = 1;
 			update_reply = 1;
-		} else if (close_action == FORWARD_TCP_CLOSE_DELETE) {
+		} else if (close_action == FORWARD_TCP_CLOSE_DELETE && !full_cone) {
 			close_complete = 1;
 		} else {
+			/* A full-cone mapping stays: see update_full_cone_close_v4. */
 			if (reply_value->last_seen_ns == 0 || now < reply_value->last_seen_ns || (now - reply_value->last_seen_ns) >= FORWARD_TCP_FLOW_REFRESH_NS) {
 				reply_value->last_seen_ns = now;
 				update_reply = 1;
@@ -6642,6 +7025,8 @@ static __always_inline int handle_fullnat_reply(struct __sk_buff *skb, const str
 		add_rule_traffic_bytes(reply_value->rule_id, 0, FORWARD_GET_PAYLOAD_LEN(ctx));
 
 	if (!full_cone) {
+		if (!is_egress_nat_flow(reply_value))
+			mark_lan_sender_v4(skb, ctx->src_addr, nat_cfg_flags & FORWARD_NAT_CONFIG_FLAG_MARK_LAN_SENDER);
 		if (rewrite_l4_snat(skb, ctx, reply_value->front_addr, reply_value->front_port) < 0)
 			return TC_ACT_SHOT;
 	}
@@ -6662,6 +7047,7 @@ static __always_inline int handle_fullnat_reply(struct __sk_buff *skb, const str
 	}
 	redirect.dst_addr = reply_value->client_addr;
 	redirect.dst_port = reply_value->client_port;
+	redirect.fragment = FORWARD_TC_FRAGMENT_DOWN | reply_value->terminal << FORWARD_TC_FRAGMENT_TERMINAL_SHIFT;
 	if (full_cone) {
 		redirect.src_addr = bpf_ntohl(ctx->src_addr);
 		redirect.src_port = ctx->src_port;
@@ -6961,14 +7347,14 @@ static __always_inline int handle_fullnat_reply_v6(struct __sk_buff *skb, const 
 		int close_action;
 
 		if ((reply_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0) {
-			reply_value->flags |= FORWARD_FLOW_FLAG_REPLY_SEEN;
+			reply_value->flags |= tcp_reply_seen_flags(ctx->tcp_flags);
 			reply_value->flags |= FORWARD_FLOW_FLAG_COUNTED;
 			reply_value->last_seen_ns = now;
 			update_reply = 1;
 			count_tcp_now = 1;
 		}
 		if ((front_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0) {
-			front_value->flags |= FORWARD_FLOW_FLAG_REPLY_SEEN;
+			front_value->flags |= tcp_reply_seen_flags(ctx->tcp_flags);
 			front_value->last_seen_ns = now;
 			update_front = 1;
 		}
@@ -7218,6 +7604,36 @@ static __always_inline int finish_forward_pipeline_v4(struct __sk_buff *skb, int
 	return action;
 }
 
+/*
+ * finish_forward_pipeline_v4 for the programs of tc_egress_nat_new_chain_v4,
+ * where one can hand a packet on to the other: a tail call more than the
+ * depth of an interface's hooks leaves room for. They start the first hook
+ * themselves instead of by the continuation, which saves one again.
+ */
+static __always_inline int finish_forward_new_v4(struct __sk_buff *skb, int action)
+{
+	struct tc_dispatch_ctx_v4 *dispatch = lookup_tc_dispatch_scratch_v4();
+	struct tc_plugin_ctx_v4 *plugin_ctx;
+	__u32 position;
+
+	if (!dispatch || dispatch->plugin_pipeline_active == 0 || dispatch->plugin_apply_mask == 0)
+		return action;
+	dispatch->plugin_final_action = action;
+	plugin_ctx = lookup_tc_plugin_ctx_v4();
+	if (plugin_ctx)
+		plugin_ctx->final_action = action;
+	position = tc_plugin_lowest_set_bit(dispatch->plugin_apply_mask);
+	if (position < FORWARD_TC_PLUGIN_STAGE_CAPACITY) {
+		dispatch->plugin_chain_index = position + 1;
+		tc_plugin_metric_attempt(skb, FORWARD_TC_PLUGIN_METRIC_POST_APPLY_BASE, position, 0);
+		bpf_tail_call(skb, &tc_plugin_hooks_v4, tc_plugin_hook_slot(dispatch->plugin_chain_bank, FORWARD_TC_PLUGIN_STAGE_POST_APPLY, position));
+	}
+	/* Nothing in its slot: the continuation skips it. */
+	dispatch->plugin_chain_index = 0;
+	bpf_tail_call(skb, &tc_prog_chain_v4, FORWARD_TC_PROG_V4_PLUGIN_POST_APPLY_CONTINUE);
+	return action;
+}
+
 static __always_inline int finish_reply_pipeline_v4(struct __sk_buff *skb, int action)
 {
 	struct tc_dispatch_ctx_v4 *dispatch = lookup_tc_dispatch_scratch_v4();
@@ -7397,7 +7813,7 @@ static __always_inline int dispatch_forward_ingress_v4_core_prepared(struct __sk
 		 * traffic for this host or its other networks. */
 		if (rule->flags & FORWARD_RULE_FLAG_DROP)
 			return finish_forward_pipeline_v4(skb,
-				egress_nat_dst_is_local_v4(dispatch->ctx.dst_addr) ? TC_ACT_OK : TC_ACT_SHOT);
+				egress_nat_dst_is_local_v4(dispatch->ctx.dst_addr) ? TC_ACT_OK : drop_later_fragments_v4(skb, &dispatch->ctx, TC_ACT_SHOT));
 		/* Keep established egress NAT sessions on the current program across
 		 * hot-restart handoff so they don't depend on a successor-only tail call.
 		 * No flow is created towards a local address or network, and one whose
@@ -7431,13 +7847,17 @@ static __always_inline int dispatch_forward_ingress_v4_core_prepared(struct __sk
 			if (!full_cone) {
 				if (egress_nat_dst_is_local_v4(dispatch->ctx.dst_addr))
 					return finish_forward_pipeline_v4(skb, TC_ACT_OK);
-				return finish_forward_pipeline_v4(skb, handle_egress_nat_forward_existing(skb, &dispatch->ctx, &dispatch->rule_value, front_flow, dispatch->flow_bank, 0));
+				return finish_forward_pipeline_v4(skb, drop_later_fragments_v4(skb, &dispatch->ctx,
+					handle_egress_nat_forward_existing(skb, &dispatch->ctx, &dispatch->rule_value, front_flow, dispatch->flow_bank, 0)));
 			}
 		}
 		if (egress_nat_dst_is_local_v4(dispatch->ctx.dst_addr))
 			return finish_forward_pipeline_v4(skb, TC_ACT_OK);
-		if (!front_flow)
+		if (!front_flow) {
+			if ((rule->flags & FORWARD_RULE_FLAG_LOCAL_TCP) != 0 && dispatch->ctx.proto == IPPROTO_TCP)
+				bpf_tail_call(skb, &tc_egress_nat_new_chain_v4, FORWARD_TC_LOCAL_LISTENER_V4);
 			bpf_tail_call(skb, &tc_egress_nat_new_chain_v4, FORWARD_TC_EGRESS_NAT_NEW_V4);
+		}
 		bpf_tail_call(skb, &tc_prog_chain_v4, FORWARD_TC_PROG_V4_EGRESS_NAT_FORWARD);
 		return finish_forward_pipeline_v4(skb, TC_ACT_UNSPEC);
 	}
@@ -7476,9 +7896,10 @@ static __always_inline int dispatch_forward_ingress_v4_core_prepared(struct __sk
  * of an established NAT flow, or a transparent flow's reply, whose
  * active-bank entry holds a current fast-path record (remember_flow_fast_v4)
  * is sent the way the record says, straight from the flow lookup and before
- * the rule lookup. Any packet the
- * record does not describe exactly goes on to the dispatcher, which looks
- * the flow up again, now warm, and may record it. Packets that change TCP
+ * the rule lookup. Any packet the record does not describe exactly goes on to
+ * the dispatcher, which looks the flow up again, now warm, and may record it.
+ * A transparent flow's other direction has no record and is sent from its
+ * rule and entry (try_transparent_forward_fast_v4). Packets that change TCP
  * state, ICMP, fragments and tagged frames never qualify.
  */
 static __always_inline int flow_fast_packet_v4(struct __sk_buff *skb, struct packet_ctx *ctx)
@@ -7565,8 +7986,122 @@ static __always_inline const struct tc_flow_cache_state_v4 *flow_fast_enabled_v4
 }
 
 /*
+ * A transparent port forward's packet toward the backend. The flow's only
+ * entry is keyed by the replies, so the packet finds it through its rule, and
+ * nothing is recorded for this direction: rule and entry are read live, and a
+ * next hop the rule does not name is the one the FIB confirmed within a
+ * fast-path window. Inside the entry's window the core
+ * (handle_transparent_forward) would change nothing in it. hints are the
+ * interface's.
+ *
+ * Returns FORWARD_TC_NO_RULE when no rule of the interface takes the packet.
+ */
+static __always_inline int try_transparent_forward_fast_v4(struct __sk_buff *skb, const struct packet_ctx *ctx, __u32 hints)
+{
+	struct tc_scratch_keys *keys = lookup_scratch_keys();
+	const struct tc_l2_value_v4 *l2;
+	const struct rule_value_v4 *rule = 0;
+	const struct flow_value_v4 *flow;
+	struct flow_fast_hop_v4 hop;
+	__u32 backend_addr;
+	__u32 rule_id;
+	__u16 backend_port;
+	__u16 rule_flags;
+	__u64 session_id;
+	__u64 now;
+	int wildcard = 0;
+
+	if (!keys)
+		return FORWARD_TC_SLOW_PATH;
+	keys->rule_key.ifindex = skb->ifindex;
+	keys->rule_key.dst_addr = bpf_ntohl(ctx->dst_addr);
+	keys->rule_key.dst_port = ctx->dst_port;
+	keys->rule_key.proto = ctx->proto;
+	keys->rule_key.pad = 0;
+	/* The order of lookup_rule_v4, whose other forms are no port's. */
+	if (hints & FORWARD_TC_IFINDEX_HINT_RULE_EXACT)
+		rule = bpf_map_lookup_elem(&rules_v4, &keys->rule_key);
+	if (!rule && (hints & FORWARD_TC_IFINDEX_HINT_RULE_ANY_ADDR)) {
+		keys->rule_key.dst_addr = 0;
+		rule = bpf_map_lookup_elem(&rules_v4, &keys->rule_key);
+		wildcard = 1;
+	}
+	/* Chosen by a condition: hide it before its null test (see
+	 * flow_fast_live_v4). */
+	asm volatile("" : "+r"(rule));
+	if (!rule)
+		return (hints & (FORWARD_TC_IFINDEX_HINT_RULE_ANY_PORT | FORWARD_TC_IFINDEX_HINT_RULE_ANY)) != 0 ?
+			FORWARD_TC_SLOW_PATH : FORWARD_TC_NO_RULE;
+	/* All of the rule is read here, as the core copies it: its element may
+	 * hold another rule once user space deletes this one. */
+	rule_flags = rule->flags;
+	rule_id = rule->rule_id;
+	backend_addr = rule->backend_addr;
+	backend_port = rule->backend_port;
+	hop.out_ifindex = rule->out_ifindex;
+	__builtin_memcpy(hop.dmac, rule->dst_mac, ETH_ALEN);
+	__builtin_memcpy(hop.smac, rule->src_mac, ETH_ALEN);
+	hop.vlan = 0;
+	if ((rule_flags & (FORWARD_RULE_FLAG_FULL_NAT | FORWARD_RULE_FLAG_EGRESS_NAT | FORWARD_RULE_FLAG_PASSTHROUGH)) != 0 ||
+	    !hop.out_ifindex || local_dst_mac_mismatch(skb, wildcard))
+		return FORWARD_TC_SLOW_PATH;
+	keys->transparent_key.ifindex = resolve_parent_ifindex(hop.out_ifindex);
+	keys->transparent_key.src_addr = backend_addr;
+	keys->transparent_key.dst_addr = bpf_ntohl(ctx->src_addr);
+	keys->transparent_key.src_port = backend_port;
+	keys->transparent_key.dst_port = ctx->src_port;
+	keys->transparent_key.proto = ctx->proto;
+	__builtin_memset(keys->transparent_key.pad, 0, sizeof(keys->transparent_key.pad));
+	flow = bpf_map_lookup_elem(&flows_v4, &keys->transparent_key);
+	if (!flow)
+		return FORWARD_TC_SLOW_PATH;
+	now = bpf_ktime_get_ns();
+	session_id = flow_v4_session(flow);
+	FORWARD_COMPILER_BARRIER();
+	/* transparent_flow_matches_rule_v4, on what was read of the rule. */
+	if ((flow->flags & FORWARD_FLOW_FLAG_FULL_NAT) != 0 || flow->rule_id != rule_id ||
+	    flow->front_addr != bpf_ntohl(ctx->dst_addr) || flow->front_port != ctx->dst_port ||
+	    flow->in_ifindex != skb->ifindex || !flow_v4_names_key(flow, &keys->transparent_key) ||
+	    !flow_within_fast_path_window(flow, now))
+		return FORWARD_TC_SLOW_PATH;
+	FORWARD_COMPILER_BARRIER();
+	if (flow_v4_session(flow) != session_id)
+		return FORWARD_TC_SLOW_PATH;
+	if ((rule_flags & (FORWARD_RULE_FLAG_BRIDGE_L2 | FORWARD_RULE_FLAG_PREPARED_L2)) == 0) {
+		l2 = lookup_confirmed_tc_l2_v4(skb, ctx, hop.out_ifindex, bpf_ntohl(ctx->src_addr), backend_addr, now);
+		/* See fullnat_forward_fast_hop_v4. */
+		asm volatile("" : "+r"(l2));
+		if (!l2)
+			return FORWARD_TC_SLOW_PATH;
+		__builtin_memcpy(hop.dmac, l2->dmac, ETH_ALEN);
+		__builtin_memcpy(hop.smac, l2->smac, ETH_ALEN);
+		hop.out_ifindex = tc_bridge_port_of(skb, l2->out_ifindex, l2->dmac, &hop.vlan);
+	}
+	if (FORWARD_TRAFFIC_STATS_ON && (rule_flags & FORWARD_RULE_FLAG_TRAFFIC_STATS) != 0)
+		add_rule_traffic_bytes(rule_id, FORWARD_GET_PAYLOAD_LEN(ctx), 0);
+	if (rewrite_l4_dnat(skb, ctx, backend_addr, backend_port) < 0)
+		return TC_ACT_SHOT;
+	return send_flow_fast_v4(skb, &hop);
+}
+
+/* try_transparent_forward_fast_v4 where no other kind of IPv4 rule exists. */
+static __always_inline int try_transparent_only_fast_v4(struct __sk_buff *skb)
+{
+	struct packet_ctx ctx = {};
+	__u32 hints;
+
+	if (!flow_fast_enabled_v4())
+		return FORWARD_TC_SLOW_PATH;
+	hints = lookup_tc_ifindex_hints(skb->ifindex);
+	if ((hints & FORWARD_TC_IFINDEX_HINT_TRANSPARENT) == 0 || !flow_fast_packet_v4(skb, &ctx))
+		return FORWARD_TC_SLOW_PATH;
+	return try_transparent_forward_fast_v4(skb, &ctx, hints);
+}
+
+/*
  * The forward direction: the front entry by its exact key or, where a
- * full-cone rule receives packets, by its full-cone key.
+ * full-cone rule receives packets, by its full-cone key; where a transparent
+ * port forward does, the flow its rule names.
  */
 static __always_inline int try_front_flow_fast_v4(struct __sk_buff *skb)
 {
@@ -7575,7 +8110,7 @@ static __always_inline int try_front_flow_fast_v4(struct __sk_buff *skb)
 	struct flow_fast_hop_v4 hop;
 	struct packet_ctx ctx = {};
 	struct flow_key_v4 key = {};
-	const struct flow_value_v4 *flow;
+	const struct flow_value_v4 *flow = 0;
 	__u32 nat_addr;
 	__u16 nat_port;
 	__u32 backend_addr;
@@ -7595,15 +8130,20 @@ static __always_inline int try_front_flow_fast_v4(struct __sk_buff *skb)
 	if (!flow_fast_packet_v4(skb, &ctx))
 		return FORWARD_TC_SLOW_PATH;
 	build_front_flow_key(skb, &ctx, &key);
-	flow = bpf_map_lookup_elem(&flows_v4, &key);
-	if (!flow) {
-		if ((hints & (FORWARD_TC_IFINDEX_HINT_KNOWN | FORWARD_TC_IFINDEX_HINT_FULL_CONE)) == FORWARD_TC_IFINDEX_HINT_KNOWN)
-			return FORWARD_TC_SLOW_PATH;
+	if ((hints & (FORWARD_TC_IFINDEX_HINT_TRANSPARENT | FORWARD_TC_IFINDEX_HINT_FRONT)) != FORWARD_TC_IFINDEX_HINT_TRANSPARENT)
+		flow = bpf_map_lookup_elem(&flows_v4, &key);
+	if (!flow && (hints & (FORWARD_TC_IFINDEX_HINT_KNOWN | FORWARD_TC_IFINDEX_HINT_FULL_CONE)) != FORWARD_TC_IFINDEX_HINT_KNOWN) {
 		build_full_cone_front_flow_key(skb, &ctx, &key);
 		flow = bpf_map_lookup_elem(&flows_v4, &key);
 		full_cone = 1;
 	}
-	if (!flow || !flow_fast_read_begin_v4(flow, &key, state, &read))
+	/* Chosen by a condition: hide it before its null test (see
+	 * flow_fast_live_v4). */
+	asm volatile("" : "+r"(flow));
+	if (!flow)
+		return (hints & FORWARD_TC_IFINDEX_HINT_TRANSPARENT) != 0 ?
+			try_transparent_forward_fast_v4(skb, &ctx, hints) : FORWARD_TC_SLOW_PATH;
+	if (!flow_fast_read_begin_v4(flow, &key, state, &read))
 		return FORWARD_TC_SLOW_PATH;
 	if (!is_fullnat_front_flow(flow) || is_full_cone_flow(flow) != full_cone)
 		return FORWARD_TC_SLOW_PATH;
@@ -7630,6 +8170,8 @@ static __always_inline int try_front_flow_fast_v4(struct __sk_buff *skb)
 		return TC_ACT_SHOT;
 	if (counted)
 		add_rule_traffic_bytes(rule_id, FORWARD_GET_PAYLOAD_LEN(&ctx), 0);
+	if (!port_forward)
+		mark_lan_sender_v4(skb, ctx.src_addr, state->enabled & FORWARD_TC_FLOW_CACHE_MARK_LAN_SENDER);
 	if (rewrite_l4_snat(skb, &ctx, nat_addr, nat_port) < 0)
 		return TC_ACT_SHOT;
 	if (port_forward && rewrite_l4_dnat(skb, &ctx, backend_addr, backend_port) < 0)
@@ -7637,7 +8179,16 @@ static __always_inline int try_front_flow_fast_v4(struct __sk_buff *skb)
 	return send_flow_fast_v4(skb, &hop);
 }
 
-/* The reply direction: the reply entry, found the way the dispatcher finds it. */
+/*
+ * The reply direction: the reply entry, found the way the dispatcher finds it.
+ *
+ * On a LAN port that serves port forwards this program also sees everything
+ * the LAN sends out, ahead of the forward program. The lookup then finds the
+ * flow's front entry, since both directions key their entries alike, or
+ * nothing. The full path would look again and end with TC_ACT_UNSPEC, so
+ * such a packet goes on to the forward program from here. While an old bank
+ * drains, a flow missing here may be there: only the full path looks.
+ */
 static __always_inline int try_reply_flow_fast_v4(struct __sk_buff *skb)
 {
 	const struct tc_flow_cache_state_v4 *state = flow_fast_enabled_v4();
@@ -7652,6 +8203,7 @@ static __always_inline int try_reply_flow_fast_v4(struct __sk_buff *skb)
 	int counted;
 	int full_cone;
 	int transparent;
+	int port_forward;
 
 	if (!state || !flow_fast_packet_v4(skb, &ctx))
 		return FORWARD_TC_SLOW_PATH;
@@ -7662,7 +8214,11 @@ static __always_inline int try_reply_flow_fast_v4(struct __sk_buff *skb)
 	key.dst_port = ctx.dst_port;
 	key.proto = ctx.proto;
 	flow = lookup_reply_flow_v4_in_bank(FORWARD_TC_FLOW_BANK_ACTIVE, &key);
-	if (!flow || !flow_fast_read_begin_v4(flow, &key, state, &read))
+	if (!flow)
+		return tc_flow_old_bank_enabled_v4() ? FORWARD_TC_SLOW_PATH : TC_ACT_UNSPEC;
+	if ((flow->flags & FORWARD_FLOW_FLAG_FULL_NAT) != 0 && !is_fullnat_reply_flow(flow))
+		return TC_ACT_UNSPEC;
+	if (!flow_fast_read_begin_v4(flow, &key, state, &read))
 		return FORWARD_TC_SLOW_PATH;
 	/* A transparent flow's reply only gets its front address back. */
 	transparent = (flow->flags & FORWARD_FLOW_FLAG_FULL_NAT) == 0;
@@ -7675,6 +8231,8 @@ static __always_inline int try_reply_flow_fast_v4(struct __sk_buff *skb)
 	if (!flow_fast_matches_v4(skb, &ctx, &flow->fast))
 		return FORWARD_TC_SLOW_PATH;
 	full_cone = is_full_cone_flow(flow);
+	/* The reply of a port forward is its LAN backend's upload. */
+	port_forward = !is_egress_nat_flow(flow);
 	front_addr = flow->front_addr;
 	front_port = flow->front_port;
 	client_addr = flow->client_addr;
@@ -7689,6 +8247,8 @@ static __always_inline int try_reply_flow_fast_v4(struct __sk_buff *skb)
 		return TC_ACT_SHOT;
 	if (counted)
 		add_rule_traffic_bytes(rule_id, 0, FORWARD_GET_PAYLOAD_LEN(&ctx));
+	if (port_forward)
+		mark_lan_sender_v4(skb, ctx.src_addr, state->enabled & FORWARD_TC_FLOW_CACHE_MARK_LAN_SENDER);
 	if (!full_cone && rewrite_l4_snat(skb, &ctx, front_addr, front_port) < 0)
 		return TC_ACT_SHOT;
 	if (!transparent && rewrite_l4_dnat(skb, &ctx, client_addr, client_port) < 0)
@@ -7793,7 +8353,7 @@ static __always_inline int try_front_flow_fast_v6(struct __sk_buff *skb)
 	return send_flow_fast_v4(skb, &hop);
 }
 
-/* The reply direction of try_front_flow_fast_v6. */
+/* The IPv6 counterpart of try_reply_flow_fast_v4; every IPv6 flow is full NAT. */
 static __always_inline int try_reply_flow_fast_v6(struct __sk_buff *skb)
 {
 	const struct tc_flow_cache_state_v4 *state = flow_fast_enabled_v4();
@@ -7818,7 +8378,11 @@ static __always_inline int try_reply_flow_fast_v6(struct __sk_buff *skb)
 	key->dst_port = ctx->dst_port;
 	key->proto = ctx->proto;
 	flow = lookup_reply_flow_v6_in_bank(FORWARD_TC_FLOW_BANK_ACTIVE, key);
-	if (!flow || !flow_fast_read_begin_v6(flow, key, state, &read))
+	if (!flow)
+		return tc_flow_old_bank_enabled_v6() ? FORWARD_TC_SLOW_PATH : TC_ACT_UNSPEC;
+	if (!is_fullnat_reply_flow_v6(flow))
+		return TC_ACT_UNSPEC;
+	if (!flow_fast_read_begin_v6(flow, key, state, &read))
 		return FORWARD_TC_SLOW_PATH;
 	if (!is_fullnat_reply_flow_v6(flow) || (flow->flags & FORWARD_FLOW_FLAG_FULL_CONE) != 0)
 		return FORWARD_TC_SLOW_PATH;
@@ -7864,6 +8428,8 @@ static __always_inline int dispatch_forward_ingress_v4(struct __sk_buff *skb)
 {
 	int fast = try_front_flow_fast_v4(skb);
 
+	if (fast == FORWARD_TC_NO_RULE)
+		return TC_ACT_UNSPEC;
 	if (fast != FORWARD_TC_SLOW_PATH)
 		return fast;
 	return dispatch_forward_ingress_slow_v4(skb);
@@ -7994,7 +8560,8 @@ static __always_inline int dispatch_forward_pipeline_v4(struct __sk_buff *skb, _
 	 */
 	if (allowed) {
 		fast = try_front_flow_fast_v4(skb);
-		if (fast != FORWARD_TC_SLOW_PATH)
+		/* Hooks still see a packet no rule takes. */
+		if (fast != FORWARD_TC_SLOW_PATH && fast != FORWARD_TC_NO_RULE)
 			return fast;
 	}
 	if (first) {
@@ -8779,7 +9346,7 @@ static __always_inline int handle_forward_ingress_v4_egress_nat(struct __sk_buff
 		return TC_ACT_OK;
 	if (egress_nat_dst_mac_mismatch(skb, &dispatch->rule_value))
 		return TC_ACT_OK;
-	return handle_egress_nat_forward(skb, &dispatch->ctx, &dispatch->rule_value);
+	return drop_later_fragments_v4(skb, &dispatch->ctx, handle_egress_nat_forward(skb, &dispatch->ctx, &dispatch->rule_value));
 }
 
 /*
@@ -8804,14 +9371,24 @@ static __always_inline int handle_forward_ingress_v4_egress_nat_new(struct __sk_
 		return TC_ACT_OK;
 	if (egress_nat_dst_mac_mismatch(skb, &dispatch->rule_value))
 		return TC_ACT_OK;
-	if (egress_nat_reply_to_host_socket_v4(skb, &dispatch->ctx))
+	/* A listener on this host took it at the bridge port it came in by; this
+	 * is the bridge. */
+	if ((skb->mark & FORWARD_LOCAL_LISTENER_MARK_MASK) == FORWARD_LOCAL_LISTENER_MARK)
 		return TC_ACT_OK;
+	if (egress_nat_reply_to_host_socket_v4(skb, &dispatch->ctx)) {
+		/* Perhaps a connection a listener on this host took before the
+		 * client's choice of exit changed, which stays with it. */
+		if (dispatch->ctx.proto == IPPROTO_TCP && (dispatch->ctx.ip_flags & FORWARD_IP_FLAG_FIRST_FRAGMENT) == 0)
+			bpf_tail_call(skb, &tc_egress_nat_new_chain_v4, FORWARD_TC_LOCAL_LISTENER_V4);
+		return TC_ACT_OK;
+	}
 	if (is_full_cone_egress_nat_rule(&dispatch->rule_value)) {
 		build_full_cone_front_flow_key(skb, &dispatch->ctx, &front_key);
-		return handle_egress_nat_forward_full_cone_new(skb, &dispatch->ctx, &dispatch->rule_value, &front_key);
+		return drop_later_fragments_v4(skb, &dispatch->ctx,
+			handle_egress_nat_forward_full_cone_new(skb, &dispatch->ctx, &dispatch->rule_value, &front_key));
 	}
 	build_front_flow_key(skb, &dispatch->ctx, &front_key);
-	return handle_egress_nat_forward_new(skb, &dispatch->ctx, &dispatch->rule_value, &front_key);
+	return drop_later_fragments_v4(skb, &dispatch->ctx, handle_egress_nat_forward_new(skb, &dispatch->ctx, &dispatch->rule_value, &front_key));
 }
 
 static __always_inline int handle_forward_ingress_v4_fullnat_existing(struct __sk_buff *skb)
@@ -8864,9 +9441,19 @@ static __always_inline int handle_reply_ingress_v4_fullnat(struct __sk_buff *skb
 	return handle_fullnat_reply(skb, &dispatch->ctx, &dispatch->flow_key, &dispatch->flow_value, dispatch->flow_bank | FORWARD_TC_FLOW_BANK_DISPATCH_SNAPSHOT);
 }
 
+/*
+ * Attached when every IPv4 rule is transparent: of the fast paths of
+ * try_front_flow_fast_v4 only that one can serve a packet here.
+ */
 SEC("classifier/forward_ingress")
 int forward_ingress(struct __sk_buff *skb)
 {
+	int fast = try_transparent_only_fast_v4(skb);
+
+	if (fast == FORWARD_TC_NO_RULE)
+		return TC_ACT_UNSPEC;
+	if (fast != FORWARD_TC_SLOW_PATH)
+		return fast;
 	return handle_forward_ingress_v4(skb);
 }
 
@@ -9037,7 +9624,7 @@ int forward_ingress_v4_egress_nat(struct __sk_buff *skb)
 SEC("classifier/forward_ingress_v4_egress_nat_new")
 int forward_ingress_v4_egress_nat_new(struct __sk_buff *skb)
 {
-	return finish_forward_pipeline_v4(skb, handle_forward_ingress_v4_egress_nat_new(skb));
+	return finish_forward_new_v4(skb, handle_forward_ingress_v4_egress_nat_new(skb));
 }
 
 SEC("classifier/forward_ingress_v6")
@@ -9190,7 +9777,7 @@ static __always_inline int parse_icmp_error_v4(struct __sk_buff *skb, struct icm
 	const __be16 *l4;
 	__u32 pull = FORWARD_ICMP_ERROR_PULL_LEN;
 
-	if (skb->protocol != bpf_htons(ETH_P_IP))
+	if (skb->protocol != bpf_htons(ETH_P_IP) || tc_frame_of_vlan(skb))
 		return -1;
 	if (skb->len < pull)
 		pull = skb->len;
@@ -9477,6 +10064,32 @@ int icmp_error_forward_v4(struct __sk_buff *skb)
  * Anything it does not find, or may not handle, continues to the core.
  */
 /*
+ * Counts a later fragment into its datagram's terminal and says whether it
+ * may pass, as terminal_admit does. One that goes with a dropped first
+ * fragment counts as dropped where the terminal is blocked or limited; else
+ * it was the NAT that dropped that one, which counts for no terminal.
+ */
+static __always_inline int terminal_admit_later_fragment(struct __sk_buff *skb, const struct packet_ctx *ctx, __u32 action)
+{
+	__u32 direction = (action & FORWARD_TC_FRAGMENT_DOWN) != 0 ? FORWARD_TERMINAL_DOWN : FORWARD_TERMINAL_UP;
+	__u32 terminal = action >> FORWARD_TC_FRAGMENT_TERMINAL_SHIFT;
+	struct terminal_state *state;
+	struct terminal_stats *stats;
+
+	if (terminal == FORWARD_TC_FRAGMENT_OF_SOURCE >> FORWARD_TC_FRAGMENT_TERMINAL_SHIFT)
+		terminal = terminal_of_source(skb, ctx, lookup_scratch_keys());
+	if ((action & FORWARD_TC_FRAGMENT_DROP) == 0)
+		return terminal_admit(skb, ctx, &terminal, direction);
+	if (terminal != 0) {
+		state = bpf_map_lookup_elem(&terminals, &terminal);
+		stats = bpf_map_lookup_elem(&terminal_stats, &terminal);
+		if (state && stats && ((state->flags & FORWARD_TERMINAL_FLAG_BLOCKED) != 0 || state->limit[direction].cost_q16 != 0))
+			stats->dropped[direction] += 1;
+	}
+	return 0;
+}
+
+/*
  * A later fragment of a datagram whose first fragment the NAT translated:
  * give it the addresses the first one got and send it the same way. The
  * fragments of other datagrams pass as before. Only Ethernet ingress, like
@@ -9491,9 +10104,10 @@ static __always_inline int handle_ipv4_later_fragment(struct __sk_buff *skb)
 	const struct iphdr *iph;
 	int l3_off = sizeof(struct ethhdr);
 	int check_off = l3_off + offsetof(struct iphdr, check);
+	__u32 nat_cfg_flags = load_kernel_nat_config_flags();
 	__be32 new_addr;
 
-	if (skb->protocol != bpf_htons(ETH_P_IP))
+	if (skb->protocol != bpf_htons(ETH_P_IP) || tc_frame_of_vlan(skb))
 		return TC_ACT_UNSPEC;
 	iph = tc_packet_ptr(skb, l3_off, sizeof(*iph));
 	if (!iph || iph->version != 4 || iph->ihl != 5)
@@ -9514,16 +10128,22 @@ static __always_inline int handle_ipv4_later_fragment(struct __sk_buff *skb)
 	frag = bpf_map_lookup_elem(&tc_fragments_v4, &key);
 	if (!frag || bpf_ktime_get_ns() >= frag->expires_ns)
 		return TC_ACT_UNSPEC;
+	/* The path MTU check, which dropped the first one, names no terminal. */
 	if (frag->action == FORWARD_TC_FRAGMENT_DROP) {
 		tc_diag_oversize_drop();
 		return TC_ACT_SHOT;
 	}
+	if (FORWARD_TERMINALS_ON && !terminal_admit_later_fragment(skb, &ctx, frag->action))
+		return TC_ACT_SHOT;
+	if ((frag->action & FORWARD_TC_FRAGMENT_DROP) != 0)
+		return TC_ACT_SHOT;
 	target.ifindex = frag->out_ifindex;
 	target.src_addr = frag->src_addr;
 	target.dst_addr = frag->dst_addr;
 
 	new_addr = bpf_htonl(target.src_addr);
 	if (new_addr != key.src_addr) {
+		mark_lan_sender_v4(skb, key.src_addr, nat_cfg_flags & FORWARD_NAT_CONFIG_FLAG_MARK_LAN_SENDER);
 		if (bpf_l3_csum_replace(skb, check_off, key.src_addr, new_addr, sizeof(new_addr)) < 0 ||
 		    bpf_skb_store_bytes(skb, l3_off + offsetof(struct iphdr, saddr), &new_addr, sizeof(new_addr), 0) < 0)
 			return TC_ACT_SHOT;
@@ -9535,7 +10155,7 @@ static __always_inline int handle_ipv4_later_fragment(struct __sk_buff *skb)
 			return TC_ACT_SHOT;
 	}
 	tc_diag_fragment_forwarded();
-	return redirect_ifindex_l2(skb, &ctx, &target, load_kernel_nat_config_flags(), 0);
+	return redirect_ifindex_l2(skb, &ctx, &target, nat_cfg_flags, 0);
 }
 
 SEC("classifier/fragment_forward_v4")
@@ -9721,6 +10341,338 @@ SEC("classifier/nptv6_ingress_l3")
 int nptv6_ingress_l3(struct __sk_buff *skb)
 {
 	return nptv6_translate(skb, NPTV6_DIR_INGRESS, 0);
+}
+
+/*
+ * TCP of an egress target for a listener on this host (tcp_listener_port of
+ * egress_target_plans): a proxy core then takes the client's connections as
+ * sockets of the kernel's own TCP, with the addresses the client used,
+ * instead of packets from a tunnel interface that it runs a TCP stack for.
+ * The core tail calls forward_local_listener_v4 for TCP that chose such a
+ * target and has no flow, and the new-flow program for TCP whose connection
+ * has a socket here. It gives a new connection to the listener
+ * (bpf_sk_assign, so the destination needs no rewrite) and marks every
+ * packet, and a policy rule of user space routes the mark to the local
+ * stack, which finds the connection's socket by itself. A connection it
+ * cannot give away (DNS, no listener, or the client reuses a port whose last
+ * connection still waits in TIME_WAIT) leaves by the target's interface.
+ *
+ * These connections have no flow. local_conns_v4 holds what a flow would for
+ * the counters, the terminal table and evictions; an entry that is gone (a
+ * restart of the daemon, a full table) comes back with the next packet, by
+ * the socket. The programs and the table are loaded only while a target has
+ * a listener.
+ */
+struct local_conn_key_v4 {
+	__u32 client_addr;
+	__u32 dst_addr;
+	__u16 client_port;
+	__u16 dst_port;
+};
+
+struct local_conn_value_v4 {
+	__u64 last_seen_ns;
+	__u32 rule_id;
+	__u32 in_ifindex;
+	/* The index in terminals of the device behind the connection. */
+	__u32 terminal;
+	__u32 flags;
+};
+
+/* User space ended the connection: its client gets a reset. */
+#define FORWARD_LOCAL_CONN_EVICTED 0x1U
+#define FORWARD_LOCAL_CONN_CLIENT_CLOSING 0x2U
+#define FORWARD_LOCAL_CONN_LISTENER_CLOSING 0x4U
+
+struct bpf_map_def SEC("maps") local_conns_v4 = {
+	.type = BPF_MAP_TYPE_LRU_HASH,
+	.key_size = sizeof(struct local_conn_key_v4),
+	.value_size = sizeof(struct local_conn_value_v4),
+	.max_entries = 32768,
+};
+
+/* bpf_skc_lookup_tcp (Linux 5.2) and bpf_sk_assign (5.7) by number, as UAPI
+ * headers older than the kernel lack them. */
+static struct bpf_sock *(*const forward_skc_lookup_tcp)(void *ctx, struct bpf_sock_tuple *tuple, __u32 tuple_size, __u64 netns, __u64 flags) = (void *)99;
+static long (*const forward_sk_assign)(struct __sk_buff *skb, void *sk, __u64 flags) = (void *)124;
+
+#define FORWARD_TCP_STATE_TIME_WAIT 6
+#define FORWARD_TCP_STATE_LISTEN 10
+
+/*
+ * Gives the packet to the target's listener: 1 when it took it. The listener
+ * is on 127.0.0.1, which no other host reaches.
+ */
+static __always_inline int local_listener_take_v4(struct __sk_buff *skb, const struct packet_ctx *ctx, __u32 rule_id)
+{
+	struct bpf_sock_tuple tuple = {};
+	struct rule_value_v4 *target;
+	__u32 egress_id = rule_id & FORWARD_EGRESS_TARGET_ID_MASK;
+	struct bpf_sock *sk;
+	long err = -1;
+
+	target = bpf_map_lookup_elem(&egress_targets_v4, &egress_id);
+	if (!target || (target->flags & FORWARD_RULE_FLAG_LOCAL_TCP) == 0)
+		return 0;
+	tuple.ipv4.saddr = ctx->src_addr;
+	tuple.ipv4.daddr = bpf_htonl(0x7f000001U);
+	tuple.ipv4.sport = bpf_htons(ctx->src_port);
+	tuple.ipv4.dport = bpf_htons(target->backend_port);
+	sk = forward_skc_lookup_tcp(skb, &tuple, sizeof(tuple.ipv4), BPF_F_CURRENT_NETNS, 0);
+	if (!sk)
+		return 0;
+	if (sk->state == FORWARD_TCP_STATE_LISTEN)
+		err = forward_sk_assign(skb, sk, 0);
+	bpf_sk_release(sk);
+	return err == 0;
+}
+
+/*
+ * The state of the socket of exactly this connection, 0 for none (a listener
+ * on a wildcard address does not count).
+ */
+static __always_inline __u32 local_listener_socket_state_v4(struct __sk_buff *skb, const struct packet_ctx *ctx)
+{
+	struct bpf_sock_tuple tuple = {};
+	struct bpf_sock *sk;
+	__u32 state = 0;
+
+	tuple.ipv4.saddr = ctx->src_addr;
+	tuple.ipv4.daddr = ctx->dst_addr;
+	tuple.ipv4.sport = bpf_htons(ctx->src_port);
+	tuple.ipv4.dport = bpf_htons(ctx->dst_port);
+	sk = forward_skc_lookup_tcp(skb, &tuple, sizeof(tuple.ipv4), BPF_F_CURRENT_NETNS, 0);
+	if (!sk)
+		return 0;
+	if (sk->state != FORWARD_TCP_STATE_LISTEN && sk->src_ip4 == ctx->dst_addr && sk->dst_ip4 == ctx->src_addr)
+		state = sk->state;
+	bpf_sk_release(sk);
+	return state;
+}
+
+static __always_inline int handle_local_listener_v4(struct __sk_buff *skb)
+{
+	struct tc_dispatch_ctx_v4 *dispatch = lookup_tc_dispatch_scratch_v4();
+	struct local_conn_value_v4 *conn;
+	struct local_conn_value_v4 value = {};
+	struct local_conn_key_v4 key = {};
+	const struct packet_ctx *ctx;
+	__u32 state;
+	__u64 now;
+	int opening;
+
+	if (!dispatch || !dispatch->have_rule)
+		return TC_ACT_UNSPEC;
+	ctx = &dispatch->ctx;
+	/* Taken at the bridge port it came in by. */
+	if ((skb->mark & FORWARD_LOCAL_LISTENER_MARK_MASK) == FORWARD_LOCAL_LISTENER_MARK)
+		return TC_ACT_OK;
+	if ((ctx->ip_flags & FORWARD_IP_FLAG_FIRST_FRAGMENT) != 0)
+		goto leave;
+	opening = is_initial_tcp_syn(ctx);
+	now = bpf_ktime_get_ns();
+	key.client_addr = bpf_ntohl(ctx->src_addr);
+	key.dst_addr = bpf_ntohl(ctx->dst_addr);
+	key.client_port = ctx->src_port;
+	key.dst_port = ctx->dst_port;
+	conn = bpf_map_lookup_elem(&local_conns_v4, &key);
+	if (conn && !opening) {
+		if ((conn->flags & FORWARD_LOCAL_CONN_EVICTED) != 0) {
+			/* The listener answers a packet of no connection of its
+			 * own with a reset. The client's own reset goes to the
+			 * proxy's socket, which ends there too. */
+			if ((ctx->tcp_flags & FORWARD_TCP_FLAG_RST) == 0 && !local_listener_take_v4(skb, ctx, conn->rule_id))
+				return TC_ACT_SHOT;
+			skb->mark = FORWARD_LOCAL_LISTENER_MARK;
+			return TC_ACT_OK;
+		}
+		goto count;
+	}
+
+	state = local_listener_socket_state_v4(skb, ctx);
+	if (state == FORWARD_TCP_STATE_TIME_WAIT) {
+		if (opening)
+			goto leave;
+		skb->mark = FORWARD_LOCAL_LISTENER_MARK;
+		return TC_ACT_OK;
+	}
+	if (state == 0) {
+		/* DNS goes to the interface: proxy cores answer it there. */
+		if (!opening || ctx->dst_port == 53 || !local_listener_take_v4(skb, ctx, dispatch->rule_value.rule_id))
+			goto leave;
+	} else if (!conn && (dispatch->rule_value.flags & FORWARD_RULE_FLAG_LOCAL_TCP) == 0) {
+		/* A socket that did not come from here (a transparent site's
+		 * connection to its backend). */
+		skb->mark = FORWARD_LOCAL_LISTENER_MARK;
+		return TC_ACT_OK;
+	}
+	if (!conn || state == 0) {
+		value.last_seen_ns = now;
+		value.rule_id = dispatch->rule_value.rule_id;
+		value.in_ifindex = skb->ifindex;
+		value.terminal = terminal_of_source(skb, ctx, lookup_scratch_keys());
+		bpf_map_update_elem(&local_conns_v4, &key, &value, BPF_ANY);
+		if (state == 0)
+			bump_rule_total_conns(value.rule_id);
+		conn = bpf_map_lookup_elem(&local_conns_v4, &key);
+		if (!conn) {
+			skb->mark = FORWARD_LOCAL_LISTENER_MARK;
+			return TC_ACT_OK;
+		}
+	}
+count:
+	if (!terminal_admit(skb, ctx, &conn->terminal, FORWARD_TERMINAL_UP))
+		return TC_ACT_SHOT;
+	add_rule_traffic_bytes(conn->rule_id, FORWARD_GET_PAYLOAD_LEN(ctx), 0);
+	conn->last_seen_ns = now;
+	if (ctx->closing)
+		conn->flags |= FORWARD_LOCAL_CONN_CLIENT_CLOSING;
+	skb->mark = FORWARD_LOCAL_LISTENER_MARK;
+	return TC_ACT_OK;
+leave:
+	/* As the core goes on without this program. */
+	bpf_tail_call(skb, &tc_egress_nat_new_chain_v4, FORWARD_TC_EGRESS_NAT_NEW_V4);
+	bpf_tail_call(skb, &tc_prog_chain_v4, FORWARD_TC_PROG_V4_EGRESS_NAT_FORWARD);
+	return TC_ACT_UNSPEC;
+}
+
+SEC("classifier/forward_local_listener_v4")
+int forward_local_listener_v4(struct __sk_buff *skb)
+{
+	return finish_forward_new_v4(skb, handle_local_listener_v4(skb));
+}
+
+/*
+ * What a listener on this host sends to a LAN client, on the egress hook of
+ * the LAN interface: the download side of the counters and the terminal
+ * table. A packet without a socket is forwarded traffic.
+ */
+SEC("classifier/local_listener_reply_v4")
+int local_listener_reply_v4(struct __sk_buff *skb)
+{
+	struct local_conn_value_v4 *conn;
+	struct local_conn_key_v4 key = {};
+	struct packet_ctx *ctx;
+
+	if (!skb->sk || skb->protocol != bpf_htons(ETH_P_IP))
+		return TC_ACT_UNSPEC;
+	ctx = lookup_scratch_ctx_v4();
+	if (!ctx)
+		return TC_ACT_UNSPEC;
+	__builtin_memset(ctx, 0, sizeof(*ctx));
+	if (parse_ipv4_l4(skb, ctx) < 0 || ctx->proto != IPPROTO_TCP)
+		return TC_ACT_UNSPEC;
+	key.client_addr = bpf_ntohl(ctx->dst_addr);
+	key.dst_addr = bpf_ntohl(ctx->src_addr);
+	key.client_port = ctx->dst_port;
+	key.dst_port = ctx->src_port;
+	conn = bpf_map_lookup_elem(&local_conns_v4, &key);
+	if (!conn)
+		return TC_ACT_UNSPEC;
+	if (!terminal_admit(skb, ctx, &conn->terminal, FORWARD_TERMINAL_DOWN))
+		return TC_ACT_SHOT;
+	add_rule_traffic_bytes(conn->rule_id, 0, FORWARD_GET_PAYLOAD_LEN(ctx));
+	conn->last_seen_ns = bpf_ktime_get_ns();
+	if (ctx->closing)
+		conn->flags |= FORWARD_LOCAL_CONN_LISTENER_CLOSING;
+	return TC_ACT_UNSPEC;
+}
+
+/*
+ * IPv6 of the terminal table. The core forwards no IPv6 of the LAN, the
+ * kernel does, so a device's IPv6 is counted, limited and blocked where it
+ * passes the LAN interface (the bridge, not its ports), by the MAC address on
+ * the LAN's side: device_ingress_v6 takes what the devices send,
+ * device_egress_v6 what they get, with the maps and the limits of
+ * their IPv4. An address of terminal_local_nets_v6 on the far side (this
+ * host's, the LANs', link-local, multicast) leaves a packet alone: the table
+ * covers what goes to the Internet and what comes from there.
+ *
+ * User space loads the programs and the map beside the core's collection
+ * while the table is on (kernel_device_v6_linux.rs), so nothing else pays
+ * for them.
+ */
+struct terminal_local_net_key_v6 {
+	__u32 prefixlen;
+	__u8 addr[16];
+};
+
+struct bpf_map_def SEC("maps") terminal_local_nets_v6 = {
+	.type = BPF_MAP_TYPE_LPM_TRIE,
+	.key_size = sizeof(struct terminal_local_net_key_v6),
+	.value_size = sizeof(__u32),
+	.max_entries = 1024,
+	.map_flags = BPF_F_NO_PREALLOC,
+};
+
+static __always_inline int device_traffic_v6(struct __sk_buff *skb, __u32 direction)
+{
+	struct {
+		struct ethhdr eth;
+		struct ipv6hdr ip;
+	} __attribute__((packed)) hdr;
+	struct terminal_local_net_key_v6 far = {};
+	struct terminal_id_key device = {};
+	struct packet_ctx ctx = {};
+	const __u32 *index;
+	__u32 terminal;
+	__u32 len;
+	__u8 doff;
+
+	if (bpf_skb_load_bytes(skb, 0, &hdr, sizeof(hdr)) < 0)
+		return TC_ACT_UNSPEC;
+	__builtin_memcpy(device.mac, direction == FORWARD_TERMINAL_UP ? hdr.eth.h_source : hdr.eth.h_dest, ETH_ALEN);
+	index = bpf_map_lookup_elem(&terminal_ids, &device);
+	if (!index || *index == 0)
+		return TC_ACT_UNSPEC;
+	terminal = *index;
+	far.prefixlen = 128;
+	__builtin_memcpy(far.addr, direction == FORWARD_TERMINAL_UP ? hdr.ip.daddr : hdr.ip.saddr, sizeof(far.addr));
+	if (bpf_map_lookup_elem(&terminal_local_nets_v6, &far))
+		return TC_ACT_UNSPEC;
+	ctx.l3_off = sizeof(hdr.eth);
+	ctx.l4_off = sizeof(hdr);
+	len = skb->len - sizeof(hdr.eth);
+	ctx.tot_len = len > 0xffff ? 0xffff : len;
+	/* The headers each segment of a GSO packet repeats. */
+	if (tc_skb_gso_size(skb) != 0) {
+		if (hdr.ip.nexthdr == IPPROTO_UDP)
+			ctx.l4_hdr_len = sizeof(struct udphdr);
+		else if (hdr.ip.nexthdr == IPPROTO_TCP && bpf_skb_load_bytes(skb, sizeof(hdr) + 12, &doff, sizeof(doff)) == 0)
+			ctx.l4_hdr_len = (doff >> 4) * 4;
+	}
+	return terminal_admit(skb, &ctx, &terminal, direction) ? TC_ACT_UNSPEC : TC_ACT_SHOT;
+}
+
+/*
+ * Its filter takes every protocol: one for IPv6 passes over a frame with a
+ * priority tag (VLAN 0), which the kernel takes for an untagged one later.
+ * Those of a VLAN belong to its interface. The kernel also takes off any
+ * number of priority tags one after another, but only behind this hook: a
+ * second one, which nobody has a use for, would hide the packet here. A tag
+ * that names a VLAN behind the first one makes it a frame of that VLAN.
+ */
+SEC("classifier/device_ingress_v6")
+int device_ingress_v6(struct __sk_buff *skb)
+{
+	__be16 tci = 0;
+
+	if (tc_frame_of_vlan(skb))
+		return TC_ACT_UNSPEC;
+	if (skb->protocol == bpf_htons(ETH_P_8021Q) || skb->protocol == bpf_htons(ETH_P_8021AD)) {
+		if (bpf_skb_load_bytes(skb, sizeof(struct ethhdr), &tci, sizeof(tci)) < 0)
+			return TC_ACT_SHOT;
+		return (tci & bpf_htons(FORWARD_VLAN_ID_MASK)) != 0 ? TC_ACT_UNSPEC : TC_ACT_SHOT;
+	}
+	if (skb->protocol != bpf_htons(ETH_P_IPV6))
+		return TC_ACT_UNSPEC;
+	return device_traffic_v6(skb, FORWARD_TERMINAL_UP);
+}
+
+SEC("classifier/device_egress_v6")
+int device_egress_v6(struct __sk_buff *skb)
+{
+	return device_traffic_v6(skb, FORWARD_TERMINAL_DOWN);
 }
 
 char _license[] SEC("license") = "GPL";

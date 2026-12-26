@@ -51,12 +51,6 @@ pub fn load_active_plugin_dhcpv4_plan_records_with_catalog(db: &dyn RuleStore, c
     crate::plugin_dataplane::load_active_plugin_core_resource_records(db, cfg, catalog, PLUGIN_DHCPV4_PLANS_RESOURCE_ID, plugin_dhcpv4_plans_resource_active)
 }
 
-/// Go `compilePluginDHCPv4PlansWithWarnings`.
-pub fn compile_plugin_dhcpv4_plans_with_warnings(records: &[PluginRecord], existing: &[ManagedNetwork]) -> (Vec<ManagedNetwork>, Vec<String>) {
-    let (networks, _, warnings) = compile_plugin_dhcpv4_plans_and_reservations_with_warnings(records, existing);
-    (networks, warnings)
-}
-
 /// Go `compilePluginDHCPv4PlansAndReservationsWithWarnings`: the plans in
 /// (plugin, key) order; a bridge serves at most one network.
 pub fn compile_plugin_dhcpv4_plans_and_reservations_with_warnings(

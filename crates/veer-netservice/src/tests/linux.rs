@@ -66,7 +66,8 @@ fn manager_deprecates_the_prefix_of_a_stopped_advertiser() {
     let manager = IPv6Manager::new();
     let iface = "veerra-nonexist";
     let ensure = |prefix: &str| {
-        manager.ensure_ra(&RAConfig { target_interface: iface.into(), prefixes: vec![prefix.into()], ..Default::default() }).unwrap();
+        let dns_servers = vec![prefix.replace("::/64", "::1")];
+        manager.ensure_ra(&RAConfig { target_interface: iface.into(), prefixes: vec![prefix.into()], dns_servers, ..Default::default() }).unwrap();
         manager.advertiser(iface).unwrap()
     };
     let deprecated = |adv: &IPv6RouterAdvertiser| adv.deprecated_prefixes(Instant::now()).join(",");
@@ -75,6 +76,7 @@ fn manager_deprecates_the_prefix_of_a_stopped_advertiser() {
     manager.delete_ra(iface).unwrap();
     let renumbered = ensure("2001:db8:2::/64");
     assert_eq!(deprecated(&renumbered), "2001:db8:1::/64");
+    assert_eq!(renumbered.retired_dns_servers(Instant::now()), ["2001:db8:1::1"]);
     manager.delete_ra(iface).unwrap();
     let back = ensure("2001:db8:1::/64");
     assert_eq!(deprecated(&back), "2001:db8:2::/64");
@@ -386,5 +388,56 @@ fn packet_listener_hears_only_what_its_interface_receives() {
         }
     }
     assert_eq!(heard, [sent_by_far], "the listener heard a frame its own interface sent");
+    let _ = std::process::Command::new("ip").args(["link", "del", near]).output();
+}
+
+/// A client of another VLAN whose link runs through the same port is not one
+/// of this network. A tag with priority only (VLAN 0) names no VLAN.
+#[test]
+#[ignore = "needs root in a scratch network namespace (unshare --net); VEER_RUN_NETSERVICE_PRIVILEGED_TESTS=1"]
+fn tagged_requests_of_other_vlans_are_not_heard() {
+    if std::env::var("VEER_RUN_NETSERVICE_PRIVILEGED_TESTS").as_deref() != Ok("1") {
+        return;
+    }
+    use std::os::fd::AsRawFd;
+    let (near, far) = ("veervln0", "veervln1");
+    let ip = |args: &[&str]| live::run("ip", args);
+    let _ = std::process::Command::new("ip").args(["link", "del", near]).output();
+    ip(&["link", "add", near, "type", "veth", "peer", "name", far]);
+    for name in [near, far] {
+        ip(&["link", "set", name, "up"]);
+    }
+    let (near_iface, _) = crate::packet::net_interface_by_name(near).unwrap();
+    let (far_iface, _) = crate::packet::net_interface_by_name(far).unwrap();
+    let filter = crate::packet::assemble_filter(&crate::dhcpv4::build_managed_network_dhcpv4_socket_filter()).unwrap();
+    let listener = crate::sys::open_packet_listener(near_iface.index, Duration::from_millis(100), &filter).unwrap();
+    let request = |last: u8, tag: Option<u16>| {
+        let mut frame = [[0xff; 6], [0x02, 0, 0, 0, 0, last]].concat();
+        if let Some(tag) = tag {
+            frame.extend_from_slice(&[0x81, 0x00]);
+            frame.extend_from_slice(&tag.to_be_bytes());
+        }
+        frame.extend_from_slice(&[0x08, 0x00, 0x45, 0, 0, 48, 0, 0, 0, 0, 64, 17, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255]);
+        frame.extend_from_slice(&[0, 68, 0, 67, 0, 28, 0, 0]);
+        frame.extend_from_slice(&[0; 20]);
+        frame
+    };
+    for frame in [request(1, Some(20)), request(2, Some(7 << 13 | 20)), request(3, Some(7 << 13)), request(4, None)] {
+        crate::sys::send_packet_frame(libc::ETH_P_IP as u16, far_iface.index, &frame[0..6], &frame).unwrap();
+    }
+    let mut heard = Vec::new();
+    let mut buf = vec![0u8; 2048];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while heard.last() != Some(&4) {
+        assert!(Instant::now() < deadline, "the untagged request was never heard, only {heard:?}");
+        let mut fds = [libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+        if crate::sys::poll(&mut fds, 100).unwrap_or(0) == 0 {
+            continue;
+        }
+        while crate::sys::recv_dontwait(listener.as_raw_fd(), &mut buf).is_ok() {
+            heard.push(buf[11]);
+        }
+    }
+    assert_eq!(heard, [3, 4]);
     let _ = std::process::Command::new("ip").args(["link", "del", near]).output();
 }

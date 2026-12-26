@@ -38,6 +38,11 @@ pub const PSEUDO_FUNC: u8 = 4;
 /// Helper function IDs (asm.BuiltinFunc) Veer refers to.
 pub const FN_KTIME_GET_NS: i32 = 5;
 pub const FN_KTIME_GET_COARSE_NS: i32 = 160;
+/// What the programs call where the coarse clock is too coarse
+/// (forward_ktime_get_ns_precise in forward-tc-bpf.c): not a helper, but the
+/// mark of a bpf_ktime_get_ns call that [`crate::fold::use_coarse_clock`]
+/// leaves alone. Loading a collection turns it into that call.
+pub const KTIME_GET_NS_PRECISE: i32 = 0x7eec105;
 
 /// One `struct bpf_insn`.
 #[repr(C)]

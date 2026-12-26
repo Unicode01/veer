@@ -975,6 +975,26 @@ fn run_plugin_net_transaction_crash_recovery_helper() -> Result<Db> {
 
 // ---- a WAN boundary in place writes nothing ----
 
+/// A rule for every address has no address in the kernel: it is found again,
+/// so a repair keeps it and a teardown removes it.
+#[test]
+#[ignore = "needs root: a network namespace of its own (in /run/netns)"]
+fn root_rule_for_every_address_is_found_again() {
+    in_new_netns(|| {
+        let admin = new_plugin_control_net_admin();
+        for (priority, any, family) in [(12000, "0.0.0.0/0", "ipv4"), (12001, "::/0", "ipv6")] {
+            let rule = PluginControlNetRuleRequest { family: family.into(), priority, table: 12000, src: any.into(), dst: any.into(), ..Default::default() };
+            let rule = normalize_plugin_control_rule_request(&rule).unwrap();
+            for _ in 0..2 {
+                admin.rule_replace(&rule).unwrap();
+                assert_eq!(admin.rule_snapshot(&rule).unwrap().len(), 1, "{any}");
+            }
+            admin.rule_delete(&rule).unwrap();
+            assert!(admin.rule_snapshot(&rule).unwrap().is_empty(), "{any} is still there");
+        }
+    });
+}
+
 /// What WAN Core installs on a PPPoE boundary, against the kernel: default
 /// routes (IPv4 in main, IPv4 and IPv6 in a table, IPv6 with metric 0), an
 /// IPv6 route with a link scope, policy rules of both families and a
@@ -983,12 +1003,14 @@ fn run_plugin_net_transaction_crash_recovery_helper() -> Result<Db> {
 /// fsynced SQLite write) and no kernel replace (its event starts the next
 /// repair). A default route or an IPv6 route never matched its kernel state,
 /// which turned every repair into a write that started the next one.
+#[cfg(feature = "store-sqlite")] // counts the writes with triggers
 #[test]
 #[ignore = "needs root: a network namespace of its own (in /run/netns)"]
 fn root_wan_boundary_in_place_writes_nothing() {
     in_new_netns(wan_boundary_in_place_writes_nothing);
 }
 
+#[cfg(feature = "store-sqlite")]
 fn wan_boundary_in_place_writes_nothing() {
     use crate::plugin_control_runtime::test_support::TempDir;
     use crate::plugin_resource_ownership::test_support::{count_plugin_net_store_writes, write_network_lease_plugin, LeaseTestRuntime};

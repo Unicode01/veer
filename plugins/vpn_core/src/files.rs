@@ -334,6 +334,43 @@ pub fn reads(driver: &str, config: &str, name: &str) -> bool {
     }
 }
 
+/// The Mihomo rule providers of `config` (JSON, or block-style YAML) that
+/// read the uploaded file `name`: what the control API can reload. None
+/// when none does, or when something else in the configuration names the
+/// file too: then only a start of the core reads a new one everywhere.
+pub fn rule_providers(config: &str, name: &str) -> Option<Vec<String>> {
+    const KEY: &str = "rule-providers";
+    let mut found = Vec::new();
+    if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(config) {
+        if let Some(Value::Object(providers)) = map.remove(KEY) {
+            found.extend(providers.iter().filter(|(_, p)| names_file(&p.to_string(), name)).map(|(key, _)| key.clone()));
+        }
+        return (!found.is_empty() && !names_file(&Value::Object(map).to_string(), name)).then_some(found);
+    }
+    // One entry per provider, at the indent of the first one.
+    let (mut inside, mut entry, mut indent) = (false, None::<String>, None::<usize>);
+    for line in config.lines() {
+        let text = line.trim_start();
+        if text.is_empty() || text.starts_with('#') {
+            continue;
+        }
+        let depth = line.len() - text.len();
+        if depth == 0 {
+            inside = crate::coreconf::top_key(line).as_deref() == Some(KEY);
+            (entry, indent) = (None, None);
+        } else if inside && *indent.get_or_insert(depth) == depth {
+            entry = crate::coreconf::top_key(text);
+        }
+        if names_file(line, name) {
+            let key = entry.clone()?;
+            if !found.contains(&key) {
+                found.push(key);
+            }
+        }
+    }
+    (!found.is_empty()).then_some(found)
+}
+
 /// The process.start `files` of a core: each uploaded rule set `config`
 /// names, and for Mihomo the geodata a configuration of its kind may read.
 /// A name under `veer-rulesets/` that was never uploaded is an error.
@@ -385,8 +422,11 @@ impl Ctx<'_> {
         let refuse = |reason: String| Ok(json!({"accept": false, "error": reason}));
         if op == "delete" {
             if area == RULESETS {
-                if let Some(profile) = self.rule_set_user(&name)? {
-                    return refuse(fail("ruleset_in_use", &format!("Rule set {name} is used by {profile}; remove it from that profile's rule-set rules first")).to_string());
+                if let Some(user) = self.rule_set_user(&name)? {
+                    return refuse(fail("ruleset_in_use", &format!("Rule set {name} is used by {user}")).to_string());
+                }
+                if self.direct_reads(&name)? {
+                    return refuse(fail("ruleset_in_use", &format!("Rule set {name} is used by steering; remove it from the direct destinations there first")).to_string());
                 }
             }
             return Ok(json!({"accept": true}));
@@ -421,13 +461,25 @@ impl Ctx<'_> {
             },
             _ => Some(format!("Unknown file area {area:?}")),
         };
+        if reason.is_none() && area == RULESETS && self.direct_reads(&name)? {
+            // The kernel's direct table reads this file: its content has to
+            // work there, and the table takes it once it is in place.
+            let read = |offset: u64, max: usize| self.upload_bytes(&upload, offset as i64, max as i64);
+            if let Err(err) = self.direct_check_file(&name, bytes as u64, &read) {
+                return refuse(err.to_string());
+            }
+            self.host.timer_set_timeout(crate::direct::TIMER, crate::direct::TIMER_MS, &json!({}))?;
+        }
         match reason {
             Some(reason) => refuse(reason),
             None => Ok(json!({"accept": true})),
         }
     }
 
-    /// The first profile whose saved rule-set rules use `name`.
+    /// The first profile whose core reads `name`, and what to do about it: by
+    /// its saved configuration, or by the one that was applied last. A core
+    /// does not start without a file its configuration names, and every start
+    /// before the next apply is with the applied one.
     fn rule_set_user(&self, name: &str) -> Result<Option<String>> {
         for record in self.host.resources_list("profiles")? {
             let data = g(&record, "data");
@@ -439,11 +491,27 @@ impl Ctx<'_> {
                 let s = js::text(g(data, "config_secret"));
                 if s.is_empty() { format!("core_{key}") } else { s }
             };
-            let Some(saved) = self.secret_get(&secret)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()) else {
+            let Some(raw) = self.secret_get(&secret)? else {
                 continue;
             };
-            if js::array(g(&saved, "rule_sets")).iter().any(|rule| js::text(g(rule, "file")) == name) {
-                return Ok(Some(key));
+            let used = match serde_json::from_str::<Value>(&raw).ok().filter(crate::coreconf::is_managed) {
+                // Transparent proxy options name files outside the rule-set rules.
+                Some(saved) => {
+                    js::array(g(&saved, "rule_sets")).iter().any(|rule| js::text(g(rule, "file")) == name)
+                        || crate::coreconf::generate(&saved).map(|config| names_file(&config.to_string(), name)).unwrap_or(false)
+                }
+                None => names_file(&raw, name),
+            };
+            if used {
+                return Ok(Some(format!("{key}; remove it from that profile's configuration first")));
+            }
+        }
+        for (key, lease) in self.all_leases()? {
+            if !crate::flag(&lease, "active") || !matches!(js::text(g(g(&lease, "plan"), "driver")).as_str(), "mihomo" | "sing_box") {
+                continue;
+            }
+            if self.secret_get(&format!("active_{key}"))?.is_some_and(|config| names_file(&config, name)) {
+                return Ok(Some(format!("the running configuration of {key}; apply that profile again first")));
             }
         }
         Ok(None)
@@ -527,6 +595,26 @@ mod tests {
         tail.extend_from_slice(MMDB_MARKER);
         assert!(check_rule_file(RuleFile::Geo("Country.mmdb"), &[0], &tail).is_none());
         assert!(check_rule_file(RuleFile::Geo("Country.mmdb"), &[0], &[0; 64]).is_some());
+    }
+
+    #[test]
+    fn rule_providers_that_read_a_file() {
+        let of = |config: &str| rule_providers(config, "cn.mrs");
+        let names = |list: &[&str]| Some(list.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        // JSON, as the plugin generates it.
+        let json = r#"{"rule-providers":{"cn.mrs":{"type":"file","path":"./veer-rulesets/cn.mrs"},"b":{"type":"file","path":"./veer-rulesets/cn.mrs.old"}},"rules":["RULE-SET,cn.mrs,DIRECT"]}"#;
+        assert_eq!(of(json), names(&["cn.mrs"]));
+        assert_eq!(of(r#"{"proxy-providers":{"p":{"type":"file","path":"./veer-rulesets/cn.mrs"}}}"#), None);
+        assert_eq!(of(r#"{"rule-providers":{"a":{"path":"./veer-rulesets/cn.mrs"}},"proxy-providers":{"p":{"path":"./veer-rulesets/cn.mrs"}}}"#), None);
+        // YAML: block and flow entries, quoted names, comments.
+        let yaml = "# ./veer-rulesets/cn.mrs\nrule-providers:\n  google:\n    type: file\n    path: ./veer-rulesets/google.list\n  'cn sites':\n    type: file\n    # the list\n    path: ./veer-rulesets/cn.mrs\n  cn2: {type: file, behavior: domain, path: ./veer-rulesets/cn.mrs}\nrules:\n  - RULE-SET,cn sites,DIRECT\n";
+        assert_eq!(of(yaml), names(&["cn sites", "cn2"]));
+        assert_eq!(rule_providers(yaml, "google.list"), names(&["google"]));
+        assert_eq!(rule_providers(yaml, "ads.mrs"), None);
+        // Read elsewhere as well, or in a shape this does not follow.
+        assert_eq!(of(&format!("{yaml}proxy-providers:\n  p:\n    path: ./veer-rulesets/cn.mrs\n")), None);
+        assert_eq!(of("rule-providers: {cn: {type: file, path: ./veer-rulesets/cn.mrs}}\n"), None);
+        assert_eq!(of("rule-providers:\n  \"a:b\":\n    path: ./veer-rulesets/cn.mrs\n"), None);
     }
 
     #[test]

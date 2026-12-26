@@ -22,38 +22,6 @@
     return (app.interfaces || []).find((iface) => iface && iface.name === target) || null;
   }
 
-  function hasOptionValue(sel, value) {
-    return !!(sel && value && Array.from(sel.options || []).some((option) => option.value === value));
-  }
-
-  function normalizedInterfaceQuery(query) {
-    return String(query || '').trim().toLowerCase();
-  }
-
-  function interfaceSearchText(iface) {
-    if (!iface) return '';
-    return [
-      iface.name,
-      iface.kind,
-      iface.parent,
-      interfaceLabel(iface),
-      ...(Array.isArray(iface.addrs) ? iface.addrs : [])
-    ]
-      .filter(Boolean)
-      .join(' ')
-      .toLowerCase();
-  }
-
-  function filterInterfacesByQuery(items, query) {
-    const tokens = normalizedInterfaceQuery(query).split(/\s+/).filter(Boolean);
-    const list = Array.isArray(items) ? items : [];
-    if (!tokens.length) return sortInterfacesByName(list);
-    return sortInterfacesByName(list.filter((iface) => {
-      const haystack = interfaceSearchText(iface);
-      return tokens.every((token) => haystack.indexOf(token) >= 0);
-    }));
-  }
-
   function isLikelyGlobalIPv6(addr) {
     const text = String(addr || '').trim().toLowerCase();
     if (!app.isValidIPv6(text)) return false;
@@ -321,7 +289,9 @@
     return 'ALL';
   };
 
+  // Empty when the parent takes the traffic itself: the column beside it names it already.
   app.formatEgressNATStatsChildScope = function formatEgressNATStatsChildScope(value, parentName) {
+    if (!value && app.isEgressNATSingleTargetInterfaceName(parentName)) return '';
     return app.formatEgressNATTableChildScope(value, parentName);
   };
 
@@ -489,6 +459,10 @@
   app.exitEgressNATEditMode = function exitEgressNATEditMode() {
     app.setEgressNATFormAdd();
     app.el.egressNATForm.reset();
+    // A form reset leaves hidden inputs alone.
+    app.el.egressNATParentInterface.value = '';
+    app.el.egressNATChildInterface.value = '';
+    app.el.egressNATOutInterface.value = '';
     app.populateEgressNATInterfaceSelectors();
     app.setEgressNATProtocolValue('tcp+udp');
     if (app.el.egressNATNatType) app.el.egressNATNatType.value = 'symmetric';
@@ -623,7 +597,6 @@
     filteredList = app.sortByState(filteredList, st, app.getEgressNATSortValue);
     const list = app.paginateList(st, filteredList).items;
 
-    app.clearNode(el.egressNATsBody);
     app.updateSortIndicators('egressNATsTable', st);
     app.renderFilterMeta('egressNATs', filteredList.length, st.data.length);
     app.renderPagination('egressNATs', filteredList.length);
@@ -635,6 +608,7 @@
         showAction: st.data.length === 0 && !app.hasActiveFilters(st),
         filtered: app.hasActiveFilters(st)
       });
+      app.renderRows('egressNATs', el.egressNATsBody, []);
       app.toggleTableVisibility('egressNATsTable', false);
       return;
     }
@@ -642,9 +616,9 @@
     app.hideEmptyState(el.noEgressNATs);
     app.toggleTableVisibility('egressNATsTable', true);
 
-    const fragment = document.createDocumentFragment();
-    list.forEach((item) => {
+    const rows = list.map((item) => {
       const tr = document.createElement('tr');
+      tr.patchKey = item.id;
       const pending = app.isRowPending('egress-nat', item.id);
       const info = app.statusInfo(item.status, item.enabled);
       const engine = typeof app.getRuleEngineInfo === 'function'
@@ -686,24 +660,27 @@
         {
           className: 'btn-delete-egress-nat',
           text: app.t('common.delete'),
+          danger: true,
           dataset: { id: item.id },
           disabled: pending
         }
       ], pending), 'cell-actions'));
 
-      fragment.appendChild(tr);
+      return tr;
     });
 
-    el.egressNATsBody.appendChild(fragment);
+    app.renderRows('egressNATs', el.egressNATsBody, rows);
   };
 
   app.loadEgressNATs = async function loadEgressNATs() {
     try {
       app.state.egressNATs.data = await app.apiCall('GET', '/api/egress-nats');
+      app.noteListLoad(app.el.noEgressNATs);
       app.markDataFresh();
       app.renderEgressNATsTable();
     } catch (e) {
       if (e.message !== 'unauthorized') console.error('load egress nats:', e);
+      if (app.noteListLoad(app.el.noEgressNATs, e)) app.renderEgressNATsTable();
     }
   };
 

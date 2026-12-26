@@ -1,6 +1,6 @@
 //! Port of internal/app/userspace_limits_linux.go and
 //! userspace_limits_other.go: the per-process listener and TCP budget,
-//! from the open file limit; and the Go runtime's start-up raise of that
+//! from the open file limit, which the panel's listener uses too; and the Go runtime's start-up raise of that
 //! limit, which the worker processes do themselves here
 //! ([`raise_open_file_limit`]).
 

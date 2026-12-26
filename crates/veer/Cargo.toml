@@ -13,11 +13,37 @@ name = "veer"
 path = "src/main.rs"
 
 [dependencies]
-veer-app = { path = "../veer-app" }
+veer-app = { path = "../veer-app", default-features = false }
 # The allocator settings (veer_sys::alloc).
 veer-sys = { path = "../veer-sys" }
 
 [features]
+# What the binary contains; docs/EDITIONS.md explains the choices and has
+# the command for a minimal embedded build. No feature list of its own:
+# each is veer-app's.
+default = ["webui", "net-api", "plugin-host", "store-sqlite", "userspace-forward", "sites", "xdp", "managed-net"]
+webui = ["veer-app/webui"]
+net-api = ["veer-app/net-api"]
+plugin-host = ["veer-app/plugin-host"]
+userspace-forward = ["veer-app/userspace-forward"]
+sites = ["veer-app/sites"]
+xdp = ["veer-app/xdp"]
+managed-net = ["veer-app/managed-net"]
+store-sqlite = ["veer-app/store-sqlite"]
+store-fs = ["veer-app/store-fs"]
+plugin-ddns = ["veer-app/plugin-ddns"]
+plugin-dns-core = ["veer-app/plugin-dns-core"]
+plugin-firewall = ["veer-app/plugin-firewall"]
+plugin-lan-core = ["veer-app/plugin-lan-core"]
+plugin-multiwan = ["veer-app/plugin-multiwan"]
+plugin-packet-observer = ["veer-app/plugin-packet-observer"]
+plugin-pppoe-client = ["veer-app/plugin-pppoe-client"]
+plugin-qos = ["veer-app/plugin-qos"]
+plugin-router-wizard = ["veer-app/plugin-router-wizard"]
+plugin-upnp = ["veer-app/plugin-upnp"]
+plugin-vpn-core = ["veer-app/plugin-vpn-core"]
+plugin-vtolocal = ["veer-app/plugin-vtolocal"]
+plugin-wan-core = ["veer-app/plugin-wan-core"]
 veer_kfuncs = ["veer-app/veer_kfuncs"]
 # Diagnostic builds only (veer_sys::alloc): count live heap bytes.
 heap-stats = ["veer-sys/heap-stats"]

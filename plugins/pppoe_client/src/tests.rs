@@ -2,9 +2,10 @@
 //! host did: the access concentrator behind the raw-L2 calls, WAN Core's
 //! wan.adapter service, the links, the eBPF maps, secrets and crypto.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use veer_plugin::testing::fuzz::{self, Fuzz};
 use veer_plugin::testing::{FakeHost, Harness};
 use veer_plugin::{js, json, MsgKind, Outcome, Value};
 
@@ -15,6 +16,9 @@ const SESSION_ID: u64 = 0x0010;
 const PEER_LCP_ID: u64 = 0x31;
 const PEER_IPCP_ID: u64 = 0x61;
 const PEER_IPV6CP_ID: u64 = 0x62;
+const PEER_ECHO_ID: u64 = 0x53;
+// Compression Control Protocol, which pppd offers and the client does not have.
+const PPP_CCP: u64 = 0x80fd;
 const LOCAL_MAC: &str = "02:00:00:00:00:01";
 const AC_MAC: &str = "02:00:00:00:00:02";
 const LOCAL_BOUNDARY_MAC: &str = "02:00:00:00:10:01";
@@ -90,6 +94,18 @@ struct Opts {
     ipcp_reject_dns: bool,
     omit_iana: bool,
     dhcpv6_no_address: bool,
+    // The messages (2 Advertise, 7 Reply) that refuse a prefix.
+    dhcpv6_no_prefix: Vec<u64>,
+    // The Replies name the prefix with no lifetime left, and an address too.
+    dhcpv6_prefix_withdrawn: bool,
+    /// A Renew is told that there is no binding for the prefix it asks for;
+    /// a Request makes one.
+    dhcpv6_binds_on_request: bool,
+    /// The address and its IA have this lifetime, and T1 and T2 of 0.
+    dhcpv6_address_lifetime: Option<u64>,
+    dhcpv6_address_withdrawn: bool,
+    // The prefix that is leased besides, or in place of a withdrawn one.
+    dhcpv6_new_prefix: bool,
     dhcpv6_timeout_types: Vec<u64>,
     dhcpv6_t1: Option<u64>,
     dhcpv6_t2: Option<u64>,
@@ -106,7 +122,18 @@ struct Opts {
     peer_lcp_restart_ms: u64,
     // The AC answers PADR but nothing in the session.
     silent_lcp: bool,
+    // What the AC sends on its own right before its answer to the client's
+    // first IPCP request: its CCP request and an LCP echo.
+    frames_before_ipcp_answer: bool,
+    // That answer is lost, as when it comes between two of the client's
+    // receives.
+    lost_ipcp_answer: bool,
+    // The AC answers no IPCP request.
+    silent_ipcp: bool,
+    // The AC has no IPv6CP and says so.
+    ipv6cp_protocol_reject: bool,
     terminate_on_padt: bool,
+    pado_timeout: bool,
     pads_timeout: bool,
     // Fails PPP session frame exchanges (after PADS) with this error.
     session_exchange_error: &'static str,
@@ -118,6 +145,16 @@ struct Opts {
     direct: bool,
     // The host offers worker timers (control.worker_timers.v1).
     worker_timers: bool,
+    /// Once its IPCP is open the AC passes on what the Internet sends to the
+    /// line's address: more than any receive takes, and this many frames of
+    /// it before each of its own.
+    traffic: usize,
+    /// The AC answers each LCP Configure-Ack with another Configure-Request.
+    lcp_never_settles: bool,
+    /// What else arrives before the router advertisement.
+    before_router_advertisement: Vec<Value>,
+    /// What else arrives before a DHCPv6 answer.
+    before_dhcpv6: Vec<Value>,
 }
 
 fn auth(auth: &'static str) -> Opts {
@@ -183,6 +220,9 @@ struct World {
     peer_lcp_resend: Option<(Value, u32)>,
     sent_peer_lcp_request: bool,
     client_lcp_requests: u32,
+    // The identifiers of the client's IPCP requests, resends included.
+    client_ipcp_requests: Vec<u64>,
+    client_ipv6cp_requests: u32,
     peer_lcp_requests: u32,
     client_ipcp_acked: bool,
     recvs_at_client_ipcp_ack: usize,
@@ -192,14 +232,53 @@ struct World {
     padt_send_error: String,
     missing_link: String,
     set_gso_error: String,
+    /// What net.link.getOffloads answers for an interface; else a card with
+    /// every offload.
+    offloads: BTreeMap<String, Value>,
     // Another access concentrator (MAC, session id) answers from now on, as
     // when a redial reaches a different BRAS.
     peer: Option<(&'static str, u64)>,
+    /// Damages some of the frames the access concentrator sends.
+    noise: Option<Fuzz>,
+    /// What waits behind the traffic of `Opts::traffic`.
+    behind_traffic: VecDeque<Value>,
+    client_link_local: String,
+    client_lcp_acks: u32,
 }
 
 impl World {
+    /// The frames a receive gets when traffic arrives with them.
+    fn among_traffic(&mut self, req: &Value, frames: Vec<Value>) -> Vec<Value> {
+        if self.o.traffic == 0 || !self.client_ipcp_acked {
+            return frames;
+        }
+        let packet = |n: usize| session_frame(0x0021, &format!("45000020{n:04x}000040110000cb007109640000010035d431000c0000deadbeef"));
+        for frame in frames {
+            let traffic = self.o.traffic;
+            self.behind_traffic.extend((0..traffic).map(packet));
+            self.behind_traffic.push_back(frame);
+        }
+        let limit = js::number(js::or(js::get(req, "max_frames"), &json!(1))) as usize;
+        let mut out: Vec<Value> = self.behind_traffic.drain(..limit.min(self.behind_traffic.len())).collect();
+        out.extend((out.len()..limit).map(packet));
+        out
+    }
+
     /// Frames as the current access concentrator sends them.
-    fn as_peer(&self, mut frames: Vec<Value>) -> Vec<Value> {
+    fn as_peer(&mut self, mut frames: Vec<Value>) -> Vec<Value> {
+        if let Some(fuzz) = &mut self.noise {
+            for frame in &mut frames {
+                if fuzz.one_in(3) {
+                    let mut bytes = hex_to_bytes(&js::text(&frame["payload_hex"]));
+                    // Mostly past the PPPoE header, which only says whose
+                    // frame it is.
+                    let kept = if fuzz.one_in(4) { 0 } else { 6.min(bytes.len()) };
+                    let damaged = fuzz.damaged(&bytes[kept..]);
+                    bytes.splice(kept.., damaged);
+                    frame["payload_hex"] = json!(bytes_to_hex(&bytes));
+                }
+            }
+        }
         let Some((mac, session_id)) = self.peer else {
             return frames;
         };
@@ -212,6 +291,18 @@ impl World {
             }
         }
         frames
+    }
+
+    /// The answer to anything about an interface that is not there.
+    fn check_link(&self, name: &str) -> Result<(), String> {
+        if !self.missing_link.is_empty() && name == self.missing_link {
+            return Err(format!("link not found: {name}"));
+        }
+        Ok(())
+    }
+
+    fn check_l2(&self, req: &Value) -> Result<(), String> {
+        self.check_link(&js::text(&req["interface"]))
     }
 
     fn link(&self, name: &str) -> Value {
@@ -236,6 +327,11 @@ impl World {
             features.as_object().map(|map| map.iter().map(|(key, value)| format!("{key}={}", js::string(value))).collect()).unwrap_or_default();
         parts.sort();
         self.net_calls.push(format!("setOffloads:{name}:{}", parts.join(",")));
+        if let (Some(current), Some(features)) = (self.offloads.get_mut(name), features.as_object()) {
+            for (key, value) in features {
+                current[key] = value.clone();
+            }
+        }
     }
 
     fn plugin_record_data(&self, key: &str) -> Value {
@@ -355,15 +451,33 @@ impl World {
         let (preferred, valid) = (3600, 7200);
         let t1 = self.o.dhcpv6_t1.unwrap_or(1800);
         let t2 = self.o.dhcpv6_t2.unwrap_or(2880);
-        let ia_address = format!("20010db8abcd00000000000000000010{}{}", u32hex(preferred), u32hex(valid));
+        let left = |withdrawn: bool| if withdrawn && message_type == 7 { (0, 0) } else { (preferred, valid) };
+        let (mut address, prefix) = (left(self.o.dhcpv6_address_withdrawn), left(self.o.dhcpv6_prefix_withdrawn));
+        let mut na_timers = (t1, t2);
+        if let Some(lifetime) = self.o.dhcpv6_address_lifetime {
+            (address, na_timers) = ((lifetime, lifetime), (0, 0));
+        }
+        let ia_address = format!("20010db8abcd00000000000000000010{}{}", u32hex(address.0), u32hex(address.1));
         let ia_na_data = if self.o.dhcpv6_no_address {
             dhcpv6_option(13, &format!("{}{}", u16hex(2), string_hex("NOADDRS-AVAIL")))
         } else {
             dhcpv6_option(5, &ia_address)
         };
-        let ia_na = format!("{}{}{}{ia_na_data}", u32hex(1), u32hex(t1), u32hex(t2));
-        let ia_prefix = format!("{}{}3820010db8123400000000000000000000", u32hex(preferred), u32hex(valid));
-        let ia_pd = format!("{}{}{}{}", u32hex(1), u32hex(t1), u32hex(t2), dhcpv6_option(26, &ia_prefix));
+        let ia_na = format!("{}{}{}{ia_na_data}", u32hex(1), u32hex(na_timers.0), u32hex(na_timers.1));
+        let asks_in_renew = self.dhcpv6.last().is_some_and(|dhcp| {
+            dhcp.message_type == 5 && dhcp.options.iter().any(|option| option.code == 25 && option.value_hex.len() == 24)
+        });
+        let mut ia_pd_data = if self.o.dhcpv6_binds_on_request && asks_in_renew {
+            dhcpv6_option(13, &format!("{}{}", u16hex(3), string_hex("NO-BINDING")))
+        } else if self.o.dhcpv6_no_prefix.contains(&message_type) {
+            dhcpv6_option(13, &format!("{}{}", u16hex(6), string_hex("NOPREFIX-AVAIL")))
+        } else {
+            dhcpv6_option(26, &format!("{}{}3820010db8123400000000000000000000", u32hex(prefix.0), u32hex(prefix.1)))
+        };
+        if self.o.dhcpv6_new_prefix {
+            ia_pd_data += &dhcpv6_option(26, &format!("{}{}3820010db8567800000000000000000000", u32hex(preferred), u32hex(valid)));
+        }
+        let ia_pd = format!("{}{}{}{ia_pd_data}", u32hex(1), u32hex(t1), u32hex(t2));
         let dns = "2001486048600000000000000000888824003200000000000000000000000001";
         let iana = if self.o.omit_iana { String::new() } else { dhcpv6_option(3, &ia_na) };
         let payload = format!(
@@ -373,7 +487,8 @@ impl World {
             dhcpv6_option(25, &ia_pd),
             dhcpv6_option(23, dns)
         );
-        session_frame(PPP_IPV6, &ipv6_udp("fe80::2", "fe80::1", 547, 546, &payload).unwrap())
+        let client = if self.client_link_local.is_empty() { "fe80::1" } else { &self.client_link_local };
+        session_frame(PPP_IPV6, &ipv6_udp("fe80::2", client, 547, 546, &payload).unwrap())
     }
 
     /// The access concentrator's answer to one exchange.
@@ -389,6 +504,9 @@ impl World {
             }
             let tags = [tag_string(TAG_SERVICE_NAME, ""), tag_string(TAG_AC_NAME, "test-ac"), tag_hex(TAG_HOST_UNIQ, &host_uniq)];
             if code == CODE_PADI {
+                if self.o.pado_timeout {
+                    return vec![];
+                }
                 return vec![discovery_frame(CODE_PADO, 0, &tags)];
             }
             if self.o.pads_timeout {
@@ -440,6 +558,12 @@ impl World {
             }
             return frames;
         }
+        if parsed.protocol == PPP_LCP && cp.code == 2 {
+            self.client_lcp_acks += 1;
+            if self.o.lcp_never_settles {
+                return vec![session_frame(PPP_LCP, &cp_packet(1, self.client_lcp_acks as u64 & 0xff, &cp_option_u16(1, 1492)))];
+            }
+        }
         if parsed.protocol == PPP_LCP && cp.code == 2 && cp.identifier == PEER_LCP_ID {
             self.queue_peer_network_requests();
             return vec![];
@@ -447,7 +571,7 @@ impl World {
         if parsed.protocol == PPP_PAP && cp.code == 1 {
             assert!(cp.data_hex.contains(&string_hex("user")), "PAP Authenticate-Request should include username");
             if self.o.auth == "pap-reject" {
-                return vec![session_frame(PPP_PAP, &cp_packet(3, cp.identifier, &string_hex("denied")))];
+                return vec![session_frame(PPP_PAP, &cp_packet(3, cp.identifier, &format!("06{}", string_hex("denied"))))];
             }
             return vec![session_frame(PPP_PAP, &cp_packet(2, cp.identifier, &string_hex("ok")))];
         }
@@ -457,50 +581,71 @@ impl World {
             let mut input = vec![cp.identifier as u8];
             input.extend_from_slice(b"chap-pass");
             input.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
-            assert_eq!(bytes_to_hex(&bytes[1..17]), bytes_to_hex(&md5(&input)), "CHAP response digest should match MD5(ID + password + challenge)");
+            if self.noise.is_none() {
+                assert_eq!(bytes_to_hex(&bytes[1..17]), bytes_to_hex(&md5(&input)), "CHAP response digest should match MD5(ID + password + challenge)");
+            }
             return vec![session_frame(PPP_CHAP, &cp_packet(3, cp.identifier, &string_hex("ok")))];
         }
         if parsed.protocol == PPP_IPCP && cp.code == 1 {
-            let requested = parse_cp_options(&cp.data_hex);
-            if self.o.ipcp_dns && !self.ipcp_nak_sent {
-                self.ipcp_nak_sent = true;
-                assert!(requested.iter().any(|item| item.ty == 129), "IPCP should request primary DNS");
-                assert!(requested.iter().any(|item| item.ty == 131), "IPCP should request secondary DNS");
-                let nak = format!("{}{}{}", cp_option_ipv4(3, "198.51.100.10"), cp_option_ipv4(129, "223.5.5.5"), cp_option_ipv4(131, "1.1.1.1"));
-                return vec![session_frame(PPP_IPCP, &cp_packet(3, cp.identifier, &nak))];
+            self.client_ipcp_requests.push(cp.identifier);
+            if self.o.silent_ipcp {
+                return vec![];
             }
-            if self.o.ipcp_reject_dns && !self.ipcp_nak_sent {
-                self.ipcp_nak_sent = true;
-                let rejected: String =
-                    requested.iter().filter(|item| item.ty == 129 || item.ty == 131).map(|item| cp_option_hex(item.ty, &item.value_hex)).collect();
-                return vec![session_frame(PPP_IPCP, &cp_packet(4, cp.identifier, &rejected))];
+            if self.client_ipcp_requests.len() == 1 && (self.o.frames_before_ipcp_answer || self.o.lost_ipcp_answer) {
+                let mut frames = vec![];
+                if self.o.frames_before_ipcp_answer {
+                    frames.push(session_frame(PPP_CCP, &cp_packet(1, 1, "1a047800")));
+                    frames.push(session_frame(PPP_LCP, &cp_packet(9, PEER_ECHO_ID, "00000000")));
+                }
+                if !self.o.lost_ipcp_answer {
+                    frames.extend(self.ipcp_answer(&cp));
+                }
+                return frames;
             }
-            self.client_ipcp_acked = true;
-            self.recvs_at_client_ipcp_ack = self.l2_recvs.len();
-            return vec![session_frame(PPP_IPCP, &cp_packet(2, cp.identifier, &cp.data_hex))];
+            return self.ipcp_answer(&cp);
+        }
+        if parsed.protocol == PPP_IPV6CP && cp.code == 1 && self.o.ipv6cp_protocol_reject {
+            self.client_ipv6cp_requests += 1;
+            return vec![session_frame(PPP_LCP, &cp_packet(8, 0x21, &format!("{}{}", u16hex(PPP_IPV6CP), parsed.payload)))];
         }
         if parsed.protocol == PPP_IPV6CP && cp.code == 1 {
             return vec![session_frame(PPP_IPV6CP, &cp_packet(2, cp.identifier, &cp.data_hex))];
         }
         if parsed.protocol == PPP_IPV6 {
             if parse_ipv6_icmp(&parsed.payload).is_some_and(|icmp| icmp.ty == 133) {
-                return vec![router_advertisement_frame()];
+                let mut frames = self.o.before_router_advertisement.clone();
+                frames.push(router_advertisement_frame());
+                return frames;
             }
             let packet = parse_ipv6_udp(&parsed.payload).expect("DHCPv6 test path should send IPv6/UDP");
             let dhcp = parse_dhcpv6(&packet.payload_hex);
+            self.client_link_local = packet.src;
             self.dhcpv6.push(dhcp.clone());
             assert!(!has_option(&dhcp, 20), "unsupported Reconfigure Accept must not be sent");
-            if dhcp.message_type == 1 || (!self.o.omit_iana && !self.o.dhcpv6_no_address) {
-                assert!(has_option(&dhcp, 3), "DHCPv6 should request IA_NA");
-            } else if self.o.dhcpv6_no_address {
-                assert!(!has_option(&dhcp, 3), "failed IA_NA must be omitted after Solicit");
+            // What the client asks for follows from what it was offered.
+            if self.noise.is_none() {
+                if dhcp.message_type == 1 || (!self.o.omit_iana && !self.o.dhcpv6_no_address) {
+                    assert!(has_option(&dhcp, 3), "DHCPv6 should request IA_NA");
+                } else if self.o.dhcpv6_no_address {
+                    assert!(!has_option(&dhcp, 3), "failed IA_NA must be omitted after Solicit");
+                }
+                let refused = dhcp.message_type == 3 && self.o.dhcpv6_no_prefix.contains(&2);
+                assert_eq!(has_option(&dhcp, 25), !refused, "DHCPv6 should request IA_PD, also again in a renewal without one");
             }
-            assert!(has_option(&dhcp, 25), "DHCPv6 should request IA_PD");
             if self.o.dhcpv6_timeout_types.contains(&dhcp.message_type) {
                 return vec![];
             }
             match dhcp.message_type {
-                1 => return vec![self.dhcpv6_frame(2, &dhcp.transaction_id)],
+                1 => {
+                    let mut frames = self.o.before_dhcpv6.clone();
+                    for frame in &mut frames {
+                        // Whoever sends it has seen the transaction id.
+                        let payload = js::text(&frame["payload_hex"]).replace("aabbcc", &dhcp.transaction_id);
+                        frame["payload_hex"] = json!(payload);
+                    }
+                    frames.push(self.dhcpv6_frame(2, &dhcp.transaction_id));
+                    return frames;
+                }
                 3 => return vec![self.dhcpv6_frame(7, &dhcp.transaction_id)],
                 5 => {
                     assert!(has_option(&dhcp, 2), "Renew must include Server Identifier");
@@ -514,6 +659,27 @@ impl World {
             }
         }
         vec![]
+    }
+
+    /// The AC's answer to the client's IPCP request.
+    fn ipcp_answer(&mut self, cp: &Cp) -> Vec<Value> {
+        let requested = parse_cp_options(&cp.data_hex);
+        if self.o.ipcp_dns && !self.ipcp_nak_sent {
+            self.ipcp_nak_sent = true;
+            assert!(requested.iter().any(|item| item.ty == 129), "IPCP should request primary DNS");
+            assert!(requested.iter().any(|item| item.ty == 131), "IPCP should request secondary DNS");
+            let nak = format!("{}{}{}", cp_option_ipv4(3, "198.51.100.10"), cp_option_ipv4(129, "223.5.5.5"), cp_option_ipv4(131, "1.1.1.1"));
+            return vec![session_frame(PPP_IPCP, &cp_packet(3, cp.identifier, &nak))];
+        }
+        if self.o.ipcp_reject_dns && !self.ipcp_nak_sent {
+            self.ipcp_nak_sent = true;
+            let rejected: String =
+                requested.iter().filter(|item| item.ty == 129 || item.ty == 131).map(|item| cp_option_hex(item.ty, &item.value_hex)).collect();
+            return vec![session_frame(PPP_IPCP, &cp_packet(4, cp.identifier, &rejected))];
+        }
+        self.client_ipcp_acked = true;
+        self.recvs_at_client_ipcp_ack = self.l2_recvs.len();
+        vec![session_frame(PPP_IPCP, &cp_packet(2, cp.identifier, &cp.data_hex))]
     }
 
     /// The AC's own LCP request on its restart timer, while it lacks the
@@ -596,14 +762,13 @@ const HOST: &[(&str, HostFn)] = &[
             return Err(w.o.link_get_error.clone());
         }
         let name = js::text(&arg(a, 0));
-        if !w.missing_link.is_empty() && name == w.missing_link {
-            return Err("link not found".to_string());
-        }
+        w.check_link(&name)?;
         Ok(w.link(&name))
     }),
     ("net.link.setPromiscuous", |w, a| {
         let name = js::text(&arg(a, 0));
         let enabled = js::truthy(&arg(a, 1));
+        w.check_link(&name)?;
         let link = w.link_mut(&name);
         link["promiscuous"] = json!(enabled);
         let link = link.clone();
@@ -613,6 +778,14 @@ const HOST: &[(&str, HostFn)] = &[
     ("net.link.setMTU", |w, a| {
         w.net_calls.push(format!("setMTU:{}:{}", js::text(&arg(a, 0)), js::string(&arg(a, 1))));
         Ok(Value::Null)
+    }),
+    ("net.link.list", |w, _| Ok(Value::Array(w.links.values().cloned().collect()))),
+    ("net.link.getOffloads", |w, a| {
+        let name = js::text(&arg(a, 0));
+        w.check_link(&name)?;
+        Ok(w.offloads.get(&name).cloned().unwrap_or_else(
+            || json!({"rx": true, "tx": true, "sg": true, "tso": true, "gso": true, "gro": true, "lro": false, "tx_generic": true}),
+        ))
     }),
     ("net.link.setOffloads", |w, a| {
         w.set_offloads(&js::text(&arg(a, 0)), &arg(a, 1));
@@ -683,6 +856,7 @@ const HOST: &[(&str, HostFn)] = &[
         Ok(json!(bytes_to_hex(&md5(&input))))
     }),
     ("net.l2.send", |w, a| {
+        w.check_l2(&arg(a, 0))?;
         if !w.padt_send_error.is_empty() && js::text(&arg(a, 0)["payload"]).to_lowercase().starts_with("11a7") {
             return Err(w.padt_send_error.clone());
         }
@@ -690,18 +864,22 @@ const HOST: &[(&str, HostFn)] = &[
         Ok(Value::Null)
     }),
     ("net.l2.exchange", |w, a| {
+        w.check_l2(&arg(a, 0))?;
         w.l2_exchanges.push(arg(a, 0));
         w.session_exchange_error(&arg(a, 0))?;
         let frames = w.exchange(&arg(a, 0));
         Ok(first_or_null(w.as_peer(frames)))
     }),
     ("net.l2.exchangeMany", |w, a| {
+        w.check_l2(&arg(a, 0))?;
         w.l2_exchanges.push(arg(a, 0));
         w.session_exchange_error(&arg(a, 0))?;
         let frames = w.exchange(&arg(a, 0));
+        let frames = w.among_traffic(&arg(a, 0), frames);
         Ok(Value::Array(w.as_peer(frames)))
     }),
     ("net.l2.recv", |w, a| {
+        w.check_l2(&arg(a, 0))?;
         if !w.recv_error.is_empty() {
             return Err(w.recv_error.clone());
         }
@@ -710,11 +888,13 @@ const HOST: &[(&str, HostFn)] = &[
         Ok(first_or_null(w.as_peer(frames)))
     }),
     ("net.l2.recvMany", |w, a| {
+        w.check_l2(&arg(a, 0))?;
         if !w.recv_error.is_empty() {
             return Err(w.recv_error.clone());
         }
         w.l2_recvs.push(arg(a, 0));
         let frames = w.recv(&arg(a, 0));
+        let frames = w.among_traffic(&arg(a, 0), frames);
         Ok(Value::Array(w.as_peer(frames)))
     }),
 ];
@@ -819,6 +999,10 @@ impl T {
 
     fn plugin_record(&self, key: &str) -> Option<Value> {
         self.w().plugin_records.get(key).cloned()
+    }
+
+    fn deactivate(&mut self) {
+        self.h.run(MsgKind::Deactivate, "onDeactivate", json!({})).unwrap_or_else(|err| panic!("deactivate failed: {err}"));
     }
 
     fn reconcile(&mut self) {
@@ -1096,6 +1280,7 @@ fn raw_l2_random_identity_and_cleanup() {
     assert_eq!(session["tunnel"]["wan_src_mac"], mac.as_str(), "TC encapsulation should replace a stale WAN source MAC with the raw-L2 identity");
     assert_eq!(texts(&t.data("hook_bindings", "pppoe-ingress")["interfaces"]), ["eth0"]);
     assert_eq!(texts(&t.data("hook_bindings", "pppoe-egress")["interfaces"]), [PIPELINE]);
+    assert_eq!(t.data("hook_bindings", "pppoe-egress")["output_interface"], "eth0", "the host paces device limits by the physical port");
     assert!(
         t.w().l2_exchanges.iter().any(|item| item["src_mac"] == mac.as_str() && item["recv_dst_mac"] == mac.as_str()),
         "raw-L2 requests must send and receive with the selected MAC"
@@ -1171,11 +1356,12 @@ fn keepalive_redial_preserves_tunnel_preparation() {
 #[test]
 fn required_wan_core_sync_fails_closed() {
     let mut t = T::new(Opts { plugin_resource_error: "wan core apply failed", ..auth("none") });
-    let err = t.fails("traffic_probe", json!({
+    let profile = json!({
         "interface": "eth0", "auth": "none", "timeout_ms": 50, "control_ack_timeout_ms": 10, "control_idle_timeout_ms": 1, "max_frames": 4,
         "negotiate_ipv4": false, "negotiate_ipv6": false, "send_padt": false, "post_session_control_ms": 0, "local_interface": "veerlocal0",
         "pipeline_interface": PIPELINE, "wan_core_sync": true, "wan_core_required": true,
-    }));
+    });
+    let err = t.fails("traffic_probe", profile.clone());
     assert!(err.contains("required WAN core handoff failed: wan core apply failed"), "{err}");
     let session = t.data("sessions", "last");
     assert_eq!(session["phase"], "handoff_error");
@@ -1184,6 +1370,23 @@ fn required_wan_core_sync_fails_closed() {
     assert_eq!(link["state"], "down");
     assert_eq!(link["usable"], false);
     assert!(t.tunnel_puts().contains(&zero()), "required WAN core failure should clear the tunnel map");
+
+    // Nothing is left of the session, so the next dial is not told it is up.
+    assert_eq!((session["lcp_ready"].clone(), t.padts_sent()), (json!(false), 1));
+    assert!(t.fails("dial", profile.clone()).contains("required WAN core handoff failed"));
+    assert_eq!(t.padts_sent(), 2);
+    t.w().o.plugin_resource_error = "";
+    t.run("dial", profile);
+    let session = t.data("sessions", "last");
+    assert_eq!((session["phase"].clone(), session["lcp_ready"].clone()), (json!("session_probe"), json!(true)));
+    assert_eq!((t.data("wan_links", "default")["usable"].clone(), t.padts_sent()), (json!(true), 2));
+
+    // The same for a session that is only tried out, ended already or not.
+    for ended in [false, true] {
+        let mut t = T::new(Opts { plugin_resource_error: "wan core apply failed", ..auth("none") });
+        t.fails("probe_session", js::merge(&redialing_dial(json!({"wan_core_sync": true, "wan_core_required": true})), &json!({"send_padt": ended})));
+        assert_eq!(padts_of(&t).len(), 1, "{ended}");
+    }
 }
 
 // ------------------------------------------------------------ IPv6 and DHCPv6
@@ -1204,6 +1407,7 @@ fn pap_ipv6_pd_tunnel() {
     assert_eq!(session["session_id"], SESSION_ID);
     assert!(is_hex(&session["lcp_magic"], 8));
     assert_eq!(session["lcp_ack"], true);
+    assert_eq!(session["username"], "user", "whose session it is");
     assert_eq!(session["auth_sent"], true);
     assert_eq!(session["auth_method"], "pap");
     assert_eq!(session["auth_ok"], true);
@@ -1264,7 +1468,7 @@ fn pap_ipv6_pd_tunnel() {
         .expect("WAN Core handoff should be prepared before dialing");
     let preparation = &prepare["payload"]["interface_preparation"];
     assert_eq!(preparation["local_gso"], json!({"max_size": 1492, "max_segs": 1}));
-    assert_eq!(preparation["local_offloads"], json!({"sg": false, "tso": false, "gso": false}));
+    assert_eq!(preparation["local_offloads"], json!({"tx": true, "sg": false, "tso": false, "gso": false}));
     assert_eq!(preparation["pipeline_offloads"], json!({"gro": false, "lro": false}));
     let sync = t.plugin_record("wan_core/sessions/default").expect("wan_core session handoff should be written through plugin.resource");
     assert_eq!(sync["data"]["driver"], "pppoe");
@@ -1421,6 +1625,290 @@ fn dhcpv6_partial_ia_na_status_keeps_the_pd_lease() {
     assert!(t.has_timer("dhcpv6_lease"));
 }
 
+/// Fires the lease timer with the renewal `renew` ms, the rebind `rebind`
+/// ms and the end `expires` ms from now.
+fn lease_timer(t: &mut T, renew: f64, rebind: f64, expires: f64) -> Value {
+    let mut session = edit_lease(t, renew, rebind, expires);
+    session["dhcpv6_pd"]["next_retry_at_ms"] = json!(0);
+    t.set("sessions", "last", session);
+    t.refire("dhcpv6_lease");
+    assert!(t.has_timer("dhcpv6_lease"), "the lease is looked after further on");
+    t.data("sessions", "last")["dhcpv6_pd"].clone()
+}
+
+const RENEW: (f64, f64, f64) = (-1.0, 60000.0, 120000.0);
+const EXPIRED: (f64, f64, f64) = (-3000.0, -2000.0, -1.0);
+
+fn pd_prefix(t: &T) -> Value {
+    t.data("wan_links", "default")["pd_prefix"].clone()
+}
+
+/// A line that has only a prefix or only an address from the start is
+/// renewed like any other, for as long as the session lives.
+#[test]
+fn a_lease_without_a_kind_the_provider_never_gave_is_renewed() {
+    let kinds = [("an address without a word", Opts { omit_iana: true, ..auth("pap") }), ("no prefix", Opts { dhcpv6_no_prefix: vec![2, 7], ..auth("pap") })];
+    for (name, opts) in kinds {
+        let mut t = T::new(Opts { echo_replies: true, ..opts });
+        t.run("traffic_probe", dhcpv6_payload(json!({})));
+        let first = t.data("sessions", "last")["dhcpv6_pd"].clone();
+        assert_eq!(first["partial_binding"], true, "{name}: {first}");
+        for (what, (renew, rebind, expires), phase) in [("renew", RENEW, "renew_reply"), ("rebind", (-2000.0, -1.0, 120000.0), "rebind_reply"), ("reacquire", EXPIRED, "reply")] {
+            let lease = lease_timer(&mut t, renew, rebind, expires);
+            assert_eq!(lease["phase"], phase, "{name}, {what}: {lease}");
+            assert_eq!((&lease["prefix"], &lease["address"], &lease["partial_ias"]), (&first["prefix"], &first["address"], &first["partial_ias"]), "{name}, {what}");
+            assert!(js::number(&lease["expires_at_ms"]) > now() + 7_000_000.0, "{name}, {what}");
+        }
+        assert_eq!(pd_prefix(&t), first["prefix"], "{name}");
+        // The provider has prefixes again.
+        if name == "no prefix" {
+            t.w().o.dhcpv6_no_prefix.clear();
+            let lease = lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+            assert_eq!((&lease["prefix"], &lease["partial_ias"]), (&json!("2001:db8:1234::/56"), &json!([])));
+            assert_eq!(pd_prefix(&t), "2001:db8:1234::/56");
+        }
+    }
+}
+
+/// An answer without the prefix the line had does not take its place: it
+/// would be renewed without one for the rest of the session.
+#[test]
+fn a_prefix_the_line_had_is_asked_for_until_it_is_back() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("pap") });
+    t.run("traffic_probe", dhcpv6_payload(json!({})));
+    t.w().o.dhcpv6_no_prefix = vec![2, 7];
+    let lease = lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+    assert_eq!((&lease["phase"], &lease["prefix"]), (&json!("renew_retry"), &json!("2001:db8:1234::/56")), "what is leased stays leased");
+    for _ in 0..2 {
+        let lease = lease_timer(&mut t, EXPIRED.0, EXPIRED.1, EXPIRED.2);
+        assert_eq!((&lease["phase"], &lease["prefix"]), (&json!("reacquire_retry"), &json!("")));
+    }
+    t.w().o.dhcpv6_no_prefix.clear();
+    assert_eq!(lease_timer(&mut t, 0.0, 0.0, 0.0)["prefix"], "2001:db8:1234::/56");
+    // An address is not worth the prefix.
+    t.w().o.dhcpv6_no_address = true;
+    let lease = lease_timer(&mut t, EXPIRED.0, EXPIRED.1, EXPIRED.2);
+    assert_eq!((&lease["phase"], &lease["prefix"], &lease["address"]), (&json!("reply"), &json!("2001:db8:1234::/56"), &json!("")));
+}
+
+/// A provider renumbers a line: the old prefix comes with no lifetime left.
+#[test]
+fn a_withdrawn_prefix_is_given_up_at_once() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("pap") });
+    t.run("traffic_probe", dhcpv6_payload(json!({})));
+    t.w().o.dhcpv6_prefix_withdrawn = true;
+    t.w().o.dhcpv6_new_prefix = true;
+    let lease = lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+    assert_eq!((&lease["phase"], &lease["prefix"], js::array(&lease["prefixes"]).len()), (&json!("renew_reply"), &json!("2001:db8:5678::/56"), 1));
+    assert_eq!(lease["valid_seconds"], 7200, "the old prefix does not count");
+    assert_eq!(pd_prefix(&t), "2001:db8:5678::/56");
+
+    // Or there is no other one yet: the address, renewed by the same answer,
+    // stays, and a prefix is asked for again soon.
+    let address = t.data("wan_links", "default")["ipv6"].clone();
+    assert_ne!(address, "");
+    t.w().o.dhcpv6_new_prefix = false;
+    let lease = lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+    assert_eq!((&lease["phase"], &lease["prefix"], &lease["address"]), (&json!("renew_reply"), &json!(""), &json!("2001:db8:abcd::10")), "{lease}");
+    assert_eq!((pd_prefix(&t), t.data("wan_links", "default")["ipv6"].clone()), (json!(""), address));
+    assert!(t.h.fake.timer("dhcpv6_lease").unwrap()["delay_ms"].as_f64().unwrap() <= 10_000.0);
+    t.w().o.dhcpv6_prefix_withdrawn = false;
+    assert_eq!(lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2)["phase"], "renew_reply");
+    assert_eq!(pd_prefix(&t), "2001:db8:1234::/56");
+
+    // With nothing left of the lease a new one is asked for.
+    t.w().o.dhcpv6_prefix_withdrawn = true;
+    t.w().o.dhcpv6_address_withdrawn = true;
+    let lease = lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+    assert_eq!((&lease["phase"], &lease["prefix"], &lease["address"]), (&json!("reacquire_retry"), &json!(""), &json!("")), "{lease}");
+    assert_eq!(pd_prefix(&t), "");
+    assert!(t.h.fake.timer("dhcpv6_lease").unwrap()["delay_ms"].as_f64().unwrap() <= 5000.0);
+    t.w().o.dhcpv6_prefix_withdrawn = false;
+    t.w().o.dhcpv6_address_withdrawn = false;
+    assert_eq!(lease_timer(&mut t, 0.0, 0.0, 0.0)["phase"], "reply");
+    assert_eq!(pd_prefix(&t), "2001:db8:1234::/56");
+
+    // Without its address a line keeps the prefix.
+    t.w().o.dhcpv6_address_withdrawn = true;
+    let lease = lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+    assert_eq!((&lease["phase"], &lease["prefix"], &lease["address"]), (&json!("renew_reply"), &json!("2001:db8:1234::/56"), &json!("")));
+}
+
+/// However long it takes the provider to have another prefix, and whether it
+/// names the old one again, has none or says nothing of it in between.
+#[test]
+fn a_prefix_that_was_taken_back_is_asked_for_until_there_is_another() {
+    type Change = fn(&mut Opts);
+    let answers: [(&str, Change); 2] = [
+        ("the old one, taken back", |_| {}),
+        ("none", |o| {
+            o.dhcpv6_prefix_withdrawn = false;
+            o.dhcpv6_no_prefix = vec![2, 7];
+        }),
+    ];
+    for (name, answer) in answers {
+        // The address by itself would be renewed much later, or never.
+        for lifetime in [7200, u32::MAX as u64] {
+            let what = format!("{name}, {lifetime}");
+            let mut t = T::new(Opts { echo_replies: true, dhcpv6_address_lifetime: Some(lifetime), ..auth("pap") });
+            t.run("traffic_probe", dhcpv6_payload(json!({})));
+            t.w().o.dhcpv6_prefix_withdrawn = true;
+            lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+            let delay = |t: &T| t.h.fake.timer("dhcpv6_lease").unwrap()["delay_ms"].as_f64().unwrap();
+            let mut last = delay(&t);
+            assert!((1900.0..=2000.0).contains(&last), "{what}: {last}");
+            answer(&mut t.w().o);
+            for round in 0..9 {
+                let mut session = t.data("sessions", "last");
+                session["dhcpv6_pd"]["renew_at_ms"] = at(-1.0);
+                t.set("sessions", "last", session);
+                t.refire("dhcpv6_lease");
+                let lease = t.data("sessions", "last")["dhcpv6_pd"].clone();
+                assert_eq!((&lease["phase"], &lease["address"], &lease["prefix"]), (&json!("renew_reply"), &json!("2001:db8:abcd::10"), &json!("")), "{what}, {round}");
+                let next = delay(&t);
+                assert!(next <= 300_000.0 && (next > last * 1.8 || next > 250_000.0), "{what}, {round}: {last} then {next}");
+                last = next;
+            }
+            // Nobody answers for a while; that changes nothing.
+            t.w().o.dhcpv6_timeout_types = vec![5];
+            lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+            t.w().o.dhcpv6_timeout_types.clear();
+            t.w().o.dhcpv6_prefix_withdrawn = false;
+            t.w().o.dhcpv6_no_prefix.clear();
+            let lease = lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+            assert_eq!(pd_prefix(&t), "2001:db8:1234::/56", "{what}");
+            assert_eq!(lease["prefix_attempts"], Value::Null, "{what}");
+            assert!(delay(&t) > 1_700_000.0, "{what}: the usual renewal");
+        }
+    }
+}
+
+/// A server that makes no new binding in a renewal says so, and is asked for
+/// one with a Request: after it took the prefix back, and for a line that
+/// never had one.
+#[test]
+fn a_prefix_the_server_has_no_binding_for_is_requested() {
+    for never_had_one in [false, true] {
+        let mut o = Opts { echo_replies: true, dhcpv6_binds_on_request: true, ..auth("pap") };
+        if never_had_one {
+            o.dhcpv6_no_prefix = vec![2, 7];
+        }
+        let mut t = T::new(o);
+        t.run("traffic_probe", dhcpv6_payload(json!({})));
+        if !never_had_one {
+            t.w().o.dhcpv6_prefix_withdrawn = true;
+            lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+            t.w().o.dhcpv6_prefix_withdrawn = false;
+        }
+        t.w().o.dhcpv6_no_prefix.clear();
+        let lease = lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+        assert_eq!((&lease["address"], &lease["prefix"]), (&json!("2001:db8:abcd::10"), &json!("")), "{never_had_one}");
+        let delay = t.h.fake.timer("dhcpv6_lease").unwrap()["delay_ms"].as_f64().unwrap();
+        assert!(delay <= 4000.0, "{never_had_one}: {delay}");
+        let lease = lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+        assert_eq!((&lease["address"], pd_prefix(&t)), (&json!("2001:db8:abcd::10"), json!("2001:db8:1234::/56")), "{never_had_one}");
+        let sent: Vec<u64> = t.w().dhcpv6.iter().map(|dhcp| dhcp.message_type).collect();
+        assert_eq!(sent[sent.len() - 2..], [5, 3], "{never_had_one}");
+        // What is bound is renewed.
+        lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+        assert_eq!(t.w().dhcpv6.last().unwrap().message_type, 5, "{never_had_one}");
+        assert_eq!(pd_prefix(&t), "2001:db8:1234::/56", "{never_had_one}");
+    }
+}
+
+/// The time to ask for the prefix again may pass while nothing runs, and
+/// that is the only deadline of an address that never ends.
+#[test]
+fn a_renewal_that_was_due_during_a_restart_is_made_up_for() {
+    let mut t = T::new(Opts { echo_replies: true, dhcpv6_address_lifetime: Some(u32::MAX as u64), ..auth("pap") });
+    t.run("traffic_probe", dhcpv6_payload(json!({})));
+    t.w().o.dhcpv6_prefix_withdrawn = true;
+    lease_timer(&mut t, RENEW.0, RENEW.1, RENEW.2);
+    t.w().o.dhcpv6_prefix_withdrawn = false;
+    let mut session = t.data("sessions", "last");
+    assert_eq!((&session["dhcpv6_pd"]["rebind_at_ms"], &session["dhcpv6_pd"]["expires_at_ms"]), (&json!(0), &json!(0)));
+    session["dhcpv6_pd"]["renew_at_ms"] = at(-5000.0);
+    t.set("sessions", "last", session);
+    t.h.fake.clear_timers();
+    t.reconcile();
+    assert!(t.has_timer("dhcpv6_lease"), "the renewal is due");
+    t.refire("dhcpv6_lease");
+    assert_eq!(pd_prefix(&t), "2001:db8:1234::/56");
+}
+
+/// A lease without a deadline that is not for ever, as an older version
+/// stored one, is not kept for ever either.
+#[test]
+fn a_lease_without_a_deadline_is_renewed() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("pap") });
+    t.run("traffic_probe", dhcpv6_payload(json!({})));
+    let mut session = edit_lease(&t, 0.0, 0.0, 0.0);
+    for (key, value) in [("renew_at_ms", json!(0)), ("rebind_at_ms", json!(0)), ("expires_at_ms", json!(0)), ("ia_states", json!([{"type": "ia_pd", "valid_lifetime": 0}]))] {
+        session["dhcpv6_pd"][key] = value;
+    }
+    t.set("sessions", "last", session.clone());
+    t.h.fake.clear_timers();
+    t.reconcile();
+    assert!(t.has_timer("dhcpv6_lease"));
+    t.refire("dhcpv6_lease");
+    assert_eq!(t.data("sessions", "last")["dhcpv6_pd"]["phase"], "renew_reply");
+    session["dhcpv6_pd"]["ia_states"][0]["valid_lifetime"] = json!(4294967295u32);
+    t.set("sessions", "last", session);
+    t.h.fake.clear_timers();
+    t.reconcile();
+    assert!(!t.has_timer("dhcpv6_lease"), "one that never ends needs no renewal");
+
+    // Nobody knows of it: it is not used any longer, and one is asked for.
+    for (name, refuse) in [("no answer", Opts { dhcpv6_timeout_types: vec![5], dhcpv6_no_address: true, ..auth("pap") }), ("no such binding", Opts { dhcpv6_no_prefix: vec![7], dhcpv6_no_address: true, ..auth("pap") })] {
+        let mut t = T::new(Opts { echo_replies: true, ..auth("pap") });
+        t.run("traffic_probe", dhcpv6_payload(json!({})));
+        let mut session = edit_lease(&t, 0.0, 0.0, 0.0);
+        // Only the prefix was asked for in the end.
+        let prefix_only = [("address", json!("")), ("addresses", json!([])), ("ia_na_hex", json!(""))];
+        let no_deadline = [("renew_at_ms", json!(0)), ("rebind_at_ms", json!(0)), ("expires_at_ms", json!(0)), ("ia_states", json!([{"type": "ia_pd", "valid_lifetime": 0}]))];
+        for (key, value) in prefix_only.into_iter().chain(no_deadline) {
+            session["dhcpv6_pd"][key] = value;
+        }
+        t.set("sessions", "last", session);
+        t.h.fake.clear_timers();
+        t.reconcile();
+        let before = t.w().o.clone();
+        t.w().o = Opts { echo_replies: true, ..refuse };
+        t.refire("dhcpv6_lease");
+        assert_eq!((t.data("sessions", "last")["dhcpv6_pd"]["phase"].clone(), pd_prefix(&t)), (json!("reacquire_retry"), json!("")), "{name}");
+        t.w().o = before;
+        assert_eq!(lease_timer(&mut t, 0.0, 0.0, 0.0)["phase"], "reply", "{name}");
+        assert_eq!(pd_prefix(&t), "2001:db8:1234::/56", "{name}");
+    }
+}
+
+/// Only a Reply makes an offered prefix ours.
+#[test]
+fn a_prefix_that_was_only_offered_is_not_used() {
+    for (name, opts) in [
+        ("the Reply is lost", Opts { dhcpv6_timeout_types: vec![3], ..auth("pap") }),
+        ("the Reply refuses the prefix", Opts { dhcpv6_no_prefix: vec![7], dhcpv6_no_address: true, ..auth("pap") }),
+    ] {
+        let mut t = T::new(Opts { echo_replies: true, ..opts });
+        t.run("traffic_probe", dhcpv6_payload(json!({})));
+        let lease = t.data("sessions", "last")["dhcpv6_pd"].clone();
+        assert_eq!((&lease["prefix"], &lease["address"]), (&json!(""), &json!("")), "{name}: {lease}");
+        assert_eq!(lease["advertise_prefixes"][0]["prefix"], "2001:db8:1234::/56", "{name}");
+        assert_eq!(pd_prefix(&t), "", "{name}");
+        // It is asked for again, also when the same happens again.
+        t.refire("dhcpv6_lease");
+        assert_eq!(pd_prefix(&t), "", "{name}");
+        assert!(t.has_timer("dhcpv6_lease"), "{name}");
+        t.w().o.dhcpv6_timeout_types.clear();
+        t.w().o.dhcpv6_no_prefix.clear();
+        let mut session = t.data("sessions", "last");
+        session["dhcpv6_pd"]["next_retry_at_ms"] = json!(0);
+        t.set("sessions", "last", session);
+        t.refire("dhcpv6_lease");
+        assert_eq!(pd_prefix(&t), "2001:db8:1234::/56", "{name}");
+    }
+}
+
 #[test]
 fn dhcpv6_reconcile_restores_the_lease_timer_without_keepalive() {
     let mut t = T::new(Opts { echo_replies: true, ..auth("pap") });
@@ -1481,7 +1969,10 @@ fn auto_auth_negotiates_pap() {
     assert_eq!(session["auth_method"], "pap");
     assert_eq!(session["auth_ok"], true);
     assert_eq!(session["lcp_ready"], true);
-    assert_eq!(t.data("profiles", "default")["auth"], "auto");
+    let profile = t.data("profiles", "default");
+    assert_eq!(profile["auth"], "auto");
+    // The page learns that a password is kept, not which.
+    assert_eq!((&profile["password_stored"], profile.get("password")), (&json!(true), None), "{profile}");
 }
 
 #[test]
@@ -1499,7 +1990,7 @@ fn auto_auth_negotiates_chap() {
 fn explicit_auth_mismatch_fails_closed() {
     let mut t = T::new(auth("chap"));
     let err = t.fails("dial", plain_dial(json!({"username": "user", "password": "pass", "auth": "pap"})));
-    assert!(err.contains("peer requires chap authentication but profile auth is pap"), "{err}");
+    assert!(err.contains("peer requires CHAP authentication but profile auth is pap"), "{err}");
 }
 
 #[test]
@@ -1563,6 +2054,58 @@ fn lost_peer_lcp_request_waits_for_the_resend() {
     // timeout_ms windows with gaps between them.
     let longest = t.w().l2_recvs.iter().map(|req| js::number(&req["timeout_ms"])).fold(0.0, f64::max);
     assert!(longest > 500.0, "longest session receive = {longest} ms");
+}
+
+// After authentication the AC sends on its own as well: its requests of
+// every network protocol and its LCP echoes. When some of it comes before the
+// answer to the client's IPCP request, the client serves it and goes on
+// waiting; it once took the first such frame for the answer and left the
+// session without an address.
+#[test]
+fn frames_before_the_ipcp_answer_do_not_end_the_negotiation() {
+    let mut t = T::new(Opts { frames_before_ipcp_answer: true, ..auth("none") });
+    t.run("traffic_probe", ipv4_dial(json!({})));
+    let session = t.data("sessions", "last");
+    assert_eq!(session["ipcp"]["up"], true, "{session}");
+    assert!(t.sent_control(PPP_LCP, 10, PEER_ECHO_ID), "the echo is answered meanwhile");
+    assert_eq!(t.w().client_ipcp_requests.len(), 1, "the answer came: no resend");
+}
+
+// The answer is lost behind such a frame: the request goes again, the same
+// one, and the rejected DNS options still lead to a second request.
+#[test]
+fn a_lost_ipcp_answer_is_asked_for_again() {
+    for frames_before_ipcp_answer in [true, false] {
+        let mut t = T::new(Opts { frames_before_ipcp_answer, lost_ipcp_answer: true, ipcp_reject_dns: true, ..auth("none") });
+        t.run("traffic_probe", ipv4_dial(json!({})));
+        let session = t.data("sessions", "last");
+        assert_eq!(session["ipcp"]["up"], true, "{session}");
+        let requests = t.w().client_ipcp_requests.clone();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert_eq!(requests[0], requests[1], "a resend keeps its identifier");
+    }
+}
+
+// An AC without IPCP ends the negotiation after a few requests.
+#[test]
+fn a_silent_ipcp_peer_bounds_the_requests() {
+    let mut t = T::new(Opts { silent_ipcp: true, ..auth("none") });
+    t.run("traffic_probe", ipv4_dial(json!({})));
+    assert_eq!(t.data("sessions", "last")["ipcp"]["phase"], "timeout");
+    let w = t.w();
+    assert_eq!(w.client_ipcp_requests.len(), 3);
+    assert_eq!(w.client_ipcp_requests[0], w.client_ipcp_requests[2]);
+}
+
+// An AC without IPv6CP rejects the protocol: one request, no wait for more.
+#[test]
+fn a_rejected_ipv6cp_ends_at_once() {
+    let mut t = T::new(Opts { ipv6cp_protocol_reject: true, ..auth("none") });
+    t.run("traffic_probe", ipv4_dial(json!({"negotiate_ipv6": true})));
+    let session = t.data("sessions", "last");
+    assert_eq!(session["ipcp"]["up"], true, "{session}");
+    assert_eq!(session["ipv6cp"]["phase"], "protocol_reject", "{session}");
+    assert_eq!(t.w().client_ipv6cp_requests, 1);
 }
 
 // The AC's answer to the first LCP request is lost: the client sends the
@@ -1816,6 +2359,14 @@ fn disabled_auto_redial_honors_the_failure_grace() {
     assert!(t.has_timer("lcp_echo"), "disabled redial must keep probing during grace");
     assert_eq!(t.data("wan_links", "default")["state"], "up");
     assert!(!t.tunnel_puts().contains(&zero()), "one timeout must not clear the tunnel when auto redial is disabled");
+
+    // After it the session is down on record too, for a dial to start a new one.
+    t.timer("lcp_echo", echo_payload(json!({"keepalive_failure_threshold": 1, "keepalive_failure_grace_ms": 0, "auto_redial": false,
+        "redial_clear_tunnel": true})));
+    assert!(!t.has_timer("lcp_echo"));
+    let session = t.data("sessions", "last");
+    assert_eq!((session["phase"].clone(), session["lcp_ready"].clone(), session["tunnel_installed"].clone()), (json!("keepalive_confirm_timeout"), json!(false), json!(false)));
+    assert_eq!(session["session_id"], json!(SESSION_ID));
 }
 
 #[test]
@@ -2198,6 +2749,302 @@ fn auto_redial_does_not_mask_an_auth_failure() {
     assert_eq!(last["phase"], "redial_wait");
 }
 
+/// Dials with automatic redial, and loses the session: the redial timer has
+/// it, at this attempt, and the provider answers nothing.
+fn waiting_for_redial(attempt: u32) -> T {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("none") });
+    t.run("dial", redialing_dial(json!({})));
+    lose_session(&mut t, attempt);
+    t
+}
+
+fn lose_session(t: &mut T, attempt: u32) {
+    {
+        let mut w = t.w();
+        w.o.echo_replies = false;
+        w.o.pads_timeout = true;
+    }
+    let echo = t.timer_payload("lcp_echo");
+    t.timer("lcp_echo", echo);
+    for _ in 1..attempt {
+        t.refire("redial_retry");
+    }
+    let last = t.data("sessions", "last");
+    assert_eq!(last["phase"], "redial_wait");
+    assert_eq!(last["redial_next_attempt"], attempt);
+}
+
+fn redialing_dial(extra: Value) -> Value {
+    plain_dial(js::merge(
+        &json!({"auth": "none", "request_pd": false, "install_tunnel": true, "local_interface": "veerlocal0", "pipeline_interface": PIPELINE,
+            "post_session_control_ms": 0, "keepalive_interval_ms": 1000, "keepalive_failure_threshold": 1, "keepalive_failure_grace_ms": 0,
+            "keepalive_confirm_timeout_ms": 100, "auto_redial": true, "redial_clear_tunnel": true, "redial_retry_initial_ms": 250,
+            "redial_retry_max_ms": 60000}),
+        &extra,
+    ))
+}
+
+#[test]
+fn a_dial_that_fails_leaves_the_redial_that_waits_as_it_was() {
+    let secret = |t: &T| t.w().secrets.get("pppoe-password-default").cloned();
+    for (action, change, error) in [
+        ("dial", json!({"service": "isp"}), "PADS timeout"),
+        // What is asked of the dial is not asked of what waits.
+        ("dial", json!({"auto_redial": false}), "PADS timeout"),
+        ("dial", json!({"auto_redial": false, "redial_on_failure": true}), "PADS timeout"),
+        ("dial", json!({"interface": "eth9"}), "link not found: eth9"),
+        ("dial", json!({"mac_mode": "other"}), "mac_mode must be"),
+        ("traffic_probe", json!({"service": "isp"}), "PADS timeout"),
+        ("traffic_probe", json!({"auto_redial": false}), "PADS timeout"),
+        ("traffic_probe", json!({"interface": "eth9"}), "link not found: eth9"),
+    ] {
+        let what = format!("{action} {change}");
+        let mut t = T::new(Opts { echo_replies: true, ..auth("pap") });
+        t.run("dial", redialing_dial(json!({"auth": "pap", "username": "user-old", "password": "right"})));
+        lose_session(&mut t, 3);
+        t.w().missing_link = "eth9".to_string();
+        let (last, keepalive, profile) = (t.data("sessions", "last"), t.data("sessions", "keepalive"), t.data("profiles", "default"));
+        let told = t.fails(action, redialing_dial(js::merge(&json!({"auth": "pap", "username": "user-new", "password": "wrong"}), &change)));
+        assert!(told.contains(error), "{what}: {told}");
+
+        let still = |value: &Value| {
+            let mut value = value.clone();
+            for field in ["updated_at", "redial_updated_at"] {
+                value.as_object_mut().unwrap().remove(field);
+            }
+            value
+        };
+        assert_eq!(still(&t.data("sessions", "last")), still(&last), "{what}");
+        assert_eq!(still(&t.data("sessions", "keepalive")), still(&keepalive), "{what}");
+        assert_eq!(t.data("profiles", "default"), profile, "{what}");
+        assert_eq!(secret(&t), Some(json!("right")), "{what}");
+        assert_eq!(t.data("wan_links", "default")["usable"], false, "{what}");
+        let next = t.timer_payload("redial_retry");
+        assert_eq!((&next["username"], &next["redial_attempt"], &next["interface"]), (&json!("user-old"), &json!(3), &json!("eth0")), "{what}");
+
+        t.w().o.pads_timeout = false;
+        t.refire("redial_retry");
+        let last = t.data("sessions", "last");
+        assert_eq!((&last["lcp_ready"], &last["username"], &last["interface"]), (&json!(true), &json!("user-old"), &json!("eth0")), "{what}");
+        assert!(!t.has_timer("redial_retry"), "{what}");
+    }
+
+    // A random MAC address is picked once, whatever the other dial had.
+    for change in [json!({"mac_mode": "interface"}), json!({"mac_mode": "manual", "mac_address": "02:00:00:00:00:99"}), json!({"mac_mode": "interface", "interface": "eth1"})] {
+        let mut t = T::new(Opts { echo_replies: true, ..auth("none") });
+        t.run("dial", redialing_dial(json!({"mac_mode": "random"})));
+        let mac = t.data("l2_identities", "default")["mac_address"].clone();
+        lose_session(&mut t, 1);
+        t.fails("dial", redialing_dial(change.clone()));
+        let identity = t.data("l2_identities", "default");
+        assert_eq!((&identity["mac_address"], &identity["mac_mode"], &identity["interface"]), (&mac, &json!("random"), &json!("eth0")), "{change}");
+        assert_eq!(t.timer_payload("redial_retry")["mac_address"], mac, "{change}");
+        assert_eq!(identity["promisc_enabled_by_plugin"], true, "{change}");
+    }
+}
+
+#[test]
+fn a_dial_that_succeeds_while_the_redial_waits_ends_the_redial() {
+    let mut t = waiting_for_redial(2);
+    t.w().o.pads_timeout = false;
+    t.run("dial", redialing_dial(json!({})));
+    assert_eq!(t.data("sessions", "last")["lcp_ready"], true);
+    assert!(!t.has_timer("redial_retry"));
+}
+
+#[test]
+fn a_stopped_redial_leaves_nothing_that_says_it_goes_on() {
+    let mut t = waiting_for_redial(2);
+    t.run("disconnect", json!({"profile_key": "default", "send_padt": true, "redial_only": true}));
+    assert_eq!(t.data("sessions", "last")["phase"], "disconnected");
+    assert!(!t.has("sessions", "keepalive"));
+    assert!(!t.has_timer("redial_retry"));
+
+    // Nor does a dial that puts an end to the wait.
+    let mut t = waiting_for_redial(2);
+    t.w().o.pads_timeout = false;
+    t.run("dial", redialing_dial(json!({"keepalive_interval_ms": 0})));
+    assert_eq!(t.data("sessions", "last")["lcp_ready"], true);
+    assert!(!t.has("sessions", "keepalive"));
+}
+
+#[test]
+fn stopping_a_redial_does_not_cut_off_what_it_has_just_brought_up() {
+    let mut t = waiting_for_redial(2);
+    t.w().o.pads_timeout = false;
+    t.refire("redial_retry");
+    let session = t.data("sessions", "last");
+    assert_eq!(session["lcp_ready"], true);
+    let padts = t.padts_sent();
+    t.run("disconnect", json!({"profile_key": "default", "send_padt": true, "redial_only": true}));
+    assert_eq!(t.data("sessions", "last"), session);
+    assert_eq!(t.padts_sent(), padts);
+    t.run("disconnect", json!({"profile_key": "default", "send_padt": true}));
+    assert_eq!(t.data("sessions", "last")["phase"], "disconnected");
+}
+
+#[test]
+fn a_redial_that_waits_for_another_interface_can_be_stopped() {
+    let mut t = waiting_for_redial(2);
+    t.w().missing_link = "eth9".to_string();
+    // Told to go on with it all the same: the MAC is still set up on eth0.
+    t.run("dial", redialing_dial(json!({"interface": "eth9", "redial_on_failure": true})));
+    assert_eq!(t.data("sessions", "last")["interface"], "eth9");
+    assert_eq!(t.data("l2_identities", "default")["interface"], "eth0");
+    t.run("disconnect", json!({"profile_key": "default", "send_padt": true, "redial_only": true}));
+    assert_eq!(t.data("sessions", "last")["phase"], "disconnected");
+    assert!(!t.has("l2_identities", "default"));
+    assert!(!t.has_timer("redial_retry"));
+}
+
+#[test]
+fn a_failed_dial_of_another_profile_does_not_end_the_redial() {
+    for (action, refused) in [("dial", true), ("dial", false), ("traffic_probe", true), ("traffic_probe", false)] {
+        let mut t = waiting_for_redial(3);
+        if refused {
+            let mut w = t.w();
+            w.o.pads_timeout = false;
+            w.o.auth = "pap-reject";
+        }
+        t.fails(action, redialing_dial(json!({"profile_key": "backup", "auth": "pap", "username": "user", "password": "wrong"})));
+        let last = t.data("sessions", "last");
+        assert_eq!(last["profile_key"], "default", "{action} {refused}");
+        assert_eq!(last["phase"], "redial_wait", "{action} {refused}");
+        let next = t.timer_payload("redial_retry");
+        assert_eq!(next["profile_key"], "default", "{action} {refused}");
+        assert_eq!(next["redial_attempt"], 3, "{action} {refused}");
+        t.reconcile();
+        assert!(t.has_timer("redial_retry"), "{action} {refused}");
+    }
+}
+
+/// The redial may bring a session up while the caller, who wants another one,
+/// still takes it for lost.
+#[test]
+fn a_dial_that_replaces_the_session_does_not_take_the_one_that_is_up() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("none") });
+    t.run("dial", redialing_dial(json!({})));
+    let session = t.data("sessions", "last");
+    t.run("dial", redialing_dial(json!({"service": "isp"})));
+    assert_eq!(t.data("sessions", "last"), session, "without a word about it the session stays");
+    assert_eq!(padts_of(&t), []);
+    let held = |t: &T| (t.data("l2_identities", "default"), t.data("profiles", "default"), t.w().secrets.clone());
+    let before = held(&t);
+    t.run("dial", redialing_dial(json!({"interface": "eth1", "mac_mode": "random", "username": "user-new", "password": "new"})));
+    assert_eq!(held(&t), before, "nor does the dial change what it goes on with");
+    t.run("dial", redialing_dial(json!({"service": "isp", "replace": true})));
+    let last = t.data("sessions", "last");
+    assert_eq!((&last["service"], &last["lcp_ready"]), (&json!("isp"), &json!(true)));
+    assert_eq!(padts_of(&t), [("eth0".to_string(), SESSION_ID)], "the old one is ended first");
+    assert!(!js::truthy(&t.data("profiles", "default")["replace"]), "it is asked of this dial only");
+}
+
+/// The redial may bring the session up just before a dial with other settings
+/// that the provider refuses.
+#[test]
+fn a_session_whose_replacement_fails_is_dialed_again() {
+    let up = |auto_redial: bool| {
+        let mut t = T::new(Opts { echo_replies: true, ..auth("pap") });
+        t.run("dial", redialing_dial(json!({"auth": "pap", "username": "user-old", "password": "right", "mac_mode": "random", "auto_redial": auto_redial})));
+        t
+    };
+    let new = |change: Value| redialing_dial(js::merge(&json!({"auth": "pap", "username": "user-new", "password": "wrong", "replace": true}), &change));
+    let secret = |t: &T| t.w().secrets.get("pppoe-password-default").cloned();
+
+    // One that cannot be made at all does not end it.
+    let mut t = up(true);
+    let (session, identity) = (t.data("sessions", "last"), t.data("l2_identities", "default"));
+    t.w().missing_link = "eth9".to_string();
+    for (change, error) in [(json!({"interface": "eth9"}), "link not found: eth9"), (json!({"mac_mode": "other"}), "mac_mode must be"), (json!({"auth": "other"}), "auth must be")] {
+        let told = t.fails("dial", new(change));
+        assert!(told.contains(error), "{told}");
+        assert_eq!((t.data("sessions", "last"), t.data("l2_identities", "default")), (session.clone(), identity.clone()), "{error}");
+        assert_eq!((secret(&t), padts_of(&t).len()), (Some(json!("right")), 0), "{error}");
+    }
+
+    t.w().o.auth = "pap-reject";
+    t.fails("dial", new(json!({"mac_mode": "interface"})));
+    let last = t.data("sessions", "last");
+    assert_eq!((&last["phase"], &last["desired_state"], &last["username"]), (&json!("redial_wait"), &json!("up"), &json!("user-old")));
+    assert_eq!((secret(&t), t.data("profiles", "default")["username"].clone()), (Some(json!("right")), json!("user-old")));
+    assert_eq!(t.data("l2_identities", "default")["mac_address"], identity["mac_address"]);
+    t.w().o.auth = "pap";
+    t.refire("redial_retry");
+    let last = t.data("sessions", "last");
+    assert_eq!((&last["lcp_ready"], &last["username"], &last["mac_address"]), (&json!(true), &json!("user-old"), &identity["mac_address"]));
+
+    // Without automatic redial nobody dials it again.
+    let mut t = up(false);
+    t.w().o.auth = "pap-reject";
+    t.fails("dial", new(json!({"auto_redial": false})));
+    assert!(!t.has_timer("redial_retry"));
+}
+
+#[test]
+fn a_redial_ends_with_the_plugin() {
+    // The record of a dial that failed has no session to hang up.
+    let mut t = T::new(Opts { pads_timeout: true, ..auth("none") });
+    t.run("dial", redialing_dial(json!({"redial_on_failure": true})));
+    assert!(!js::truthy(&t.data("sessions", "last")["session_id"]));
+    t.deactivate();
+    let last = t.data("sessions", "last");
+    assert_eq!(last["phase"], "disconnected");
+    assert_eq!(last["desired_state"], "down");
+    t.reconcile();
+    assert!(!t.has_timer("redial_retry"), "it does not dial by itself when it is enabled again");
+}
+
+#[test]
+fn a_first_dial_that_fails_is_not_dialed_again() {
+    let mut t = T::new(Opts { pads_timeout: true, ..auth("none") });
+    t.fails("dial", redialing_dial(json!({})));
+    assert!(!t.has_timer("redial_retry"));
+    assert_eq!(t.data("sessions", "last")["phase"], "timeout");
+}
+
+#[test]
+fn a_dial_for_a_session_that_is_wanted_goes_on_until_it_is_up() {
+    let mut t = T::new(Opts { pads_timeout: true, ..auth("none") });
+    // As after a disconnect: the record says that nobody wants the session.
+    t.set("sessions", "last", json!({"phase": "disconnected", "profile_key": "default", "desired_state": "down", "padt_sent": true,
+        "session_id": SESSION_ID, "ac_mac": AC_MAC, "lcp_ready": false}));
+    t.run("dial", redialing_dial(json!({"redial_on_failure": true})));
+    let last = t.data("sessions", "last");
+    assert_eq!(last["phase"], "redial_wait");
+    assert_eq!(last["desired_state"], "up");
+    assert!(!js::truthy(&last["padt_sent"]), "the record is of the new session");
+    assert_eq!(last["redial_next_attempt"], 1);
+    assert_eq!(t.data("sessions", "keepalive")["phase"], "redial_wait");
+    assert!(!js::truthy(&t.data("profiles", "default")["redial_on_failure"]), "it is asked of this dial only");
+    // A restart of the plugin keeps it.
+    t.reconcile();
+    t.w().o.pads_timeout = false;
+    t.refire("redial_retry");
+    assert_eq!(t.data("sessions", "last")["lcp_ready"], true);
+
+    // Without automatic redial it is a dial like any other.
+    let mut t = T::new(Opts { pads_timeout: true, ..auth("none") });
+    t.fails("dial", redialing_dial(json!({"redial_on_failure": true, "auto_redial": false})));
+    assert!(!t.has_timer("redial_retry"));
+}
+
+#[test]
+fn a_redial_that_waited_for_its_interface_survives_a_restart() {
+    let mut t = waiting_for_redial(2);
+    t.w().missing_link = "eth0".to_string();
+    t.refire("redial_retry");
+    assert_eq!(t.data("sessions", "last")["phase"], "redial_wait");
+    assert!(js::text(&t.data("sessions", "last")["redial_error"]).contains("link not found: eth0"));
+    t.reconcile();
+    assert!(t.has_timer("redial_retry"), "the interface may come back");
+    let mut w = t.w();
+    w.missing_link.clear();
+    w.o.pads_timeout = false;
+    drop(w);
+    t.refire("redial_retry");
+    assert_eq!(t.data("sessions", "last")["lcp_ready"], true);
+}
+
 #[test]
 fn redial_discovery_failure_retries_without_the_old_keepalive() {
     let mut t = T::new(Opts { pads_timeout: true, ..auth("none") });
@@ -2255,6 +3102,278 @@ fn disconnect_clears_tunnel_and_wan_state() {
     assert_eq!(wan["data"]["phase"], "disconnected");
     assert!(t.tunnel_puts().contains(&zero()), "disconnect should clear tunnel config");
     assert!(!t.has_timer("tunnel_repair"), "disconnect should clear tunnel repair timer");
+}
+
+/// A session on eth0 with a random MAC, whose interface is gone since.
+fn session_on_a_missing_interface() -> T {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("none") });
+    t.run("dial", redialing_dial(json!({"mac_mode": "random"})));
+    assert!(t.net_call("setPromiscuous:eth0:true"));
+    t.w().missing_link = "eth0".to_string();
+    t
+}
+
+#[test]
+fn a_session_whose_interface_is_gone_can_be_disconnected() {
+    let mut t = session_on_a_missing_interface();
+    t.run("disconnect", json!({"profile_key": "default", "send_padt": true}));
+    let last = t.data("sessions", "last");
+    assert_eq!(last["phase"], "disconnected");
+    assert_eq!(last["desired_state"], "down");
+    assert!(js::text(&last["padt_error"]).contains("link not found: eth0"));
+    assert!(!t.has("l2_identities", "default"));
+    assert!(!t.has("tunnel_configs", "active"));
+    assert!(!t.has_timer("lcp_echo") && !t.has_timer("redial_retry"));
+    assert_eq!(t.data("wan_links", "default")["usable"], false);
+}
+
+#[test]
+fn a_session_whose_interface_is_gone_can_move_to_another_one() {
+    let mut t = session_on_a_missing_interface();
+    t.run("disconnect", json!({"profile_key": "default", "interface": "eth0", "send_padt": true}));
+    t.run("dial", redialing_dial(json!({"interface": "eth1", "mac_mode": "random"})));
+    assert_eq!(t.data("l2_identities", "default")["interface"], "eth1");
+    assert_eq!(t.data("sessions", "last")["lcp_ready"], true);
+
+    // Without a disconnect before it, as from the redial.
+    let mut t = session_on_a_missing_interface();
+    t.w().o.echo_replies = false;
+    let echo = t.timer_payload("lcp_echo");
+    t.timer("lcp_echo", echo);
+    t.run("dial", redialing_dial(json!({"interface": "eth1", "mac_mode": "random"})));
+    assert_eq!(t.data("l2_identities", "default")["interface"], "eth1");
+    assert_eq!(t.data("sessions", "last")["interface"], "eth1");
+}
+
+/// The PADTs the client sent, by interface and session.
+fn padts_of(t: &T) -> Vec<(String, u64)> {
+    let w = t.w();
+    let padts = w.l2_sends.iter().chain(&w.l2_exchanges).map(|req| (js::text(&req["interface"]), js::text(&req["payload"])));
+    padts.filter(|(_, payload)| discovery_code(payload) == CODE_PADT).map(|(interface, payload)| (interface, u64::from_str_radix(&payload[4..8], 16).unwrap())).collect()
+}
+
+/// The provider did not hear of its end, and an account may have one session.
+#[test]
+fn a_session_the_provider_still_keeps_is_ended_before_the_next_login() {
+    const NEW: (&str, u64) = ("02:00:00:00:00:a2", 0x0021);
+    // The interface is gone, and came back under another name.
+    for hung_up in [false, true] {
+        let mut t = session_on_a_missing_interface();
+        if hung_up {
+            t.run("disconnect", json!({"profile_key": "default", "send_padt": true}));
+        } else {
+            t.w().o.echo_replies = false;
+            let echo = t.timer_payload("lcp_echo");
+            t.timer("lcp_echo", echo);
+        }
+        assert_eq!(padts_of(&t), [], "nothing can be sent there");
+        let mut last = t.data("sessions", "last");
+        last["local_mac"] = json!("02:00:00:00:00:77");
+        t.set("sessions", "last", last);
+        t.w().peer = Some(NEW);
+        t.run("dial", redialing_dial(json!({"interface": "eth1", "mac_mode": "random"})));
+        assert_eq!(padts_of(&t), [("eth1".to_string(), SESSION_ID)], "hung up: {hung_up}");
+        {
+            let w = t.w();
+            let padt = w.l2_sends.iter().find(|req| discovery_code(&js::text(&req["payload"])) == CODE_PADT).unwrap();
+            assert_eq!(padt["src_mac"], "02:00:00:00:00:77", "of the session, not of the interface it is sent on");
+        }
+        let last = t.data("sessions", "last");
+        assert_eq!((&last["session_id"], &last["lcp_ready"]), (&json!(NEW.1), &json!(true)));
+        // Once is enough.
+        t.run("disconnect", json!({"profile_key": "default", "send_padt": true}));
+        t.w().peer = None;
+        t.run("dial", redialing_dial(json!({"interface": "eth1", "mac_mode": "random"})));
+        assert_eq!(padts_of(&t).len(), 2, "that one was told");
+    }
+
+    // The line was down when the session was given up.
+    let mut t = waiting_for_redial(1);
+    assert_eq!(padts_of(&t), [("eth0".to_string(), SESSION_ID)], "which may have come to nobody");
+    t.w().o.pads_timeout = false;
+    t.w().peer = Some(NEW);
+    t.refire("redial_retry");
+    assert_eq!(padts_of(&t), [("eth0".to_string(), SESSION_ID), ("eth0".to_string(), SESSION_ID)]);
+    assert_eq!(t.data("sessions", "last")["session_id"], NEW.1);
+
+    // Dials in between that find nobody do not make it forgotten, and neither
+    // does a disconnect that nobody hears.
+    for between in ["dial", "redial_on_failure", "discover", "disconnect"] {
+        let mut t = T::new(Opts { echo_replies: true, ..auth("none") });
+        let manual = between == "dial" || between == "discover";
+        t.run("dial", redialing_dial(json!({"auto_redial": !manual})));
+        {
+            let mut w = t.w();
+            w.o.echo_replies = false;
+            w.o.pado_timeout = true;
+        }
+        let echo = t.timer_payload("lcp_echo");
+        t.timer("lcp_echo", echo);
+        assert_eq!(t.data("sessions", "last")["lcp_ready"], false, "{between}");
+        for _ in 0..2 {
+            match between {
+                "dial" => drop(t.fails("dial", redialing_dial(json!({"auto_redial": false})))),
+                "discover" => drop(t.run("discover", redialing_dial(json!({"auto_redial": false})))),
+                "disconnect" => drop(t.run("disconnect", json!({"profile_key": "default", "redial_only": true}))),
+                _ => drop(t.run("dial", redialing_dial(json!({"redial_on_failure": true})))),
+            }
+        }
+        let before = padts_of(&t).len();
+        t.w().o.pado_timeout = false;
+        t.w().peer = Some(NEW);
+        t.run("dial", redialing_dial(json!({})));
+        let padts = padts_of(&t);
+        assert_eq!(padts[before..], [("eth0".to_string(), SESSION_ID)], "{between}");
+        let last = t.data("sessions", "last");
+        assert_eq!((&last["session_id"], &last["left_open"]), (&json!(NEW.1), &Value::Null), "{between}");
+    }
+
+    // Nor does a dial that replaces it, and fails too.
+    let mut t = session_on_a_missing_interface();
+    t.w().o.pado_timeout = true;
+    t.fails("dial", redialing_dial(json!({"interface": "eth1", "replace": true})));
+    assert_eq!((t.data("sessions", "last")["phase"].clone(), padts_of(&t)), (json!("redial_wait"), vec![]));
+    {
+        let mut w = t.w();
+        w.missing_link = String::new();
+        w.o.pado_timeout = false;
+        w.peer = Some(NEW);
+    }
+    t.refire("redial_retry");
+    assert_eq!(padts_of(&t), [("eth0".to_string(), SESSION_ID)]);
+    assert_eq!(t.data("sessions", "last")["session_id"], NEW.1);
+
+    // Not one of another profile, and not one that the provider ended.
+    let mut t = waiting_for_redial(1);
+    t.w().o.pads_timeout = false;
+    let before = padts_of(&t).len();
+    t.run("dial", redialing_dial(json!({"profile_key": "backup"})));
+    assert_eq!(padts_of(&t).len(), before);
+    let mut t = T::new(Opts { echo_replies: true, ..auth("none") });
+    t.run("dial", redialing_dial(json!({})));
+    t.set_session_events(0, 0, 1);
+    t.repair();
+    t.refire("redial_retry");
+    assert_eq!(t.data("sessions", "last")["lcp_ready"], true);
+    assert_eq!(padts_of(&t), []);
+}
+
+#[test]
+fn a_disconnect_after_a_dial_that_set_nothing_up_succeeds() {
+    let mut t = T::new(auth("none"));
+    t.w().o.link_get_error = "net_access operation link.read on interface em1 is not declared".to_string();
+    t.fails("dial", redialing_dial(json!({"interface": "em1"})));
+    t.run("disconnect", json!({"profile_key": "default", "interface": "em1", "send_padt": true}));
+    assert_eq!(t.data("sessions", "last")["phase"], "disconnected");
+}
+
+#[test]
+fn a_missing_interface_does_not_hold_up_a_cleared_state_or_a_deactivation() {
+    let mut t = session_on_a_missing_interface();
+    t.run("clear_state", json!({"profile_key": "default"}));
+    assert!(!t.has("l2_identities", "default") && !t.has("sessions", "last"));
+
+    let mut t = session_on_a_missing_interface();
+    t.deactivate();
+    assert!(!t.has("l2_identities", "default"));
+    assert_eq!(t.data("sessions", "last")["phase"], "disconnected");
+}
+
+#[test]
+fn an_interface_that_does_not_answer_is_not_taken_for_gone() {
+    let mut t = session_on_a_missing_interface();
+    t.w().missing_link.clear();
+    t.w().o.link_get_error = "netlink: operation timed out".to_string();
+    let error = t.fails("disconnect", json!({"profile_key": "default", "send_padt": true}));
+    assert!(error.contains("timed out"), "{error}");
+    assert!(t.has("l2_identities", "default"), "its MAC and mode are still to be put back");
+}
+
+#[test]
+fn a_disconnect_leaves_the_session_of_another_profile_alone() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("none") });
+    t.run("dial", redialing_dial(json!({"profile_key": "backup"})));
+    let session = t.data("sessions", "last");
+    let tunnel = t.data("tunnel_configs", "active");
+    let ops = t.l2_ops();
+    // What an earlier session of the default profile left.
+    t.set("wan_links", "default", json!({"wan_id": "default", "state": "up", "usable": true}));
+    t.set("l2_identities", "default", json!({"interface": "eth0", "mac_mode": "random", "mac_address": "02:00:00:00:00:77",
+        "custom_mac": true, "promisc_enabled_by_plugin": false}));
+    t.run("disconnect", json!({"profile_key": "default", "interface": "eth0", "send_padt": true}));
+    assert_eq!(t.data("sessions", "last"), session);
+    assert_eq!(t.data("tunnel_configs", "active"), tunnel);
+    assert!(t.has_timer("lcp_echo"));
+    assert_eq!(t.l2_ops(), ops, "the provider hears nothing of it");
+    assert!(t.has("l2_identities", "backup"));
+    assert!(!t.has("l2_identities", "default"), "its own things are cleaned up");
+    assert_eq!(t.data("wan_links", "default")["usable"], false);
+    assert_eq!(t.data("wan_links", "backup")["usable"], true);
+
+    t.run("disconnect", json!({"profile_key": "backup", "send_padt": true}));
+    assert_eq!(t.data("sessions", "last")["phase"], "disconnected");
+    assert!(!t.has("tunnel_configs", "active"));
+}
+
+#[test]
+fn a_disconnect_still_ends_a_tunnel_that_a_failed_dial_elsewhere_left() {
+    let mut t = T::new(Opts { echo_replies: true, ..auth("none") });
+    t.run("dial", redialing_dial(json!({})));
+    t.w().o.pads_timeout = true;
+    // The one session record is now of the dial that failed.
+    t.fails("dial", redialing_dial(json!({"profile_key": "backup"})));
+    assert_eq!(t.data("sessions", "last")["profile_key"], "backup");
+    t.run("disconnect", json!({"profile_key": "default", "send_padt": true}));
+    assert!(!t.has("tunnel_configs", "active"));
+    assert!(!t.has("l2_identities", "default"));
+}
+
+#[test]
+fn a_refused_password_is_told_in_plain_words() {
+    let dial = |auth: &str| redialing_dial(json!({"auth": auth, "username": "user", "password": "wrong"}));
+    let mut t = T::new(auth("pap-reject"));
+    let error = t.fails("dial", dial("pap"));
+    assert!(error.contains("PPPoE authentication failed: the provider refused the user name or password (\"denied\")"), "{error}");
+    assert!(!error.contains("LCP"), "{error}");
+    assert_eq!(t.padts_sent(), 1, "the provider does not keep the session");
+
+    // Also without a tunnel, where nothing else needs the login.
+    let mut t = T::new(auth("pap-reject"));
+    let error = t.fails("dial", js::merge(&dial("pap"), &json!({"install_tunnel": false})));
+    assert!(error.contains("the provider refused the user name or password"), "{error}");
+    assert_eq!(t.padts_sent(), 1);
+    assert!(!t.has_timer("lcp_echo"));
+
+    // A probe has the refusal in its record.
+    let mut t = T::new(auth("pap-reject"));
+    t.run("probe_session", plain_dial(json!({"auth": "pap", "username": "user", "password": "wrong", "install_tunnel": false})));
+    let last = t.data("sessions", "last");
+    assert_eq!(last["auth_failed"], true);
+    assert_eq!(last["auth_message"], "denied");
+}
+
+#[test]
+fn the_reason_of_a_pap_refusal_is_read_with_and_without_its_length() {
+    let read = |data: &[u8]| crate::session::pap_refusal(data);
+    assert_eq!(read(b"\x06denied"), "denied");
+    assert_eq!(read(b"\x06denied and padding"), "denied");
+    assert_eq!(read(b"denied"), "denied");
+    assert_eq!(read(b"\x00"), "");
+    assert_eq!(read(b""), "");
+    assert_eq!(read("\x0c\u{8d26}\u{53f7}\u{6b20}\u{8d39}".as_bytes()), "\u{8d26}\u{53f7}\u{6b20}\u{8d39}");
+    assert_eq!(read(b"say \"no\"\r\n twice"), "say no twice");
+    assert_eq!(read(&[b'x'; 200]).len(), 120, "one short line");
+    assert_eq!(read(b"\x04\xd5\xca\xba\xc5"), "", "GBK");
+}
+
+#[test]
+fn a_dial_that_ends_before_the_login_names_its_step() {
+    let failure = |session: Value| crate::lease::session_failure(&js::merge(&json!({"session_id": 5}), &session));
+    assert_eq!(failure(json!({"lcp_ready": false})), "PPPoE link negotiation failed: no answer from the provider, or it ended the session");
+    assert_eq!(failure(json!({"lcp_ready": false, "peer_terminated": true})), "PPPoE link negotiation failed: the provider ended the session");
+    assert_eq!(failure(json!({"auth_sent": true})), "PPPoE authentication failed: no answer from the provider, or it ended the session");
+    assert_eq!(failure(json!({"auth_sent": true, "auth_failed": true, "auth_message": ""})),
+        "PPPoE authentication failed: the provider refused the user name or password");
 }
 
 #[test]
@@ -2525,7 +3644,7 @@ fn tunnel_dataplane_switch_preserves_the_session() {
         let calls = t.w().net_calls.clone();
         let expect = |call: &str| assert!(calls.iter().any(|item| item == call), "missing {call} in {calls:?}");
         expect(&format!("setGSO:veerlocal0:{}", if enhanced { "65536:65535" } else { "1492:1" }));
-        expect(if enhanced { "setOffloads:veerlocal0:gro=true,gso=true,sg=true,tso=true" } else { "setOffloads:veerlocal0:gso=false,sg=false,tso=false" });
+        expect(if enhanced { "setOffloads:veerlocal0:gro=true,gso=true,sg=true,tso=true,tx=true" } else { "setOffloads:veerlocal0:gso=false,sg=false,tso=false,tx=true" });
         expect(&if enhanced { format!("setOffloads:{PIPELINE}:gro=true,lro=false,tso=false") } else { format!("setOffloads:{PIPELINE}:gro=false,lro=false") });
         t.w().net_calls.clear();
         t.repair();
@@ -2540,6 +3659,159 @@ fn tunnel_dataplane_switch_preserves_the_session() {
     t.repair();
     assert_eq!(t.last_put(), js::text(&original["value_hex"]), "retry must restore the same session");
     assert_eq!(t.data("tunnel_configs", "active")["dataplane"], "kfuncs");
+}
+
+/// Answers net.link.getOffloads for `port` as a card does whose checksum
+/// offload covers plain IP packets only.
+fn plain_ip_checksums(t: &mut T, port: &str) {
+    t.w().offloads.insert(port.to_string(), json!({"rx": true, "tx": true, "sg": true, "tso": true, "gso": true, "gro": true, "lro": false, "tx_generic": false}));
+}
+
+fn tunnel_probe_with_wan_core() -> Value {
+    json!({"interface": "eth0", "username": "user", "password": "pass", "auth": "pap", "timeout_ms": 50, "post_session_control_ms": 0, "send_padt": false,
+        "local_interface": "veerlocal0", "pipeline_interface": PIPELINE, "wan_core_sync": true})
+}
+
+#[test]
+fn the_boundary_finishes_checksums_the_port_cannot() {
+    let sent = |t: &T| {
+        let calls = t.w().plugin_action_calls.clone();
+        let prepare = calls.iter().find(|item| item["action"] == "prepare_handoff").expect("WAN Core prepares the boundary");
+        prepare["payload"]["interface_preparation"]["local_offloads"]["tx"].clone()
+    };
+    let link = |name: &str, kind: &str, more: Value| js::merge(&json!({"name": name, "ifindex": 30, "kind": kind, "mtu": 1500, "mac": LOCAL_MAC, "up": true}), &more);
+    let dial = |setup: &dyn Fn(&mut T)| {
+        let mut t = T::new(auth("pap"));
+        setup(&mut t);
+        t.run("traffic_probe", tunnel_probe_with_wan_core());
+        let record = t.data("tunnel_configs", "active")["boundary_tx_offload"].clone();
+        assert_eq!(record, sent(&t));
+        record
+    };
+    assert_eq!(dial(&|_| {}), true, "a card that takes any packet");
+    assert_eq!(dial(&|t| plain_ip_checksums(t, "eth0")), false);
+    assert_eq!(dial(&|t| {
+        plain_ip_checksums(t, "eth0");
+        t.w().offloads.get_mut("eth0").unwrap()["tx"] = json!(false);
+    }), true, "without any offload the kernel finishes them at the port");
+    assert_eq!(dial(&|t| {
+        t.w().offloads.insert("eth0".into(), json!({"tx": true}));
+    }), true, "an older host does not say");
+    // The port of a VLAN, and one of the ports of a bridge.
+    assert_eq!(dial(&|t| {
+        t.w().links.insert("eth0".into(), link("eth0", "vlan", json!({"parent": "eth9"})));
+        plain_ip_checksums(t, "eth9");
+    }), false);
+    assert_eq!(dial(&|t| {
+        t.w().links.insert("eth0".into(), link("eth0", "bridge", json!({})));
+        t.w().links.insert("eth8".into(), link("eth8", "device", json!({"master_name": "eth0"})));
+        t.w().links.insert("eth9".into(), link("eth9", "device", json!({"master_name": "eth0"})));
+        plain_ip_checksums(t, "eth9");
+    }), false);
+    assert_eq!(dial(&|t| {
+        t.w().links.insert("eth0".into(), link("eth0", "bridge", json!({})));
+        t.w().links.insert("eth9".into(), link("eth9", "device", json!({"master_name": "br7"})));
+        plain_ip_checksums(t, "eth9");
+    }), true, "the port of another bridge");
+    // A VLAN on a bridge on a bond, as on a virtualization host.
+    assert_eq!(dial(&|t| {
+        t.w().links.insert("eth0".into(), link("eth0", "vlan", json!({"parent": "vmbr0"})));
+        t.w().links.insert("vmbr0".into(), link("vmbr0", "bridge", json!({})));
+        t.w().links.insert("bond0".into(), link("bond0", "bond", json!({"master_name": "vmbr0"})));
+        t.w().links.insert("nic1".into(), link("nic1", "device", json!({"master_name": "bond0"})));
+        plain_ip_checksums(t, "nic1");
+    }), false);
+    // Interfaces that name each other end.
+    assert_eq!(dial(&|t| {
+        t.w().links.insert("eth0".into(), link("eth0", "vlan", json!({"parent": "eth9"})));
+        t.w().links.insert("eth9".into(), link("eth9", "vlan", json!({"parent": "eth0"})));
+    }), true);
+}
+
+/// The dial switches the offloads of the port itself off after it prepared
+/// the boundary: applying the record finds that the boundary got something
+/// else and brings it up to date.
+#[test]
+fn the_boundary_follows_a_port_the_dial_changes() {
+    let mut t = T::new(auth("pap"));
+    plain_ip_checksums(&mut t, "eth0");
+    t.run("traffic_probe", js::merge(&tunnel_probe_with_wan_core(), &json!({"prepare_wan_offloads": true})));
+    assert_eq!(t.w().offloads["eth0"]["tx"], false);
+    // The first setting went through WAN Core.
+    let calls = t.w().plugin_action_calls.clone();
+    let prepare = calls.iter().find(|item| item["action"] == "prepare_handoff").unwrap();
+    assert_eq!(prepare["payload"]["interface_preparation"]["local_offloads"]["tx"], false);
+    let sent: Vec<String> = t.w().net_calls.iter().filter(|item| item.starts_with("setOffloads:veerlocal0:") || item.starts_with("setOffloads:eth0:")).cloned().collect();
+    assert_eq!(sent, [
+        "setOffloads:eth0:gro=false,gso=false,sg=false,tso=false,tx=false",
+        "setOffloads:veerlocal0:gso=false,sg=false,tso=false,tx=true",
+        "setOffloads:eth0:gro=false,gso=false,sg=false,tso=false,tx=false",
+    ]);
+    assert_eq!(t.data("tunnel_configs", "active")["boundary_tx_offload"], true);
+}
+
+/// The plugin may read every interface: the card below its port can have any
+/// name.
+#[test]
+fn the_manifest_reads_every_interface() {
+    let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+    let rules = js::array(&manifest["control"]["net_access"]);
+    assert!(rules.iter().any(|rule| rule["interfaces"] == json!(["*"]) && rule["operations"] == json!(["link.read"])));
+}
+
+#[test]
+fn a_live_session_follows_what_the_port_does_with_checksums() {
+    let mut t = T::new(auth("pap"));
+    t.run("traffic_probe", tunnel_probe_with_wan_core());
+    // Up to 1.13.12 the record says nothing, and the boundary keeps them open.
+    t.h.fake.edit_record("tunnel_configs", "active", |data| {
+        assert_eq!(data.as_object_mut().unwrap().remove("boundary_tx_offload"), Some(json!(true)));
+    });
+    let old = t.data("tunnel_configs", "active");
+    assert_eq!(old.get("boundary_tx_offload"), None);
+    let sends = t.w().l2_sends.len();
+    t.w().net_calls.clear();
+    t.w().map_puts.clear();
+    t.repair();
+    assert!(t.w().net_calls.is_empty(), "nothing to change for a card that takes any packet");
+    assert_eq!(t.data("tunnel_configs", "active"), old);
+
+    // The tunnel works without the change: a failure waits for the next check.
+    plain_ip_checksums(&mut t, "eth0");
+    t.w().set_gso_error = "GSO preparation failed".to_string();
+    t.repair();
+    assert_eq!(t.data("tunnel_configs", "active").get("boundary_tx_offload"), None);
+    t.w().set_gso_error.clear();
+    // So does a record that cannot be written, the last call of the check.
+    t.h.fake.clear_calls();
+    t.w().net_calls.clear();
+    t.repair();
+    let calls = t.h.fake.call_names();
+    let write = calls.iter().rposition(|name| name.starts_with("resources.set")).expect("the record is written");
+    let set = "setOffloads:veerlocal0:gso=false,sg=false,tso=false,tx=false";
+    assert!(t.w().net_calls.iter().any(|item| item == set), "{:?}", t.w().net_calls);
+    assert_eq!(t.data("tunnel_configs", "active")["boundary_tx_offload"], false);
+    t.set("tunnel_configs", "active", old.clone());
+    t.h.fake.fail_after(write);
+    t.repair();
+    assert!(t.h.fake.take_interrupt());
+    assert_eq!(t.data("tunnel_configs", "active").get("boundary_tx_offload"), None, "the write that failed");
+    assert!(!t.has_timer("tunnel_retry"));
+    t.repair();
+    let current = t.data("tunnel_configs", "active");
+    assert_eq!(current["boundary_tx_offload"], false);
+    assert_eq!(current["value_hex"], old["value_hex"]);
+    t.w().net_calls.clear();
+    t.repair();
+    assert_eq!(t.w().net_calls.len(), 0, "sent once");
+
+    // The offload of the card is switched off: the kernel finishes them there.
+    t.w().offloads.get_mut("eth0").unwrap()["tx"] = json!(false);
+    t.repair();
+    assert!(t.w().net_calls.iter().any(|item| item == "setOffloads:veerlocal0:gso=false,sg=false,tso=false,tx=true"), "{:?}", t.w().net_calls);
+    assert_eq!(t.data("tunnel_configs", "active")["boundary_tx_offload"], true);
+    assert_eq!(t.w().map_puts.len(), 0, "the settings must not touch the tunnel");
+    assert_eq!(t.w().l2_sends.len(), sends, "the settings must not redial");
 }
 
 #[test]
@@ -2615,6 +3887,7 @@ fn direct_helper_boundary() {
     assert_eq!(original["pipeline_ifindex"], original["local_ifindex"]);
     assert_eq!(t.record("hook_bindings", "pppoe-egress")["enabled"], false);
     assert_eq!(texts(&t.data("hook_bindings", "pppoe-local-egress")["interfaces"]), ["veerlocal0"]);
+    assert_eq!(t.data("hook_bindings", "pppoe-local-egress")["output_interface"], "eth0");
     assert_eq!(t.data("wan_links", "default")["handoff_mode"], "direct_gro");
     let sends = t.w().l2_sends.len();
     for change in ["down", "wrong-kind", "missing-helper"] {
@@ -2853,6 +4126,53 @@ fn the_worker_keepalive_sends_with_the_session_identity() {
     assert_eq!(t.local_tick(), 0, "back in the worker");
 }
 
+/// Two ticks can come before the host takes the first one's result, as when
+/// another handler runs: they miss the same echo, and count once.
+#[test]
+fn a_keepalive_tick_that_ran_twice_counts_once() {
+    let mut t = worker_dial(json!({"keepalive_failure_threshold": 3, "auto_redial": true}));
+    t.w().o.echo_replies = false;
+    let twice = |t: &mut T| {
+        t.h.fire_local_timer("lcp_echo").unwrap();
+        t.h.fire_local_timer("lcp_echo").unwrap();
+    };
+    for failures in [1, 2] {
+        twice(&mut t);
+        assert_eq!(t.h.deliver_posts().unwrap(), 2);
+        assert_eq!(t.local_payload()["keepalive_failures"], failures);
+        assert_eq!(t.data("sessions", "keepalive")["keepalive_failures"], failures);
+    }
+    // The third is confirmed with an echo the server answers. The tick
+    // behind it is no reason to ask again, and none to redial.
+    twice(&mut t);
+    t.w().o.echo_replies = true;
+    let before = t.w().l2_exchanges.len();
+    assert_eq!(t.h.deliver_posts().unwrap(), 2);
+    assert_eq!(t.w().l2_exchanges.len(), before + 1, "one confirmation");
+    assert_eq!(t.local_payload()["keepalive_failures"], 0);
+    assert_eq!(t.data("sessions", "keepalive")["keepalive_confirmation"], "recovered");
+}
+
+/// The answer of the second of two such ticks is no repeat of the miss
+/// before it: misses that are not in a row do not add up to a redial.
+#[test]
+fn an_answer_behind_a_miss_with_the_same_count_ends_the_count() {
+    let mut t = worker_dial(json!({"keepalive_failure_threshold": 3, "auto_redial": true, "keepalive_adaptive": false}));
+    for _ in 0..3 {
+        t.w().o.echo_replies = false;
+        t.h.fire_local_timer("lcp_echo").unwrap();
+        assert_eq!(t.h.deliver_posts().unwrap(), 1);
+        assert_eq!(t.local_payload()["keepalive_failures"], 1);
+        t.h.fire_local_timer("lcp_echo").unwrap();
+        t.w().o.echo_replies = true;
+        t.h.fire_local_timer("lcp_echo").unwrap();
+        assert_eq!(t.h.deliver_posts().unwrap(), 2);
+        assert_eq!(t.local_payload()["keepalive_failures"], 0);
+        let kept = t.data("sessions", "keepalive");
+        assert_eq!((&kept["phase"], &kept["keepalive_failures"]), (&json!("keepalive_ok"), &json!(0)));
+    }
+}
+
 #[test]
 fn a_wake_that_waited_keeps_the_keepalive_cadence() {
     let mut t = worker_dial(json!({"keepalive_failure_threshold": 3}));
@@ -2958,4 +4278,149 @@ fn upgrade_restore_does_not_poison_feature_probing_and_worker_disconnect_clears_
     t.w().padt_send_error = "link is down".to_string();
     t.run("disconnect", json!({"profile_key": "default", "interface": "eth0", "disconnect_drain_ms": 0}));
     assert!(t.h.fake.local_timer("lcp_echo").is_none(), "fail-closed disconnect must clear worker local lcp_echo timer");
+}
+
+/// A router advertisement of another router, sent as given.
+fn other_advertisement(src: &str, hop_limit: u64, code: u64) -> Value {
+    let prefix_info = format!("030440c0{}{}{}20010db8dead00010000000000000000", u32hex(7200), u32hex(3600), u32hex(0));
+    let rdnss = format!("19030000{}20010db8dead00000000000000000053", u32hex(600));
+    let body = format!("40000708{}{}{prefix_info}{rdnss}", u32hex(0), u32hex(0));
+    session_frame(PPP_IPV6, &ipv6_icmp(src, "fe80::11:2233:4455:6677", 134, code, &body, hop_limit).unwrap())
+}
+
+/// Whatever is sent to an address behind the line arrives in the session as
+/// well: only a neighbour's word counts for a router advertisement.
+#[test]
+fn router_advertisements_from_beyond_the_link_are_ignored() {
+    let mut damaged = other_advertisement("fe80::9", 255, 0);
+    let payload = js::text(&damaged["payload_hex"]);
+    damaged["payload_hex"] = json!(format!("{}ff", &payload[..payload.len() - 2]));
+    let others = vec![
+        other_advertisement("2001:db8:bad::1", 52, 0),
+        other_advertisement("2001:db8:bad::1", 255, 0),
+        other_advertisement("fe80::9", 52, 0),
+        other_advertisement("fe80::9", 255, 1),
+        damaged,
+    ];
+    let mut t = T::new(Opts { before_router_advertisement: others, ..auth("pap") });
+    t.run("dial", dhcpv6_payload(json!({})));
+    let ra = t.data("sessions", "last")["ipv6_ra"].clone();
+    assert_eq!((&ra["router"], &ra["dns_servers"]), (&json!("fe80::2"), &json!(["2001:4860:4860::8888"])), "{ra}");
+    assert_eq!(ra["prefix"], "2001:db8:cafe:1::/64");
+}
+
+#[test]
+fn dhcpv6_answers_to_another_address_are_ignored() {
+    let ia_pd = format!("{}{}{}{}", u32hex(1), u32hex(1800), u32hex(2880), dhcpv6_option(26, &format!("{}{}3820010db8bad000000000000000000000", u32hex(3600), u32hex(7200))));
+    let payload = format!("02aabbcc{}{}", dhcpv6_option(2, "00030001020000000099"), dhcpv6_option(25, &ia_pd));
+    let forged = session_frame(PPP_IPV6, &ipv6_udp("2001:db8:bad::1", "2001:db8:cafe::1", 547, 546, &payload).unwrap());
+    let mut t = T::new(Opts { before_dhcpv6: vec![forged], ..auth("pap") });
+    t.run("dial", dhcpv6_payload(json!({})));
+    let lease = t.data("sessions", "last")["dhcpv6_pd"].clone();
+    assert_eq!(lease["server_id"], "00030001020000000002", "{lease}");
+}
+
+/// A peer that never settles does not hold a dial until the host ends it.
+#[test]
+fn a_peer_that_asks_for_lcp_options_without_end_ends_the_dial() {
+    let mut t = T::new(Opts { lcp_never_settles: true, ..auth("none") });
+    let started = std::time::Instant::now();
+    let error = t.fails("dial", plain_dial(json!({"auth": "none"})));
+    assert!(error.contains("LCP options"), "{error}");
+    assert_eq!(t.w().client_lcp_acks, 20);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+/// The Internet goes on sending to the line's address while it redials.
+#[test]
+fn traffic_during_the_dial_does_not_count_as_an_answer() {
+    let mut t = T::new(Opts { ipcp_dns: true, traffic: 100, ..auth("pap") });
+    t.run("dial", dhcpv6_payload(json!({"request_ipv6_address": true})));
+    let session = t.data("sessions", "last");
+    assert_eq!((&session["ipcp"]["up"], &session["ipv6cp"]["up"]), (&json!(true), &json!(true)), "{session}");
+    assert_eq!(session["dhcpv6_pd"]["prefix"], "2001:db8:1234::/56", "{}", session["dhcpv6_pd"]);
+    assert_eq!(session["ipv6_ra"]["router"], "fe80::2");
+}
+
+#[test]
+fn a_lease_is_not_renewed_every_second() {
+    let timing = |t1: u64, t2: u64, valid: u64| {
+        dhcpv6_lease_timing(&json!({"ia_states": [{"type": "ia_pd", "t1": t1, "t2": t2, "valid_lifetime": valid}]}))
+    };
+    assert_eq!(timing(1, 2, 3600), Ok((30.0, 30.0, 3600.0)));
+    assert_eq!(timing(0, 0, 60), Ok((30.0, 48.0, 60.0)));
+    assert!(timing(1, 2, 3).unwrap_err().contains("3 seconds"));
+    assert_eq!(timing(1800, 2880, 7200), Ok((1800.0, 2880.0, 7200.0)));
+}
+
+/// What the codec makes of a frame's bytes, as the callers go through it.
+fn read_frame(bytes: &[u8]) {
+    let frame = json!({"payload_hex": bytes_to_hex(bytes), "src_mac": AC_MAC});
+    if let Ok(discovery) = parse_discovery_frame(&frame) {
+        assert!(discovery.tags.iter().map(|tag| 4 + tag.value_hex.len() / 2).sum::<usize>() <= bytes.len());
+        let _ = (tag_summary(&discovery.tags), first_tag_text(&discovery, TAG_AC_NAME));
+    }
+    let Ok(session) = parse_session_frame(&frame) else { return };
+    let cp = parse_cp(&session.payload);
+    assert!(cp.data_hex.len() <= session.payload.len());
+    let options = parse_cp_options(&cp.data_hex);
+    let _ = (first_cp_ipv4_option(&options, 3), first_cp_hex_option(&options, 1));
+    let _ = parse_ipv6_icmp(&session.payload);
+    if let Some(packet) = parse_ipv6_udp(&session.payload) {
+        let reply = parse_dhcpv6(&packet.payload_hex);
+        let lease = stamp_dhcpv6_lease(dhcpv6_lease_data(&reply.options), now());
+        let _ = (dhcpv6_lease_timing(&lease), dhcpv6_top_level_status(&reply.options), dhcpv6_lease_never_ends(&lease));
+        assert!(reply.options.iter().flat_map(|option| &option.options).all(|option| option.options.is_empty()));
+    }
+}
+
+#[test]
+fn damaged_frames() {
+    let world = World::default();
+    let reply = world.dhcpv6_frame(7, "010203");
+    let valid: Vec<Vec<u8>> = [
+        discovery_frame(CODE_PADO, 0, &[tag_string(TAG_AC_NAME, "ac"), tag_string(TAG_SERVICE_NAME, ""), tag_hex(TAG_HOST_UNIQ, "0102030405060708")]),
+        session_frame(PPP_LCP, &cp_packet(1, 1, &format!("{}{}", cp_option_u16(1, 1492), cp_option_hex(3, "c22305")))),
+        session_frame(PPP_IPCP, &cp_packet(3, 1, &format!("{}{}", cp_option_ipv4(3, "10.0.0.2"), cp_option_ipv4(129, "10.0.0.1")))),
+        router_advertisement_frame(),
+        reply,
+    ]
+    .iter()
+    .map(|frame| hex_to_bytes(&js::text(&frame["payload_hex"])))
+    .collect();
+    valid.iter().for_each(|bytes| read_frame(bytes));
+    fuzz::run("pppoe frames", 40_000, |fuzz| {
+        let which = fuzz.below(valid.len());
+        read_frame(&fuzz.damaged(&valid[which]));
+    });
+}
+
+/// An IA holds no other IA: a message of nothing else does not become a tree
+/// as deep as it is long.
+#[test]
+fn nested_dhcpv6_ias_go_one_level() {
+    let mut value = String::new();
+    while value.len() / 2 < 1400 {
+        value = dhcpv6_option(25, &format!("{}{value}", "00".repeat(12)));
+    }
+    let packet = ipv6_udp("fe80::2", "fe80::11:2233:4455:6677", 547, 546, &format!("07010203{value}")).unwrap();
+    read_frame(&hex_to_bytes(&js::text(&session_frame(PPP_IPV6, &packet)["payload_hex"])));
+}
+
+/// Whole dials with an access concentrator that sends some frames damaged:
+/// they end, with a session or an error.
+#[test]
+fn dials_with_damaged_frames() {
+    fuzz::run("pppoe dials", 150, |fuzz| {
+        let kind = *fuzz.pick(&[&"none", &"pap", &"chap", &"auto"]);
+        let mut t = T::new(Opts { ipcp_dns: true, echo_replies: true, ..auth(kind) });
+        t.w().noise = Some(Fuzz::new(fuzz.number()));
+        let mut payload = dhcpv6_payload(json!({"auth": if kind == "none" { "none" } else { "auto" }}));
+        if fuzz.one_in(3) {
+            payload["negotiate_ipv6"] = json!(false);
+        }
+        let _ = t.h.action("dial", payload);
+        t.w().noise = None;
+        t.deactivate();
+    });
 }

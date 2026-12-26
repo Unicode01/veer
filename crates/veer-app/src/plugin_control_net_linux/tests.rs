@@ -175,6 +175,10 @@ fn offload_read_matches_ethtool() {
         };
         let got = ioctl_offloads(&name).unwrap_or_else(|err| panic!("{name} ({}): ioctl read: {err:#}", link.link_type()));
         assert_eq!(got, want, "{name} ({}): ioctl vs ethtool", link.link_type());
+        let out = Command::new("ethtool").args(["-k", &name]).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let generic = text.lines().find_map(|line| line.trim().strip_prefix("tx-checksum-ip-generic: ")).map(|state| state.starts_with("on"));
+        assert_eq!(LinuxPluginControlNetAdmin::default().link_get_offloads(&name).unwrap().get("tx_generic").copied(), generic, "{name}: tx_generic");
         compared += 1;
     }
     if compared == 0 {
@@ -413,7 +417,12 @@ fn run_live_step(admin: &LinuxPluginControlNetAdmin, step: &serde_json::Value, s
             }
             "setARP" => link_json(&admin.link_set_arp(&s(&req, "name"), b(&req, "enabled"))?),
             "setPromiscuous" => link_json(&admin.link_set_promiscuous(&s(&req, "name"), b(&req, "enabled"))?),
-            "getOffloads" => serde_json::to_value(admin.link_get_offloads(&s(&req, "name"))?)?,
+            "getOffloads" => {
+                let mut features = admin.link_get_offloads(&s(&req, "name"))?;
+                // Newer than the Go answers this is compared with.
+                features.remove("tx_generic");
+                serde_json::to_value(features)?
+            }
             "setOffloads" => {
                 let features: BTreeMap<String, bool> = serde_json::from_value(req["features"].clone())?;
                 admin.link_set_offloads(&PluginControlNetOffloadRequest { interface: s(&req, "name"), features, ..Default::default() })?;
@@ -894,14 +903,17 @@ fn tc_installed() -> bool {
     veer_sys::cmdexec::look_path("tc").is_some()
 }
 
-/// The root qdisc of `dev` as `tc -j qdisc show` prints it.
-fn tc_root(dev: &str) -> serde_json::Value {
+/// The qdiscs of `dev` as `tc -j qdisc show` prints them.
+fn tc_json(dev: &str) -> Vec<serde_json::Value> {
     let out = Command::new("tc").args(["-j", "qdisc", "show", "dev", dev]).output().expect("run tc");
     assert!(out.status.success(), "tc qdisc show dev {dev}: {}", String::from_utf8_lossy(&out.stderr));
-    let all: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|err| panic!("tc -j output {:?}: {err}", String::from_utf8_lossy(&out.stdout)));
-    all.as_array()
-        .and_then(|items| items.iter().find(|item| item["root"] == serde_json::Value::Bool(true)).cloned())
-        .unwrap_or_else(|| panic!("no root qdisc on {dev} in {all}"))
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|err| panic!("tc -j output {:?}: {err}", String::from_utf8_lossy(&out.stdout)))
+}
+
+/// The root qdisc of `dev` as `tc -j qdisc show` prints it.
+fn tc_root(dev: &str) -> serde_json::Value {
+    let all = tc_json(dev);
+    all.iter().find(|item| item["root"] == serde_json::Value::Bool(true)).cloned().unwrap_or_else(|| panic!("no root qdisc on {dev} in {all:?}"))
 }
 
 fn tc(args: &[&str]) {
@@ -1030,6 +1042,99 @@ fn root_qdisc_cake_create_change_delete_matches_tc() {
     });
 }
 
+/// fq: the root of a link with one transmit queue, on every queue under an
+/// mq of its own where there are several; changed in place, and gone with
+/// one delete.
+#[test]
+#[ignore = "needs root: creates links in a network namespace of its own"]
+fn root_qdisc_fq_goes_on_every_queue() {
+    if !tc_installed() {
+        eprintln!("skipped: tc not installed");
+        return;
+    }
+    let _serial = QDISC_ROOT_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    in_new_netns(|| {
+        add_up_veth("qfa0", "qfa1");
+        let run = |args: &[&str]| assert!(std::process::Command::new("ip").args(args).status().unwrap().success(), "ip {args:?}");
+        run(&["link", "add", "qfb0", "numtxqueues", "4", "numrxqueues", "4", "type", "veth", "peer", "name", "qfb1", "numtxqueues", "4", "numrxqueues", "4"]);
+        for dev in ["qfb0", "qfb1"] {
+            run(&["link", "set", dev, "up"]);
+        }
+        let admin = LinuxPluginControlNetAdmin::default();
+        let options = tcq::FqOptions { limit: 20_000, flow_limit: 1_000, orphan_mask: 65_535 };
+        for (dev, queues) in [("qfa0", 1usize), ("qfb0", 4)] {
+            let request = |fq| crate::plugin_control_net_qdisc::PluginControlNetQdiscRequest { interface: dev.into(), kind: "fq".into(), fq, ..Default::default() };
+            admin.qdisc_replace(&request(options)).unwrap();
+            let shown = tc_json(dev);
+            let fq: Vec<_> = shown.iter().filter(|q| q["kind"] == "fq").collect();
+            assert_eq!(fq.len(), queues, "{shown:?}");
+            assert!(fq.iter().all(|q| q["options"]["limit"] == 20_000 && q["options"]["flow_limit"] == 1_000 && q["options"]["orphan_mask"] == 65_535), "{shown:?}");
+            let listed = qdisc_root_of(&admin, dev);
+            assert_eq!((listed.fq, listed.is_managed_kind()), (Some(options), true), "{listed:?}");
+            assert_eq!((listed.kind.as_str(), listed.leaf.as_str()), if queues > 1 { ("mq", "fq") } else { ("fq", "") });
+            // Again, with the defaults: in place.
+            admin.qdisc_replace(&request(tcq::FqOptions::default())).unwrap();
+            let again = qdisc_root_of(&admin, dev);
+            assert_eq!((again.handle, again.fq), (listed.handle, Some(tcq::FqOptions::default())), "{again:?}");
+            assert!(admin.qdisc_delete(dev, listed.handle).unwrap());
+            assert!(qdisc_root_of(&admin, dev).is_default());
+            assert!(tc_json(dev).iter().all(|q| q["kind"] != "fq"), "{:?}", tc_json(dev));
+        }
+    });
+}
+
+/// `veer_nat`: the classifier comes and goes with the option and stays
+/// through a change in place; a failure to attach it leaves the root as it
+/// was.
+#[test]
+#[ignore = "needs root: creates links in a network namespace of its own"]
+fn root_qdisc_veer_nat_puts_a_classifier_on_the_cake() {
+    if !tc_installed() {
+        eprintln!("skipped: tc not installed");
+        return;
+    }
+    let _serial = QDISC_ROOT_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    in_new_netns(|| {
+        add_up_veth("qdd0", "qdd1");
+        let admin = LinuxPluginControlNetAdmin::default();
+        if !cake_available(&admin, "qdd0") {
+            return;
+        }
+        let filters = |parent: &str| {
+            let out = Command::new("tc").args(["filter", "show", "dev", "qdd0", "parent", parent]).output().expect("run tc");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let request = |base_rate: u64, nat: bool, veer_nat: bool| crate::plugin_control_net_qdisc::PluginControlNetQdiscRequest {
+            veer_nat,
+            ..cake_request("qdd0", CakeOptions { base_rate, nat, ..Default::default() })
+        };
+        let handle = tcq::handle_string(qdisc_root_of(&admin, "qdd0").handle);
+        assert!(!qdisc_root_of(&admin, "qdd0").veer_nat && filters(&handle).trim().is_empty());
+        for (rate, veer_nat) in [(1_000_000, true), (2_000_000, true), (3_000_000, false), (4_000_000, true)] {
+            admin.qdisc_replace(&request(rate, false, veer_nat)).unwrap();
+            let root = qdisc_root_of(&admin, "qdd0");
+            assert_eq!((root.cake.unwrap().base_rate, root.veer_nat), (rate, veer_nat), "{root:?}");
+            assert_eq!(tcq::handle_string(root.handle), handle, "changed in place");
+            assert_eq!(filters(&handle).matches("handle 0x1 veer_lan_sender").count(), veer_nat as usize, "{}", filters(&handle));
+        }
+        // Deleted with its classifier; a new one starts without.
+        let root = qdisc_root_of(&admin, "qdd0");
+        assert!(admin.qdisc_delete("qdd0", root.handle).unwrap());
+        assert!(!qdisc_root_of(&admin, "qdd0").veer_nat);
+        admin.qdisc_replace(&request(5_000_000, true, false)).unwrap();
+        let root = qdisc_root_of(&admin, "qdd0");
+        assert!(!root.veer_nat);
+
+        // Another classifier where Veer's goes: refused, nothing changed.
+        let handle = tcq::handle_string(root.handle);
+        tc(&["filter", "add", "dev", "qdd0", "parent", &handle, "protocol", "all", "prio", "1", "matchall", "classid", &format!("{handle}1")]);
+        let err = format!("{:#}", admin.qdisc_replace(&request(6_000_000, false, true)).unwrap_err());
+        assert!(err.contains("cake veer_nat") && err.contains("classifier"), "{err}");
+        let after = qdisc_root_of(&admin, "qdd0");
+        assert_eq!((after.cake, after.veer_nat, after.handle), (root.cake, false, root.handle), "put back");
+    });
+}
+
 fn qdisc_test_host(interfaces: &[&str]) -> (std::sync::Arc<crate::plugin_control_runtime::PluginControlHost>, crate::db::test_support::TestDb) {
     let mut plugin = crate::model::LoadedPlugin::default();
     plugin.plugin_manifest_id = "probe".into();
@@ -1102,7 +1207,15 @@ fn root_qdisc_list_stats_after_traffic() {
         let first = &plain["items"][0];
         assert!(first.get("stats").is_none() && first["kind"] == "cake" && first["owned"] == true, "{plain}");
         assert_eq!(first["options"]["bandwidth_bps"], 100_000_000, "{plain}");
-        let listed = qdisc_host_call(&host, "net.qdisc.list", serde_json::json!([{"interface": "qdb0", "stats": true}])).unwrap();
+        // At this rate it takes a millisecond until the last one is out.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let listed = loop {
+            let listed = qdisc_host_call(&host, "net.qdisc.list", serde_json::json!([{"interface": "qdb0", "stats": true}])).unwrap();
+            if listed["items"][0]["stats"]["backlog_packets"] == 0 || std::time::Instant::now() > deadline {
+                break listed;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
         let stats = &listed["items"][0]["stats"];
         assert!(stats["packets"].as_u64().unwrap() >= 50, "{listed}");
         assert!(stats["bytes"].as_u64().unwrap() >= 50 * 200, "{listed}");
@@ -1240,7 +1353,16 @@ fn root_qdisc_without_sch_cake_reports_it() {
     }
     let loaded = std::fs::read_to_string("/proc/modules").unwrap_or_default().lines().any(|line| line.starts_with("sch_cake "));
     if loaded {
-        let out = Command::new("rmmod").arg("sch_cake").output();
+        // The kernel frees the qdiscs of a namespace another test has just
+        // left on its own time.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let out = loop {
+            let out = Command::new("rmmod").arg("sch_cake").output();
+            if matches!(&out, Ok(out) if out.status.success()) || std::time::Instant::now() > deadline {
+                break out;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
         if !matches!(&out, Ok(out) if out.status.success()) {
             eprintln!("skipped: sch_cake is loaded and cannot be unloaded: {out:?}");
             return;

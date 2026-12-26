@@ -198,7 +198,7 @@ typedef int __s32;
 #define VEER_PACKET_METADATA_PENDING_LEN 0xffff
 
 #ifndef VEER_HAVE_KERNEL_BPF_TYPES
-/* Field order and offsets follow the kernel UAPI; only the prefix up to data_meta is declared. */
+/* Field order and offsets follow the kernel UAPI; only the prefix up to gso_size (Linux 5.7) is declared. */
 struct __sk_buff {
 	__u32 len;
 	__u32 pkt_type;
@@ -226,6 +226,12 @@ struct __sk_buff {
 	__u32 remote_port;
 	__u32 local_port;
 	__u32 data_meta;
+	__u64 flow_keys;
+	__u64 tstamp;
+	__u32 wire_len;
+	__u32 gso_segs;
+	__u64 sk;
+	__u32 gso_size;
 };
 
 struct xdp_md {
@@ -1047,6 +1053,22 @@ static __always_inline int veer_ipv6_l4_ports(const struct veer_packet *pkt, con
 		return 1;
 	}
 	return 0;
+}
+
+/*
+ * The egress target of a packet, from the rule_id of its tc_plugin_ctx: the
+ * egress_id of the plugin's egress_target_plans record, 0 for any other rule.
+ * Hooks after the core see it on every packet of the flow, so a plugin that
+ * encapsulates in post_apply touches the packets of its own targets only,
+ * also where several targets share one interface; see docs/PLUGIN.md.
+ */
+#define VEER_EGRESS_RULE_ID_BASE 0xFFFF0000U
+
+static __always_inline __u32 veer_rule_egress_id(__u32 rule_id)
+{
+	if ((rule_id & VEER_EGRESS_RULE_ID_BASE) != VEER_EGRESS_RULE_ID_BASE)
+		return 0;
+	return rule_id & VEER_POLICY_EGRESS_MAX;
 }
 
 #endif

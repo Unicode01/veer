@@ -5,6 +5,16 @@ const path = require('node:path');
 
 const webRoot = path.join(__dirname, '..', 'web');
 
+// Values are set in the mono font, Chinese words among them. Without a Chinese
+// font of its own the browser takes a thin one that has no bold.
+test('the mono font names the Chinese fonts of the text font before the generic one', () => {
+  const tokens = fs.readFileSync(path.join(webRoot, 'css', 'tokens.css'), 'utf8');
+  const fonts = (name) => tokens.match(new RegExp('--' + name + ':\\s*([^;]+);'))[1].split(',').map((font) => font.trim());
+  const chinese = fonts('font-ui').filter((font) => /PingFang|HarmonyOS|YaHei|Noto Sans SC/.test(font));
+  assert.equal(chinese.length, 4);
+  assert.deepEqual(fonts('font-mono').slice(-5), [...chinese, 'monospace']);
+});
+
 test('modal and overlay layers keep confirmations above plugin management', () => {
   const layout = fs.readFileSync(path.join(webRoot, 'css', 'layout.css'), 'utf8');
   const tokens = fs.readFileSync(path.join(webRoot, 'css', 'tokens.css'), 'utf8');

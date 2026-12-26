@@ -36,7 +36,9 @@ pub const API_PLAIN_REFUSAL_LOG_GAP: Duration = Duration::from_secs(60);
 /// Go `apiServer`: the running panel.
 #[derive(Clone)]
 pub struct ApiServer {
-    server: Server,
+    /// The panel and API over TCP; none in a build without the network
+    /// API (crate::edition::NET_API).
+    server: Option<Server>,
     /// The local API socket (crate::api_local), when it started.
     local: Option<Server>,
 }
@@ -51,16 +53,30 @@ impl ApiServer {
                 None => Ok(()),
             }
         };
-        let (tcp, local) = tokio::join!(self.server.shutdown(timeout), local);
+        let tcp = async {
+            match &self.server {
+                Some(server) => server.shutdown(timeout).await,
+                None => Ok(()),
+            }
+        };
+        let (tcp, local) = tokio::join!(tcp, local);
         tcp.and(local)
     }
 
     /// Go `Close`.
     pub fn close(&self) {
-        self.server.close();
+        if let Some(server) = &self.server {
+            server.close();
+        }
         if let Some(local) = &self.local {
             local.close();
         }
+    }
+
+    /// The local API socket's server alone: a build without the network
+    /// API.
+    pub fn local_only(local: Option<Server>) -> ApiServer {
+        ApiServer { server: None, local }
     }
 
     /// Adds the local API socket's server.
@@ -74,13 +90,14 @@ impl ApiServer {
         self.local.is_some()
     }
 
+    /// The TCP listener's address (tests). Panics without one.
     pub fn local_addr(&self) -> std::net::SocketAddr {
-        self.server.local_addr()
+        self.server.as_ref().expect("the API listens on TCP").local_addr()
     }
 
-    /// Open connections (tests).
+    /// Open connections over TCP (tests).
     pub fn open_connections(&self) -> usize {
-        self.server.open_connections()
+        self.server.as_ref().map_or(0, Server::open_connections)
     }
 }
 
@@ -99,12 +116,10 @@ pub fn serve_api_listener(
         None => ServerConfig { params, plain_handler: handler, tls: None },
         Some(panel) => {
             let guard = new_api_plain_http_guard(Arc::clone(&handler), Some(Arc::clone(panel)), panel_relay);
-            let before_handshake = panel.source.as_ref().map(|source| {
-                let source = Arc::clone(source);
-                Arc::new(move || {
-                    let _ = source.get();
-                }) as Arc<dyn Fn() + Send + Sync>
-            });
+            let before_handshake = {
+                let panel = Arc::clone(panel);
+                Some(Arc::new(move || panel.refresh()) as Arc<dyn Fn() + Send + Sync>)
+            };
             ServerConfig {
                 params,
                 plain_handler: guard,
@@ -113,7 +128,7 @@ pub fn serve_api_listener(
         }
     };
     let server = Server::serve(listener, cfg)?;
-    Ok(ApiServer { server, local: None })
+    Ok(ApiServer { server: Some(server), local: None })
 }
 
 type LocalOverride = Arc<dyn Fn(&Request) -> bool + Send + Sync>;
@@ -224,7 +239,7 @@ pub fn new_api_plain_http_guard(next: BoxHandler, panel: Option<Arc<PanelTls>>, 
                 veer_gocompat::log::printf!(
                     "web server: plain HTTP {} {} from {} refused ({refusal}); the panel serves remote clients over HTTPS only",
                     r.method,
-                    r.url.path,
+                    r.url.path_for_log(),
                     r.remote_addr
                 );
             }

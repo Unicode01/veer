@@ -1,7 +1,10 @@
 //! Config loading against the Go daemon: tests/fixtures/config/cases.json
 //! holds config files, results.jsonl what Go's loadConfig and the Config
 //! methods make of each (see tests/gocompat/config_fixture_test.go.txt).
-//! Every line must match byte for byte.
+//! Every line must match byte for byte. Intentional changes since (the API
+//! key in place of web_token and plugin_admin_token) are edited into
+//! results.jsonl; RIIR_CONFIG_RUST_RESULTS=<file> writes what Rust makes of
+//! every case, for review.
 
 use std::path::Path;
 
@@ -31,7 +34,6 @@ go_json_struct! {
         signed: bool => "signed",
         remote_install: bool => "remote_install",
         exec: bool => "exec",
-        admin_api: bool => "admin_api",
         enabled_experimental: GoSlice<String> => "enabled_experimental",
         listen_addr: String => "listen_addr",
         exposes_remote: bool => "exposes_remote",
@@ -75,9 +77,10 @@ fn derived(cfg: &Config) -> Derived {
         dataplane: cfg.plugins_dataplane_enabled(),
         sandbox: cfg.plugin_minimum_sandbox_level(),
         signed: cfg.plugins_require_signed_packages(),
-        remote_install: cfg.plugin_remote_install_enabled(),
-        exec: cfg.plugin_exec_enabled(),
-        admin_api: cfg.plugin_admin_api_enabled(),
+        // Go's policy switch is gone: the network never installs, local
+        // plugins may run programs.
+        remote_install: false,
+        exec: true,
         enabled_experimental: cfg.enabled_experimental_features(),
         listen_addr: api_listen_addr(Some(cfg)),
         exposes_remote: api_bind_exposes_remote_clients(Some(cfg)),
@@ -86,6 +89,8 @@ fn derived(cfg: &Config) -> Derived {
     }
 }
 
+// Linked plugins are on by default in a build without a plugin host.
+#[cfg_attr(not(feature = "plugin-host"), ignore = "the defaults of plugins_* are others")]
 #[test]
 fn load_config_matches_go() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config");
@@ -99,6 +104,7 @@ fn load_config_matches_go() {
     std::fs::create_dir_all(&tmp).unwrap();
     let path = tmp.join("config.json");
     let mut failures = Vec::new();
+    let mut lines = Vec::new();
     for (case, want) in cases.iter().zip(want) {
         std::fs::write(&path, &case.config).unwrap();
         let mut result = CaseResult { name: case.name.clone(), ..Default::default() };
@@ -110,10 +116,31 @@ fn load_config_matches_go() {
             Err(err) => result.error = format!("{err:#}"),
         }
         let got = json::marshal_string(&result).unwrap();
+        lines.push(format!("{got}\n"));
         if got != want {
             failures.push(format!("{}\n  go:   {want}\n  rust: {got}", case.name));
         }
     }
     std::fs::remove_dir_all(&tmp).ok();
+    if let Ok(out) = std::env::var("RIIR_CONFIG_RUST_RESULTS") {
+        std::fs::write(out, lines.concat()).unwrap();
+    }
     assert!(failures.is_empty(), "{} of {} cases differ:\n{}", failures.len(), cases.len(), failures.join("\n"));
+}
+
+/// A build without a plugin host runs the plugins it was built with unless
+/// the configuration says no, and installs none.
+#[cfg(all(feature = "linked-plugins", not(feature = "plugin-host")))]
+#[test]
+fn linked_plugins_are_on_by_default() {
+    let path = std::env::temp_dir().join(format!("veer-config-linked-{}.json", std::process::id()));
+    let load = |extra: &str| {
+        std::fs::write(&path, format!(r#"{{"web_port":8080,"web_token":"0123456789abcdef0123456789abcdef"{extra}}}"#)).unwrap();
+        let cfg = load_config(path.to_str().unwrap()).unwrap();
+        (cfg.plugins_enabled(), cfg.plugins_dataplane_enabled())
+    };
+    assert_eq!(load(""), (true, true));
+    assert_eq!(load(r#","plugins_enabled":false"#), (false, true));
+    assert_eq!(load(r#","plugins_dataplane_enabled":false,"plugins_remote_install_enabled":true"#), (true, false));
+    std::fs::remove_file(&path).ok();
 }

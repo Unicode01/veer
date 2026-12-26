@@ -189,9 +189,6 @@ fn handle_plugin_state_api(w: &mut ResponseWriter, r: &mut Request, cfg: &Config
     match r.method.as_str() {
         "GET" => write_json(w, 200, &plugin_state_response_for_id(cfg, Some(db), pm, &plugin_id)),
         "PUT" | "POST" => {
-            if !super::require_plugin_admin_request(w, r, Some(cfg)) {
-                return;
-            }
             let mut req = PluginStateWriteRequest::default();
             if decode_json_request_body(w, r, &mut req, API_JSON_BODY_MAX_BYTES).is_err() {
                 return write_invalid_request_body(w);

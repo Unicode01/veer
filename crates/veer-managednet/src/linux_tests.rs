@@ -206,7 +206,7 @@ fn repair_recreates_bridges_and_reattaches_guest_links() {
         ManagedNetwork { id: 2, bridge: "mnbrNew".to_string(), enabled: true, ..Default::default() },
     ];
     let configs: HashMap<String, String> = [("101".to_string(), "hostname: ct\nnet0: name=eth0,bridge=mnbrE,hwaddr=BC:24:11:00:00:01\n".to_string())].into_iter().collect();
-    let opts = RepairOptions { load_pve_configs: Some(Arc::new(move || Ok(configs.clone()))), link_ops: None };
+    let opts = RepairOptions { load_pve_configs: Some(Arc::new(move || Ok(configs.clone()))), ..Default::default() };
     let (result, err) = repair_host_state(&networks, &opts);
     err.expect("repair");
     assert_eq!(result.bridges, vec!["mnbrE", "mnbrNew"]);
@@ -285,7 +285,7 @@ fn reservation_discovery_reads_fdb_and_neighbours() {
     let configs: HashMap<String, String> = [("104".to_string(), "name: win\nnet0: virtio=02:11:22:33:44:55,bridge=mnbrH\n".to_string())].into_iter().collect();
     let opts = CandidateDiscoveryOptions {
         load_interface_infos: Some(Arc::new(veer_sys::netinfo::load_interface_infos)),
-        repair_options: RepairOptions { load_pve_configs: Some(Arc::new(move || Ok(configs.clone()))), link_ops: None },
+        repair_options: RepairOptions { load_pve_configs: Some(Arc::new(move || Ok(configs.clone()))), ..Default::default() },
     };
     let candidates = discover_reservation_candidates(&networks, &[], &opts).expect("discover");
     assert_eq!(candidates.len(), 1, "{candidates:?}");

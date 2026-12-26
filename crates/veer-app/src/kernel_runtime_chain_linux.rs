@@ -42,7 +42,7 @@ use crate::kernel_runtime_log::KernelKeyedStateLogger;
 use crate::kernel_runtime_pressure::KernelPressureAwareRuntime;
 use crate::kernel_runtime_recovery::{KernelAttachmentHealRuntime, KernelAttachmentHealthRuntime};
 use crate::kernel_runtime_view::{snapshot_ordered_kernel_runtime_engines_with_force, KernelOrderedRuntimeViewer};
-use crate::kernel_runtime_xdp_linux::new_xdp_kernel_rule_runtime;
+use crate::kernel_runtime_xdp_linux::{new_xdp_kernel_rule_runtime, TransparentBackends, XDP_EGRESS_NAT_TRANSPARENT_FORWARD_REASON};
 use crate::model::{Config, KernelEngineRuntimeView, PluginCatalog, Rule};
 
 pub use pending::*;
@@ -70,8 +70,12 @@ pub struct OrderedKernelRuleRuntime {
     pub cfg: Option<Arc<Config>>,
     /// Fixed at construction.
     pub entries: Vec<OrderedKernelRuntimeEntry>,
-    /// Fixed at construction.
+    /// Fixed at construction; `None` without the `xdp` feature.
     pub xdp_plugins: Option<Arc<KernelXDPPluginPipelineRuntime>>,
+    /// Set until the first reconcile has let go of the XDP programs a
+    /// predecessor left for an engine or a pipeline this runtime lacks
+    /// ([`Self::release_xdp_leftovers`]); the tests' runtimes start clear.
+    pub xdp_leftovers_pending: AtomicBool,
     /// Whether the last reconcile restricted the core to the TC engine
     /// because runtime plugin hooks were active. Read without the lock so
     /// plugin handlers can query it while a reconcile that runs their
@@ -90,6 +94,7 @@ impl OrderedKernelRuleRuntime {
             cfg: None,
             entries,
             xdp_plugins: None,
+            xdp_leftovers_pending: AtomicBool::new(false),
             core_pinned_to_tc: AtomicBool::new(false),
             reconciling: KernelReconcileGate::default(),
             state: Mutex::new(OrderedRuntimeState::default()),
@@ -111,7 +116,11 @@ pub fn new_ordered_kernel_rule_runtime(order: &[String], cfg: Option<&Config>) -
     let mut entries = Vec::with_capacity(normalized.len());
     for name in normalized.iter() {
         match name.as_str() {
-            KERNEL_ENGINE_XDP => entries.push(OrderedKernelRuntimeEntry { name: name.clone(), rt: Arc::new(new_xdp_kernel_rule_runtime(cfg)) }),
+            // Normalizing drops xdp without the feature; the guard also
+            // leaves the XDP runtime out of such a build.
+            KERNEL_ENGINE_XDP if crate::edition::XDP => {
+                entries.push(OrderedKernelRuntimeEntry { name: name.clone(), rt: Arc::new(new_xdp_kernel_rule_runtime(cfg)) })
+            }
             KERNEL_ENGINE_TC => entries.push(OrderedKernelRuntimeEntry { name: name.clone(), rt: Arc::new(new_tc_kernel_rule_runtime(cfg)) }),
             _ => {}
         }
@@ -121,7 +130,8 @@ pub fn new_ordered_kernel_rule_runtime(order: &[String], cfg: Option<&Config>) -
     }
     let cfg = cfg.map(|cfg| Arc::new(cfg.clone()));
     Arc::new(OrderedKernelRuleRuntime {
-        xdp_plugins: Some(Arc::new(new_kernel_xdp_plugin_pipeline_runtime(cfg.clone()))),
+        xdp_plugins: crate::edition::XDP.then(|| Arc::new(new_kernel_xdp_plugin_pipeline_runtime(cfg.clone()))),
+        xdp_leftovers_pending: AtomicBool::new(true),
         cfg,
         entries,
         core_pinned_to_tc: AtomicBool::new(false),
@@ -257,9 +267,30 @@ impl OrderedKernelRuleRuntime {
         self.entries.iter().any(|entry| kernel_runtime_reconcile_in_progress(Some(entry.rt.as_ref())))
     }
 
+    /// Once, before the first reconcile: the XDP programs a predecessor
+    /// handed over (or a crashed owner left) to an engine or a plugin
+    /// pipeline this runtime does not have are detached, since nothing here
+    /// would take them over (the order changed, or this build has no XDP).
+    fn release_xdp_leftovers(&self) {
+        if !self.xdp_leftovers_pending.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        if !self.entries.iter().any(|entry| entry.name == KERNEL_ENGINE_XDP) {
+            crate::kernel_runtime_hotrestart_linux::release_xdp_engine_leftovers();
+        }
+        if self.xdp_plugins.is_none() {
+            match crate::kernel_plugin_xdp_linux::release_xdp_plugin_leftovers() {
+                Ok(0) => {}
+                Ok(count) => log::printf!("xdp plugin pipeline hot restart: {}; detached {count} predecessor attachment(s)", crate::edition::NO_XDP),
+                Err(err) => log::printf!("xdp plugin pipeline hot restart: {}; detach predecessor dispatcher: {err:#}", crate::edition::NO_XDP),
+            }
+        }
+    }
+
     /// The XDP plugin reconcile Go runs before the engines (detach) or
     /// defers after them (attach); returns the deferred catalog.
     fn start_xdp_plugin_reconcile(&self, st: &mut OrderedRuntimeState, catalog: Option<&PluginCatalog>) -> Option<PluginCatalog> {
+        self.release_xdp_leftovers();
         st.yield_xdp_to_plugins = match catalog {
             Some(catalog) => kernel_xdp_plugin_catalog_has_runtime_hooks(catalog, self.cfg.as_deref()),
             None => false,
@@ -396,7 +427,7 @@ impl OrderedKernelRuleRuntime {
         let mut assigned_log_keys: BTreeSet<String> = BTreeSet::new();
         let mut fallback_log_keys: BTreeSet<String> = BTreeSet::new();
 
-        for entry in &entries {
+        for (position, entry) in entries.iter().enumerate() {
             let fixed: Vec<Rule> = retained_by_engine.get(&entry.name).cloned().unwrap_or_default();
             if !fixed.is_empty() {
                 assigned_entries.insert(entry.name.clone());
@@ -423,10 +454,24 @@ impl OrderedKernelRuleRuntime {
                 continue;
             }
 
+            // An Egress NAT that meets the replies of a transparent forward
+            // the engines after this one keep follows the forward there;
+            // XDP finds those among its own request by itself.
+            let mut held = Vec::new();
+            if entry.name == KERNEL_ENGINE_XDP {
+                let later = entries[position + 1..].iter().filter_map(|entry| retained_by_engine.get(&entry.name));
+                let elsewhere = TransparentBackends::of(later.flatten());
+                (held, pending) = pending.into_iter().partition(|rule| elsewhere.meet(rule));
+                for rule in &held {
+                    failures_by_rule.entry(rule.id).or_default().push(format!("{}: {XDP_EGRESS_NAT_TRANSPARENT_FORWARD_REASON}", entry.name));
+                }
+            }
+
             let mut request = Vec::with_capacity(fixed.len() + pending.len());
             request.extend(fixed.iter().cloned());
             request.extend(pending.iter().cloned());
             if request.is_empty() {
+                pending = held;
                 continue;
             }
 
@@ -473,6 +518,7 @@ impl OrderedKernelRuleRuntime {
                 st.engine_fallback_log.log(&entry.name, format!("kernel dataplane engine fallback: {} reconcile failed: {err:#}", entry.name));
             }
             pending = next_pending;
+            pending.extend(held);
         }
 
         st.assignment_log.retain(&assigned_log_keys);
@@ -513,6 +559,10 @@ impl OrderedKernelRuleRuntime {
             }
         };
         self.core_pinned_to_tc.store(pinned, Ordering::SeqCst);
+        if catalog.is_some() && !pinned {
+            // An engine without rules may get no catalog in this reconcile.
+            entries.iter().for_each(|entry| entry.rt.forget_waiting_plugin_hooks());
+        }
         if !pinned {
             return entries;
         }
@@ -691,9 +741,30 @@ impl KernelRuleRuntime for OrderedKernelRuleRuntime {
         }
     }
 
+    fn forwarding_link_indexes(&self) -> Vec<i64> {
+        self.entries.iter().flat_map(|item| item.rt.forwarding_link_indexes()).collect()
+    }
+
+    fn plugin_hook_links(&self) -> crate::kernel_runtime::PluginHookLinks {
+        let mut links = crate::kernel_runtime::PluginHookLinks::default();
+        for item in &self.entries {
+            links.merge(item.rt.plugin_hook_links());
+        }
+        if let Some(xdp_plugins) = &self.xdp_plugins {
+            links.merge(xdp_plugins.hook_links());
+        }
+        links
+    }
+
     fn note_bridge_qdisc(&self, link_index: i32, parent: u32) {
         for item in &self.entries {
             item.rt.note_bridge_qdisc(link_index, parent);
+        }
+    }
+
+    fn note_shaper_classifiers(&self) {
+        for item in &self.entries {
+            item.rt.note_shaper_classifiers();
         }
     }
 
@@ -819,6 +890,18 @@ impl KernelRuleRuntime for OrderedKernelRuleRuntime {
 
     fn loaded_engine_collections(&self) -> Vec<(String, Arc<veer_ebpf::Collection>)> {
         self.entries.iter().flat_map(|entry| entry.rt.loaded_engine_collections()).collect()
+    }
+
+    fn refresh_device_nets_v6(&self) {
+        for entry in &self.entries {
+            entry.rt.refresh_device_nets_v6();
+        }
+    }
+
+    fn repair_device_v6(&self) {
+        for entry in &self.entries {
+            entry.rt.repair_device_v6();
+        }
     }
 
     fn set_device_table_hook(&self, hook: crate::kernel_runtime::DeviceTableHook) {

@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use sha2::{Digest, Sha256};
-use veer_ebpf::{Collection, CollectionOptions, CollectionSpec, Map, MapType};
+use veer_ebpf::{Collection, CollectionOptions, CollectionSpec, Map, MapSpec, MapType};
 use veer_gocompat::fmt::quote;
 use veer_gocompat::json::GoSlice;
 use veer_gocompat::log;
@@ -78,7 +78,11 @@ pub use pending::{
     plugin_runtime_error_state, sorted_plugin_attachment_states, unique_loaded_plugin_object_refs, KernelPluginPacketMetadataBinding,
     LoadedPluginObject, LoadedPluginObjectRef, PluginProgramHandle, PluginRuntimeSnapshot,
 };
-use pending::{apply_kernel_plugin_packet_metadata_bindings, load_plugin_object_with_handoff, populate_kernel_plugin_packet_metadata_bindings, snapshot_plugins_mut, validate_kernel_plugin_packet_metadata_object_spec};
+use pending::{
+    apply_kernel_plugin_packet_metadata_bindings, load_plugin_object_with_handoff, plugin_object_stepped_back_from, plugin_versions,
+    populate_kernel_plugin_packet_metadata_bindings, refresh_plugin_object_versions, snapshot_plugins_mut,
+    validate_kernel_plugin_packet_metadata_object_spec, PluginObjectCandidate,
+};
 
 // ---- names and layout ----
 
@@ -361,6 +365,9 @@ pub struct KernelPluginPipelineDesiredPlugin {
     pub plugin: LoadedPlugin,
     pub hooks: Vec<KernelPluginPipelineHookPlan>,
     pub warnings: Vec<String>,
+    /// The interfaces of the hooks left out because none of theirs exists.
+    /// Not in Go.
+    pub waiting: Vec<String>,
 }
 
 /// Go `kernelPluginPipelineHookPlan`.
@@ -372,6 +379,8 @@ pub struct KernelPluginPipelineHookPlan {
     pub object_path: String,
     pub object_sha256: String,
     pub object_state_maps: Vec<PluginObjectStateMap>,
+    /// The object's maps nothing uses yet, loaded as placeholders. Not in Go.
+    pub idle_maps: Vec<String>,
     pub program_ref: String,
     pub program_section: String,
     pub stage: String,
@@ -394,6 +403,10 @@ pub struct KernelPluginPipelineHookPlan {
 }
 
 impl KernelPluginPipelineHookPlan {
+    pub(crate) fn object_candidate<'a>(&'a self, plugin_version: &'a str) -> PluginObjectCandidate<'a> {
+        PluginObjectCandidate { plugin_id: &self.plugin_id, object_id: &self.object_id, plugin_version, state_maps: &self.object_state_maps }
+    }
+
     /// Whether the hook may write the policy record at all.
     pub fn writes_policy(&self) -> bool {
         !self.policy.is_empty()
@@ -455,12 +468,15 @@ impl LinuxKernelRuleRuntime {
         if no_prepared_rules {
             desired = kernel_plugin_pipeline_filter_no_rule_plugins(desired);
         }
+        let wanted = kernel_plugin_pipeline_explicit_interfaces(&desired);
         let (desired, states, attachment_targets) = kernel_plugin_pipeline_resolve_explicit_attach_targets(desired, states);
         if self.conf.plugin_pipeline_enabled && kernel_plugin_pipeline_desired_has_hooks(&desired) && attachment_targets.has_targets() {
             let _ = self.reconcile_with_plugin_catalog_override(&[], Some(&catalog));
         }
 
         let mut st = self.state.lock();
+        st.plugin_pipeline_waiting =
+            if self.conf.plugin_pipeline_enabled { kernel_plugin_pipeline_left_out_interfaces(wanted, &desired) } else { Vec::new() };
         st.plugin_pipeline_active = self.conf.plugin_pipeline_enabled && kernel_plugin_pipeline_desired_has_hooks(&desired);
         if !st.plugin_pipeline_active {
             if let Err(err) = st.clear_plugin_pipeline_programs_from_collection_locked() {
@@ -649,6 +665,10 @@ impl TcRuntimeState {
         let chain = kernel_map_identity(pieces.prog_chain_v4);
         let fingerprint = kernel_plugin_pipeline_fingerprint(desired, &states, core);
         if fingerprint == self.plugin_pipeline_fingerprint && self.plugin_pipeline_prog_chain == chain && !self.plugin_pipeline_loaded.is_empty() {
+            refresh_plugin_object_versions(&mut self.plugin_pipeline_loaded, &plugin_versions(desired.iter().map(|item| &item.plugin)));
+            // The same hooks, but maybe another set of missing interfaces.
+            self.plugin_pipeline_desired = desired.to_vec();
+            self.plugin_runtime_snapshot = clone_plugin_runtime_snapshot(&self.plugin_pipeline_applied);
             return clone_plugin_runtime_snapshot(&self.plugin_runtime_snapshot);
         }
 
@@ -704,6 +724,7 @@ impl TcRuntimeState {
         self.plugin_pipeline_prog_chain = chain;
         self.plugin_pipeline_bank_switched_at = GoTime::now();
         self.plugin_runtime_snapshot = PluginRuntimeSnapshot { plugins: Some(states), surfaces: None };
+        self.plugin_pipeline_applied = clone_plugin_runtime_snapshot(&self.plugin_runtime_snapshot);
         drop(old_loaded);
         clone_plugin_runtime_snapshot(&self.plugin_runtime_snapshot)
     }
@@ -720,7 +741,7 @@ impl TcRuntimeState {
             return None;
         }
         let failures = loaded_plugin_catalog_failures(&self.plugin_pipeline_loaded, catalog, &desired_plugin_ids(desired), None)?;
-        let mut snapshot = clone_plugin_runtime_snapshot(&self.plugin_runtime_snapshot);
+        let mut snapshot = clone_plugin_runtime_snapshot(&self.plugin_pipeline_applied);
         let plugins = snapshot_plugins_mut(&mut snapshot);
         for (plugin_id, message) in failures {
             let state = plugins.entry(plugin_id).or_default();
@@ -748,7 +769,7 @@ impl TcRuntimeState {
             && !self.plugin_pipeline_loaded.is_empty()
             && kernel_plugin_pipeline_can_preserve_loaded_plugins(&self.plugin_pipeline_loaded, desired)
         {
-            let mut snapshot = clone_plugin_runtime_snapshot(&self.plugin_runtime_snapshot);
+            let mut snapshot = clone_plugin_runtime_snapshot(&self.plugin_pipeline_applied);
             let plugins = snapshot_plugins_mut(&mut snapshot);
             for item in desired {
                 let state = plugins.entry(item.plugin.id().to_string()).or_default();
@@ -827,12 +848,13 @@ impl TcRuntimeState {
         let mut programs: Vec<LoadedKernelPluginPipelineProgram> = Vec::new();
         for item in desired {
             for plan in &item.hooks {
+                let candidate = plan.object_candidate(&item.plugin.plugin_manifest__version);
                 let needs_plugin_ctx = object_needs_context.get(&plan.object_path).copied().unwrap_or(false);
                 let needs_policy = object_needs_policy.get(&plan.object_path).copied().unwrap_or(false);
                 let metadata_bindings =
                     object_metadata.get(&kernel_plugin_object_metadata_key(&plan.plugin_id, &plan.object_id, &plan.object_path)).cloned().unwrap_or_default();
                 let (previous, unchanged) = previous_kernel_plugin_pipeline_object(&self.plugin_pipeline_loaded, plan);
-                let object = load_plugin_object_with_handoff(&plan.plugin_id, &plan.object_id, previous, unchanged, &mut |previous, unchanged| {
+                let object = load_plugin_object_with_handoff(&candidate, previous, unchanged, &mut |previous, unchanged| {
                     load_plugin_object_for_pipeline(
                         &mut object_cache,
                         &plan.plugin_id,
@@ -844,6 +866,7 @@ impl TcRuntimeState {
                         needs_policy,
                         &metadata_bindings,
                         &plan.object_state_maps,
+                        &plan.idle_maps,
                         previous,
                         unchanged,
                     )
@@ -924,6 +947,7 @@ impl TcRuntimeState {
             );
         }
 
+        let versions = plugin_versions(desired.iter().map(|item| &item.plugin));
         let mut refs = Vec::with_capacity(object_cache.len());
         for item in &programs {
             let metadata_bindings =
@@ -938,12 +962,17 @@ impl TcRuntimeState {
             );
             let Some(object) = object_cache.get(&cache_key) else { continue };
             let Some(coll) = object.coll.clone() else { continue };
+            let version = versions.get(item.plan.plugin_id.as_str()).map(|version| version.to_string()).unwrap_or_default();
+            let previous = previous_kernel_plugin_pipeline_object(&self.plugin_pipeline_loaded, &item.plan).0;
             refs.push(LoadedPluginObjectRef {
                 plugin_id: item.plan.plugin_id.clone(),
+                stepped_back_from: plugin_object_stepped_back_from(&version, previous),
+                plugin_version: version,
                 object_id: item.plan.object_id.clone(),
                 object_path: item.plan.object_path.clone(),
                 object_sha256: item.plan.object_sha256.clone(),
                 state_maps: item.plan.object_state_maps.clone(),
+                idle_maps: item.plan.idle_maps.clone(),
                 migrations: object.migrations.clone(),
                 spec: Some(object.spec.clone()),
                 coll: Some(coll),
@@ -1008,6 +1037,7 @@ impl TcRuntimeState {
         self.plugin_pipeline_bank_switched_at = GoTime::default();
         self.plugin_pipeline_active = false;
         self.plugin_runtime_snapshot = PluginRuntimeSnapshot::default();
+        self.plugin_pipeline_applied = PluginRuntimeSnapshot::default();
     }
 
     /// Go `preservePluginPipelineForRebuildLocked`: independent handles of
@@ -1055,6 +1085,7 @@ impl TcRuntimeState {
                 prog_chain: self.plugin_pipeline_prog_chain,
                 bank_switched_at: self.plugin_pipeline_bank_switched_at.clone(),
                 snapshot: self.plugin_runtime_snapshot.clone(),
+                applied: self.plugin_pipeline_applied.clone(),
             }),
         })
     }
@@ -1071,6 +1102,7 @@ struct KernelPluginPipelineSaved {
     prog_chain: u32,
     bank_switched_at: GoTime,
     snapshot: PluginRuntimeSnapshot,
+    applied: PluginRuntimeSnapshot,
 }
 
 /// Go's returned `func(committed bool)` of
@@ -1100,6 +1132,7 @@ impl KernelPluginPipelineRebuildRestore {
         state.plugin_pipeline_prog_chain = previous.prog_chain;
         state.plugin_pipeline_bank_switched_at = previous.bank_switched_at;
         state.plugin_runtime_snapshot = previous.snapshot;
+        state.plugin_pipeline_applied = previous.applied;
     }
 
     /// Whether anything was kept (tests).
@@ -1230,7 +1263,8 @@ pub fn kernel_plugin_pipeline_resolve_explicit_attach_targets_with(
     let mut targets = KernelAttachmentRuleSets::default();
     let mut filtered = Vec::with_capacity(desired.len());
     for original in desired {
-        let mut item = KernelPluginPipelineDesiredPlugin { plugin: original.plugin, hooks: Vec::new(), warnings: original.warnings };
+        let mut item =
+            KernelPluginPipelineDesiredPlugin { plugin: original.plugin, hooks: Vec::new(), warnings: original.warnings, waiting: original.waiting };
         let mut item_targets = KernelAttachmentRuleSets::default();
         let mut resolution_errors: Vec<String> = Vec::new();
         for mut hook in original.hooks {
@@ -1274,6 +1308,8 @@ pub fn kernel_plugin_pipeline_resolve_explicit_attach_targets_with(
             }
             if !hook.interface_indexes.is_empty() {
                 item.hooks.push(hook);
+            } else {
+                item.waiting.extend(hook.interfaces);
             }
         }
         if item.hooks.is_empty() {
@@ -1285,6 +1321,47 @@ pub fn kernel_plugin_pipeline_resolve_explicit_attach_targets_with(
         filtered.push(item);
     }
     (filtered, targets)
+}
+
+/// The interfaces each hook names, with the ifindexes it runs on; none for
+/// the hooks that wait for theirs (not in Go).
+pub fn kernel_plugin_pipeline_named_interfaces(desired: &[KernelPluginPipelineDesiredPlugin]) -> Vec<(Vec<String>, Vec<u32>)> {
+    let mut out = Vec::new();
+    for item in desired {
+        out.extend(item.hooks.iter().map(|hook| (hook.interfaces.clone(), hook.interface_indexes.clone())));
+        out.push((item.waiting.clone(), Vec::new()));
+    }
+    out
+}
+
+/// The interfaces the hooks of each plugin name.
+pub fn kernel_plugin_pipeline_explicit_interfaces(desired: &[KernelPluginPipelineDesiredPlugin]) -> BTreeMap<String, Vec<String>> {
+    desired.iter().map(|item| (item.plugin.id().to_string(), item.hooks.iter().flat_map(|hook| hook.interfaces.clone()).collect())).collect()
+}
+
+/// Of the interfaces `wanted`, those of the plugins that are not in
+/// `resolved` because none of theirs exists: a plugin that runs keeps its
+/// own list ([`KernelPluginPipelineDesiredPlugin::waiting`]).
+pub fn kernel_plugin_pipeline_left_out_interfaces(mut wanted: BTreeMap<String, Vec<String>>, resolved: &[KernelPluginPipelineDesiredPlugin]) -> Vec<String> {
+    for item in resolved {
+        wanted.remove(item.plugin.id());
+    }
+    wanted.into_values().flatten().collect()
+}
+
+/// The interfaces of the hooks that were resolved to an ifindex which is
+/// `gone` by now, with those the other hooks of the same plugin wait for.
+pub fn kernel_plugin_pipeline_vanished_interfaces(desired: &[KernelPluginPipelineDesiredPlugin], gone: &dyn Fn(i64) -> bool) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in desired {
+        let vanished = item.hooks.iter().filter(|hook| hook.interface_indexes.iter().any(|index| gone(i64::from(*index))));
+        let names: Vec<String> = vanished.flat_map(|hook| hook.interfaces.clone()).collect();
+        if !names.is_empty() {
+            out.extend(names);
+            out.extend(item.waiting.iter().cloned());
+        }
+    }
+    out
 }
 
 /// Go `kernelPluginPipelineResolveExplicitAttachRuleSets`: the
@@ -1443,11 +1520,6 @@ pub fn kernel_plugin_pipeline_cmp(a: &KernelPluginPipelineHookPlan, b: &KernelPl
         &b.plugin_id,
         &b.hook_id,
     ))
-}
-
-/// Go `kernelPluginPipelineLess`.
-pub fn kernel_plugin_pipeline_less(a: &KernelPluginPipelineHookPlan, b: &KernelPluginPipelineHookPlan) -> bool {
-    kernel_plugin_pipeline_cmp(a, b) == std::cmp::Ordering::Less
 }
 
 /// Go `applyKernelPluginPipelineOrdering`: resolves before/after into
@@ -1733,6 +1805,7 @@ pub fn build_kernel_plugin_pipeline_desired_plugin(plugin: &LoadedPlugin) -> (Ke
             object_path: real_path,
             object_sha256: object.resolved_sha256.clone(),
             object_state_maps: object.state_maps.to_vec(),
+            idle_maps: hook.idle_maps.clone(),
             program_ref,
             program_section: program.section.clone(),
             stage,
@@ -1862,11 +1935,14 @@ pub fn previous_kernel_plugin_pipeline_object<'a>(
 
 /// Go `pluginPipelineMapReplacements`: the host-shared maps, plus the maps
 /// kept from the previous object: all of them when it is unchanged, the
-/// preserved state maps of a compatible contract otherwise.
+/// preserved state maps of a compatible contract otherwise. A map that
+/// becomes idle or stops being so (`idle`, see [`shrink_idle_plugin_maps`])
+/// is made anew in its other size.
 pub fn plugin_pipeline_map_replacements<'a>(
     spec: &CollectionSpec,
     shared: HashMap<String, &'a Map>,
     state_maps: &[PluginObjectStateMap],
+    idle: &[String],
     previous: Option<&'a LoadedPluginObjectRef>,
     unchanged: bool,
 ) -> Result<HashMap<String, &'a Map>> {
@@ -1874,7 +1950,7 @@ pub fn plugin_pipeline_map_replacements<'a>(
     let Some(previous) = previous else { return Ok(replacements) };
     let Some(previous_coll) = previous.coll.as_deref() else { return Ok(replacements) };
     if !unchanged {
-        return plugin_pipeline_versioned_map_replacements(spec, replacements, state_maps, previous, previous_coll);
+        return plugin_pipeline_versioned_map_replacements(spec, replacements, state_maps, idle, previous, previous_coll);
     }
     let names: Vec<&String> = previous_coll.maps.keys().filter(|name| !replacements.contains_key(name.as_str())).collect();
     for name in names {
@@ -1882,10 +1958,32 @@ pub fn plugin_pipeline_map_replacements<'a>(
         let Some(next_spec) = spec.maps.get(name) else {
             return Err(anyhow!("preserve plugin map {}: map is missing from the unchanged object", quote(name)));
         };
+        if resized_idle_plugin_map(name, idle, previous, next_spec, old_map) {
+            continue;
+        }
         next_spec.compatible(&old_map.descriptor()).map_err(|err| anyhow!("preserve plugin map {}: {err}", quote(name)))?;
         replacements.insert(name.clone(), old_map);
     }
     Ok(replacements)
+}
+
+/// Gives the maps a hook binding lists in `idle_maps` one entry each, so
+/// that a feature nobody turned on takes no memory. Only maps that start out
+/// empty, and none that the host shares with the object.
+pub fn shrink_idle_plugin_maps(spec: &mut CollectionSpec, shared: &HashMap<String, &Map>, idle: &[String]) {
+    for name in idle.iter().filter(|name| !shared.contains_key(name.as_str())) {
+        if let Some(map) = spec.maps.get_mut(name) {
+            if [MapType::HASH, MapType::LRU_HASH, MapType::PER_CPU_HASH, MapType::LPM_TRIE].contains(&map.map_type) {
+                map.max_entries = 1;
+            }
+        }
+    }
+}
+
+/// Whether the loaded map is the placeholder of one in use now, or the
+/// other way round.
+fn resized_idle_plugin_map(name: &String, idle: &[String], previous: &LoadedPluginObjectRef, next: &MapSpec, old: &Map) -> bool {
+    (idle.contains(name) || previous.idle_maps.contains(name)) && old.max_entries() != next.max_entries
 }
 
 /// Go `pluginPipelineVersionedMapReplacements`.
@@ -1893,6 +1991,7 @@ fn plugin_pipeline_versioned_map_replacements<'a>(
     spec: &CollectionSpec,
     mut replacements: HashMap<String, &'a Map>,
     state_maps: &[PluginObjectStateMap],
+    idle: &[String],
     previous: &LoadedPluginObjectRef,
     previous_coll: &'a Collection,
 ) -> Result<HashMap<String, &'a Map>> {
@@ -1929,6 +2028,9 @@ fn plugin_pipeline_versioned_map_replacements<'a>(
         let (Some(old_map), Some(next_spec)) = (previous_coll.maps.get(name), spec.maps.get(name)) else {
             return Err(anyhow!("preserve state map {}: map is missing from an object version", quote(name)));
         };
+        if resized_idle_plugin_map(name, idle, previous, next_spec, old_map) {
+            continue;
+        }
         next_spec
             .compatible(&old_map.descriptor())
             .map_err(|err| anyhow!("preserve state map {} schema version {}: {err}", quote(name), next_contract.schema_version))?;
@@ -1952,6 +2054,7 @@ pub fn load_plugin_object_for_pipeline(
     needs_policy: bool,
     metadata_bindings: &[KernelPluginPacketMetadataBinding],
     state_maps: &[PluginObjectStateMap],
+    idle_maps: &[String],
     previous: Option<&LoadedPluginObjectRef>,
     unchanged: bool,
 ) -> Result<LoadedPluginObject> {
@@ -1975,7 +2078,7 @@ pub fn load_plugin_object_for_pipeline(
         }
         return Ok(object.clone());
     }
-    let spec = load_verified_plugin_object_collection_spec(object_path, expected_sha256)
+    let mut spec = load_verified_plugin_object_collection_spec(object_path, expected_sha256)
         .map_err(|err| anyhow!("load plugin object spec {object_path}: {err:#}"))?;
     let Some(chain_spec) = spec.maps.get(KERNEL_TC_PROGRAM_CHAIN_MAP_NAME) else {
         return Err(anyhow!(
@@ -2032,8 +2135,9 @@ pub fn load_plugin_object_for_pipeline(
             }
         }
     }
+    shrink_idle_plugin_maps(&mut spec, &shared, idle_maps);
     let mut replacements =
-        plugin_pipeline_map_replacements(&spec, shared, state_maps, previous, unchanged).map_err(|err| anyhow!("load plugin object {object_path}: {err:#}"))?;
+        plugin_pipeline_map_replacements(&spec, shared, state_maps, idle_maps, previous, unchanged).map_err(|err| anyhow!("load plugin object {object_path}: {err:#}"))?;
     let migrations = plan_plugin_object_state_migrations(plugin_id, object_id, state_maps, previous.map(|p| p as &dyn PluginObjectMigrationRef))
         .map_err(|err| anyhow!("load plugin object {object_path}: {err:#}"))?;
     replacements.remove(KERNEL_TC_PACKET_METADATA_BINDINGS_MAP_NAME);
@@ -2556,6 +2660,7 @@ veer_gocompat::go_json_struct! {
         object_path: String => "object_path",
         object_sha256: String => "object_sha256" [omitempty],
         object_state_maps: Vec<PluginObjectStateMap> => "object_state_maps" [omitempty],
+        idle_maps: Vec<String> => "idle_maps" [omitempty],
         program_ref: String => "program_ref",
         program_section: String => "program_section",
         stage: String => "stage",
@@ -2621,6 +2726,7 @@ pub fn kernel_plugin_pipeline_fingerprint(
             object_path: kernel_plugin_pipeline_fingerprint_object_path(hook),
             object_sha256: hook.object_sha256.clone(),
             object_state_maps: hook.object_state_maps.clone(),
+            idle_maps: hook.idle_maps.clone(),
             program_ref: hook.program_ref.clone(),
             program_section: hook.program_section.clone(),
             stage: hook.stage.clone(),

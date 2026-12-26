@@ -22,7 +22,7 @@ use crate::dhcpv4_helpers::{
     u32_to_ipv4,
 };
 use crate::packet::{
-    build_packet_socket_equality_filter, BpfInstruction, PacketSocketEqualityCheck, PACKET_SOCKET_ETHER_TYPE_OFFSET,
+    build_untagged_packet_socket_filter, BpfInstruction, PacketSocketEqualityCheck, PACKET_SOCKET_ETHER_TYPE_OFFSET,
 };
 use crate::types::{
     build_interface_info_map, DHCPv4Config, DHCPv4RuntimeState, InterfaceInfo, NetInterface, MAX_DHCPV4_POOL_ADDRESSES,
@@ -287,7 +287,8 @@ pub fn parse_dhcpv4_message(packet: &[u8]) -> anyhow::Result<DHCPv4Message> {
 }
 
 /// Option 12 as a lease keeps it: without trailing NULs, 1 to 63 bytes of
-/// UTF-8 without control characters; anything else counts as no name. The
+/// UTF-8 without control characters and [invisible ones](is_invisible);
+/// anything else counts as no name. The
 /// client chooses it, so whoever turns it into a domain name has to check
 /// it against the rules for those.
 pub fn parse_dhcpv4_host_name(value: &[u8]) -> String {
@@ -297,9 +298,16 @@ pub fn parse_dhcpv4_host_name(value: &[u8]) -> String {
         return String::new();
     }
     match std::str::from_utf8(value) {
-        Ok(name) if !name.chars().any(char::is_control) => name.to_string(),
+        Ok(name) if !name.chars().any(|c| c.is_control() || is_invisible(c)) => name.to_string(),
         _ => String::new(),
     }
+}
+
+/// Characters that show nothing or change the order of the text around them:
+/// with these a device could look like another one in the panel. The joiners
+/// U+200C and U+200D are part of words in some scripts.
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{61c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
 }
 
 /// Go `buildManagedNetworkDHCPv4Option` (exported as `BuildDHCPv4Option`).
@@ -484,7 +492,7 @@ pub(crate) fn managed_network_dhcpv4_udp_checksum(src: Ipv4Addr, dst: Ipv4Addr, 
 
 /// Go `buildManagedNetworkDHCPv4SocketFilter`: IPv4, UDP, 68 -> 67 (IHL 5).
 pub(crate) fn build_managed_network_dhcpv4_socket_filter() -> Vec<BpfInstruction> {
-    build_packet_socket_equality_filter(&[
+    build_untagged_packet_socket_filter(&[
         PacketSocketEqualityCheck { offset: PACKET_SOCKET_ETHER_TYPE_OFFSET, size: 2, value: 0x0800 },
         PacketSocketEqualityCheck { offset: PACKET_SOCKET_IPV4_PROTOCOL_OFFSET, size: 1, value: IPV4_PROTOCOL_UDP.into() },
         PacketSocketEqualityCheck { offset: PACKET_SOCKET_IPV4_UDP_SOURCE_PORT_OFFSET, size: 2, value: DHCPV4_CLIENT_PORT.into() },
@@ -1245,7 +1253,8 @@ mod linux {
                         continue;
                     }
                     let frame = match read_dhcpv4_frame(socket.fd.as_raw_fd()) {
-                        Ok(frame) => frame,
+                        Ok(Some(frame)) => frame,
+                        Ok(None) => continue,
                         Err(err) if errno_is(&err, libc::EINTR) => {
                             if self.runner.stop.is_stopped() {
                                 return;
@@ -1333,15 +1342,17 @@ mod linux {
     }
 
     /// Go `readManagedNetworkDHCPv4Frame`: the next DHCPv4 frame without
-    /// blocking (EAGAIN once none is queued).
-    fn read_dhcpv4_frame(fd: i32) -> anyhow::Result<DHCPv4Frame> {
+    /// blocking (EAGAIN once none is queued). None when the first
+    /// READ_ATTEMPTS were something else: the other ports have their turn.
+    fn read_dhcpv4_frame(fd: i32) -> anyhow::Result<Option<DHCPv4Frame>> {
         let mut buf = vec![0u8; DHCPV4_MAX_MESSAGE_SIZE];
-        loop {
+        for _ in 0..sys::READ_ATTEMPTS {
             let n = sys::recv_dontwait(fd, &mut buf)?;
             if let Some(frame) = parse_dhcpv4_frame(&buf[..n]) {
-                return Ok(frame);
+                return Ok(Some(frame));
             }
         }
+        Ok(None)
     }
 
     /// Go `DHCPv4Manager`: one server per bridge.

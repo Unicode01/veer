@@ -25,7 +25,7 @@ fn tc_kernel_runtime_degraded_state_names_both_maps_and_the_hot_restart() {
     default_profile(|| {
         let state = tc_kernel_runtime_degraded_state(
             40000,
-            &caps(65536, 131072, 131072),
+            &caps(65536, 131072, 65536),
             &KernelRuntimeMapCountSnapshot::default(),
             0,
             0,
@@ -87,7 +87,7 @@ fn tc_kernel_runtime_degraded_state_uses_egress_nat_auto_map_floor() {
         let actual = (auto_floor / 2).max(1);
         let state = tc_kernel_runtime_degraded_state(
             128,
-            &caps(16384, actual, actual),
+            &caps(16384, actual, actual / 2),
             &KernelRuntimeMapCountSnapshot::default(),
             0,
             0,
@@ -99,6 +99,27 @@ fn tc_kernel_runtime_degraded_state_uses_egress_nat_auto_map_floor() {
         assert!(state.active, "auto floor={auto_floor} raises the desired capacity above actual={actual}");
         assert!(state.reason.contains(KERNEL_FLOWS_MAP_NAME) && state.reason.contains(KERNEL_NAT_PORTS_MAP_NAME), "{}", state.reason);
         assert!(state.reason.ends_with("restart is required to apply larger preserved maps without breaking active sessions"));
+    });
+}
+
+// NAT maps of half the flow map are what the engine wants; the maps of a
+// version that made both the same size, adopted by a hot restart, are more.
+// Not in Go.
+#[test]
+fn nat_maps_of_half_the_flow_map_are_not_degraded() {
+    default_profile(|| {
+        let floor = kernel_adaptive_egress_nat_auto_map_floor();
+        let counts = KernelRuntimeMapCountSnapshot::default();
+        for egress_nat in [false, true] {
+            for nat in [floor / 2, floor] {
+                let state =
+                    tc_kernel_runtime_degraded_state(128, &caps(16384, floor, nat), &counts, 0, 0, 0, egress_nat, true, KERNEL_RUNTIME_DEGRADED_SOURCE_HOT_RESTART);
+                assert_eq!(state, KernelRuntimeDegradedState::default(), "egress nat {egress_nat}, nat_ports capacity {nat}");
+            }
+            let state =
+                tc_kernel_runtime_degraded_state(128, &caps(16384, floor, floor / 2 - 1), &counts, 0, 0, 0, egress_nat, true, KERNEL_RUNTIME_DEGRADED_SOURCE_HOT_RESTART);
+            assert!(state.active && !state.reason.contains(KERNEL_FLOWS_MAP_NAME), "{state:?}");
+        }
     });
 }
 
@@ -262,7 +283,7 @@ fn configured_map_limits_take_the_egress_nat_floors() {
     default_profile(|| {
         let floor = kernel_adaptive_egress_nat_auto_map_floor();
         assert_eq!(tc_kernel_runtime_configured_map_limits(1, 0, 0, false), (1, 0, 0));
-        assert_eq!(tc_kernel_runtime_configured_map_limits(1, 0, 0, true), (1, floor, floor));
+        assert_eq!(tc_kernel_runtime_configured_map_limits(1, 0, 0, true), (1, floor, floor / 2));
     });
     assert!(!prepared_kernel_rules_need_egress_nat_auto_map_floors(&[]));
 }

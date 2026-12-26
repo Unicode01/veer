@@ -11,8 +11,10 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Result};
 use veer_gocompat::log;
 
+use crate::edition;
 use crate::gosync::Mutex;
 use crate::model::{Config, LoadedPlugin, PluginNativeWorkerState};
+use crate::plugin_builtin::{linked_library_plugin, LINKED_GROUP_PREFIX};
 use crate::plugin_control_runtime::{err_plugin_runtime_target_not_loaded, PluginControlManager};
 use crate::plugin_native_instance::{start_plugin_native_worker, PluginNativeInstance, PluginNativeWorker};
 use crate::plugin_native_manifest::{plugin_native_host_triple, PLUGIN_NATIVE_WORKER_DEDICATED, PLUGIN_NATIVE_WORKER_SHARED};
@@ -128,6 +130,15 @@ impl PluginNativeWorkerPool {
 
     /// Go `groupFor`.
     pub fn group_for(&self, plugin: &LoadedPlugin) -> String {
+        let group = self.group_name_for(plugin);
+        // Code in this binary runs in this process.
+        match linked_library_plugin(&plugin.native_library_path) {
+            Some(_) => format!("{LINKED_GROUP_PREFIX}{group}"),
+            None => group,
+        }
+    }
+
+    fn group_name_for(&self, plugin: &LoadedPlugin) -> String {
         let demoted = self.mu.lock().demoted.contains_key(plugin.id());
         let worker = match plugin.control() {
             Some(control) if !control.worker.is_empty() => control.worker.as_str(),
@@ -161,6 +172,9 @@ impl PluginNativeWorkerPool {
     /// instance in it.
     pub fn load(&self, plugin: &LoadedPlugin, hooks: PluginNativeInstanceHooks, deadline: Instant) -> Result<Arc<PluginNativeInstance>> {
         if plugin.native_library_path.is_empty() {
+            if !edition::PLUGIN_HOST {
+                return Err(anyhow!("plugin {} is not compiled into this build of veer", plugin.id()));
+            }
             let triple = plugin_native_host_triple();
             if triple.is_empty() {
                 return Err(super::plugin_native_worker::err_plugin_native_unsupported());

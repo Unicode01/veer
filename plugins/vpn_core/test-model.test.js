@@ -59,6 +59,14 @@ test('Xray is a core driver with exit and service roles but no control API',()=>
     assert.equal(M.profile({driver,slot:1,mtu:1420,upstream_interface:'eth0'},{},[],'home').controller,true);
     assert.equal(M.profile({driver,slot:1,mtu:1420,upstream_interface:'eth0',controller:false},{},[],'home').controller,false);
   }
+  // The kernel's TCP is an option of exits on these two cores, absent while off.
+  const tcp=(driver,extra)=>M.profile({driver,slot:1,mtu:1420,upstream_interface:'eth0',tun_interface:'tun0',tun_alias:'mine',...extra},{kernel_tcp:true},[],'home');
+  for(const driver of ['mihomo','sing_box']) {
+    assert.equal(tcp(driver,{kernel_tcp:true}).kernel_tcp,true);
+    assert.equal(Object.hasOwn(tcp(driver,{kernel_tcp:false}),'kernel_tcp'),false);
+    assert.equal(Object.hasOwn(tcp(driver,{kernel_tcp:true,role:'service'}),'kernel_tcp'),false);
+  }
+  for(const driver of ['xray','tun']) assert.equal(Object.hasOwn(tcp(driver,{kernel_tcp:true}),'kernel_tcp'),false);
   assert.throws(()=>M.profile({driver:'tun',role:'service'},{},[],'home'),/角色/);
   assert.throws(()=>M.profile({driver:'wireguard',role:'service'},{},[],'home'),/角色/);
 });
@@ -121,6 +129,16 @@ test('uploaded rule sets are recognised by name like the plugin does and get usa
   assert.equal(M.rulesetSnippet('nothing.bin'),'');
 });
 
+test('a node of a subscription does not pose as a target of rules', () => {
+  const t=(key,params)=>key.split('.').pop()+(params?':'+params.name:'');
+  const nodes=['HK','DIRECT','Auto','HK','GLOBAL','PASS'].map(name=>({name}));
+  const targets=driver=>M.ruleTargets(driver,['Auto','Media'],nodes,t).slice(3).map(target=>target.join('='));
+  assert.deepEqual(targets('mihomo'),['Auto=group:Auto','Media=group:Media','HK=node:HK']);
+  assert.deepEqual(targets('sing_box'),['Auto=group:Auto','Media=group:Media','HK=node:HK','GLOBAL=node:GLOBAL','PASS=node:PASS']);
+  // Without groups the core has one way out, whatever the nodes are called.
+  assert.deepEqual(M.ruleTargets('mihomo',[],nodes,t).map(target=>target[0]),['PROXY','DIRECT','REJECT']);
+});
+
 test('the card names the live node of strategy groups and keeps the applied one otherwise', () => {
   const t=(key,params)=>key+':'+params.path;
   // A single node, a chain: as applied.
@@ -133,6 +151,6 @@ test('the card names the live node of strategy groups and keeps the applied one 
   assert.equal(M.nodeLabel({name:'n'},t),'n');
   // The page reads it from inspect, in place, and again right after a switch.
   const app=fs.readFileSync(path.join(__dirname,'ui','app.js'),'utf8');
-  assert.match(app,/if \(slot\.node && view && view\.node\) \{const text=nodeText\(view\.node\);if\(slot\.node\.textContent!==text\)slot\.node\.textContent=text;\}/);
+  assert.match(app,/if \(slot\.node && view && view\.node\) setText\(slot\.node,nodeText\(view\.node\)\);/);
   assert.match(app,/say\('api\.switched',\{group,node:name\}\);await reloadApiGroups\(key\);\n\s+\/\/[^\n]*\n\s+refreshRuntime\(\)\.catch\(\(\)=>\{\}\);/);
 });

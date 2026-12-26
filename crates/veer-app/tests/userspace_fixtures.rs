@@ -8,6 +8,7 @@
 //! must match byte for byte. The IPC and handoff-marshal cases come from
 //! the Go file's LCG, which this file runs the same way; the parser cases
 //! carry their inputs.
+#![cfg(all(feature = "userspace-forward", feature = "sites"))]
 
 use std::sync::Arc;
 

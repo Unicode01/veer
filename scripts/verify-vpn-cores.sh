@@ -18,9 +18,28 @@
 #                         their GitHub releases, SHA-256 checked)
 #   VEER_PLUGIN_WORKER    the plugin worker (default
 #                         internal/app/pluginworker/<triple>/veer-plugin-worker)
+#   VEER_VPN_PLUGIN_TEST  the vpn_core library test binary (cargo test
+#                         --no-run --lib -p veer-plugin-vpn-core): its
+#                         real-core tests (configuration checks, rule sets
+#                         reloaded in running cores) run from it
 # With all three binaries given, the source checks (the vpn_core Node test,
-# its real-core configuration check, the native plugin build) are skipped.
+# its real-core tests unless VEER_VPN_PLUGIN_TEST is given, the native
+# plugin build) are skipped.
+#
+# usage: verify-vpn-cores.sh [all|cores|multi-exit]
+#   cores       the plugin's real-core tests, the in-process tests, the core
+#               and chained-exit daemon tests and the delegated-cgroup limits
+#   multi-exit  the multi-exit daemon test
+#   all         both (default); CI runs the two in parallel
 set -eu
+
+PART=${1:-all}
+case "$PART" in
+    all) driver_tests='TestVPNCoreLinuxIntegration|TestVPNMultiExitLinuxIntegration|TestVPNChainedExitLinuxIntegration' ;;
+    cores) driver_tests='TestVPNCoreLinuxIntegration|TestVPNChainedExitLinuxIntegration' ;;
+    multi-exit) driver_tests='TestVPNMultiExitLinuxIntegration' ;;
+    *) echo "usage: $0 [all|cores|multi-exit]" >&2; exit 2 ;;
+esac
 
 ROOT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 # shellcheck source=/dev/null
@@ -60,11 +79,29 @@ target_dir() {
 APP_TEST=${VEER_VPN_APP_TEST:-}
 DRIVER=${VEER_VPN_TEST_BINARY:-}
 VEER=${FORWARD_PERF_BINARY:-}
+PLUGIN_TEST=${VEER_VPN_PLUGIN_TEST:-}
 if [ -z "$APP_TEST" ] || [ -z "$DRIVER" ] || [ -z "$VEER" ]; then
     node --test plugins/vpn_core/test-share.test.js
     # The native control side generates the core configurations the cores check.
-    cargo test --locked -p veer-plugin-vpn-core generated_configurations_pass_the_real_core_check
+    if [ -z "$PLUGIN_TEST" ] && [ "$PART" != multi-exit ]; then
+        cargo test --locked -p veer-plugin-vpn-core --lib real_core
+    fi
     bash scripts/build-native-plugins.sh
+fi
+if [ -n "$PLUGIN_TEST" ] && [ "$PART" != multi-exit ]; then
+    (
+        cd "$ROOT_DIR/plugins/vpn_core"
+        # generated_configurations_pass_the_real_core_check,
+        # rule_set_configurations_pass_the_real_core_check_in_a_work_dir,
+        # real_cores_load_a_changed_rule_set_and_keep_their_connections
+        "$PLUGIN_TEST" real_core --nocapture --test-threads=1 >"$WORK_DIR/core-check.log" 2>&1
+    ) || { cat "$WORK_DIR/core-check.log"; exit 1; }
+    cat "$WORK_DIR/core-check.log"
+    if ! grep -q '^test result: ok. 3 passed; 0 failed' "$WORK_DIR/core-check.log" ||
+        [ "$(grep -c 'rule sets reloaded in the running core' "$WORK_DIR/core-check.log")" != 2 ]; then
+        echo 'the real-core tests of the plugin did not all run' >&2
+        exit 1
+    fi
 fi
 if [ -z "$APP_TEST" ]; then
     APP_TEST=$(cargo test --locked --no-run --lib -p veer-app --message-format=json-render-diagnostics |
@@ -101,18 +138,21 @@ export VEER_PLUGIN_WORKER="${VEER_PLUGIN_WORKER:-$ROOT_DIR/internal/app/pluginwo
 # VEER_TEST_XRAY_RELEASES). They run in the private-namespace wrapper (the
 # rollback test makes a dummy link; Go re-ran itself under unshare --net
 # for it).
-sh "$ROOT_DIR/crates/veer-app/tests/gocompat/netns_wrap.sh" --tag vpn-cores --mask-udev -- \
-    env VEER_RUN_VPN_CORE_TESTS=1 "$APP_TEST" --include-ignored --test-threads=1 \
-    plugin_control_process::tests:: plugin_process_handoff_linux::tests:: plugin_process_binaries::tests:: \
-    kernel_runtime_linux::tests::root_vpn_multi_exit_tc_attachment_rollback \
-    --skip process_handoff_interop --skip https_fetcher_follows_a_real_release \
-    --skip xray_release_installs_switches_and_rolls_back
+if [ "$PART" != multi-exit ]; then
+    sh "$ROOT_DIR/crates/veer-app/tests/gocompat/netns_wrap.sh" --tag vpn-cores --mask-udev -- \
+        env VEER_RUN_VPN_CORE_TESTS=1 "$APP_TEST" --include-ignored --test-threads=1 \
+        plugin_control_process::tests:: plugin_process_handoff_linux::tests:: plugin_process_binaries::tests:: \
+        kernel_runtime_linux::tests::root_vpn_multi_exit_tc_attachment_rollback \
+        --skip process_handoff_interop --skip https_fetcher_follows_a_real_release \
+        --skip xray_release_installs_switches_and_rolls_back
+fi
 # The tests that drive a daemon: the Rust veer through its API.
 (
     cd "$ROOT_DIR/internal/app"
-    VEER_RUN_VPN_CORE_TESTS=1 "$DRIVER" -test.run='^(TestVPNCoreLinuxIntegration|TestVPNMultiExitLinuxIntegration|TestVPNChainedExitLinuxIntegration)$' \
+    VEER_RUN_VPN_CORE_TESTS=1 "$DRIVER" -test.run="^($driver_tests)\$" \
         -test.count=1 -test.v -test.timeout=20m
 )
+[ "$PART" != multi-exit ] || exit 0
 # A service-owned delegated cgroup lets the strict test verify real quotas,
 # rather than silently degrading in the runner's shared cgroup.
 cp "$APP_TEST" "$WORK_DIR/veer-app.test"

@@ -26,7 +26,9 @@ use veer_gocompat::strings::to_lower;
 use veer_gocompat::time::{GoDuration, GoTime};
 
 use crate::config::{go_trim_space, normalize_plugins_dir};
+use crate::edition;
 use crate::model::{Config, LoadedPlugin, PluginCatalog, PluginCatalogHotReload, PluginCatalogUpdate};
+use crate::plugin_builtin::{linked_plugins_fingerprint, write_linked_plugins};
 use crate::plugin_catalog_watch::{open_plugin_catalog_watcher, plugin_catalog_watch_healthy, plugin_catalog_watch_take_change, PluginCatalogWatcher};
 use crate::plugin_paths::path_within_root;
 use crate::plugin_runtime::{load_plugin_catalog, plugin_id_matches, reserved_builtin_plugin_id, PLUGIN_OBJECT_MAX_SIZE, PLUGIN_STATUS_ERROR};
@@ -381,7 +383,8 @@ impl PluginCatalogFingerprintCache {
 /// Go `buildPluginCatalogFingerprint`.
 pub fn build_plugin_catalog_fingerprint(cfg: Option<&Config>) -> (String, Option<anyhow::Error>) {
     match cfg {
-        Some(cfg) if cfg.plugins_enabled() => build_plugin_directory_fingerprint(&normalize_plugins_dir(&cfg.plugins_dir)),
+        Some(cfg) if cfg.plugins_enabled() && edition::PLUGIN_HOST => build_plugin_directory_fingerprint(&normalize_plugins_dir(&cfg.plugins_dir)),
+        Some(cfg) if cfg.plugins_enabled() => (linked_plugins_fingerprint(), None),
         _ => ("plugins-disabled".to_string(), None),
     }
 }
@@ -553,8 +556,14 @@ fn hex(hash: Sha256) -> String {
 
 // ---- snapshots ----
 
+/// Whether `dir` is named like a private copy of the plugins directory.
+pub fn is_plugin_catalog_snapshot(dir: &str) -> bool {
+    filepath_base(dir).starts_with(PLUGIN_CATALOG_SNAPSHOT_PREFIX)
+}
+
 /// Go `snapshotPluginCatalogDirectory`: a private copy of the plugins
-/// directory whose fingerprint did not change while it was made (up to
+/// directory, with the plugins linked into this binary added, whose
+/// fingerprint did not change while it was made (up to
 /// three attempts). Returns the directory and fingerprint, and the error
 /// with the fingerprint Go reported alongside it.
 pub fn snapshot_plugin_catalog_directory(cfg: Option<&Config>) -> (String, String, Option<anyhow::Error>) {
@@ -572,7 +581,8 @@ pub fn snapshot_plugin_catalog_directory(cfg: Option<&Config>) -> (String, Strin
             Err(err) => return (String::new(), before, Some(anyhow!("create plugin catalog snapshot: {err}"))),
         };
         let root = normalize_plugins_dir(&cfg.plugins_dir);
-        if let Err(err) = copy_plugin_catalog_directory(&root, &dir) {
+        let copied = if edition::PLUGIN_HOST { copy_plugin_catalog_directory(&root, &dir) } else { Ok(()) };
+        if let Err(err) = copied.and_then(|()| write_linked_plugins(&dir)) {
             let _ = remove_plugin_catalog_snapshot(&dir);
             return (String::new(), before, Some(err));
         }
@@ -686,7 +696,7 @@ pub fn copy_plugin_catalog_file(source_path: &str, target_path: &str, mode: u32)
 /// temporary directory are removed.
 pub fn remove_plugin_catalog_snapshot(dir: &str) -> Result<()> {
     let dir = go_trim_space(dir);
-    if dir.is_empty() || !filepath_base(dir).starts_with(PLUGIN_CATALOG_SNAPSHOT_PREFIX) {
+    if dir.is_empty() || !is_plugin_catalog_snapshot(dir) {
         return Ok(());
     }
     let abs_temp = abs(&std::env::temp_dir().to_string_lossy())?;
@@ -1052,7 +1062,7 @@ impl PmState {
     /// manager's).
     pub fn should_check_plugin_catalog_drift_locked(&mut self, cfg: Option<&Config>, now: GoTime) -> bool {
         let Some(cfg) = cfg else { return false };
-        if !cfg.plugins_enabled() || self.plugin_catalog.plugin_catalog_scan_running {
+        if !edition::PLUGIN_HOST || !cfg.plugins_enabled() || self.plugin_catalog.plugin_catalog_scan_running {
             return false;
         }
         let now = if now.is_zero() { GoTime::now() } else { now };
@@ -1257,11 +1267,6 @@ impl ProcessManager {
         true
     }
 
-    /// Go `applyPluginCatalogUpdate`: every pending update.
-    pub fn apply_plugin_catalog_update(&self) -> Result<()> {
-        self.apply_plugin_catalog_update_selection(None)
-    }
-
     /// Go `applyPluginCatalogUpdateSelection`: a new snapshot (or, with a
     /// selection that leaves updates out, the applied one with the selected
     /// plugins merged in), validated with registration, applied with a full
@@ -1407,7 +1412,7 @@ impl ProcessManager {
     /// Go `snapshotPluginCatalogHotReloadStatus`: the `hot_reload` part of
     /// the catalog the API serves.
     pub fn snapshot_plugin_catalog_hot_reload_status(&self) -> PluginCatalogHotReload {
-        let enabled = self.cfg.as_deref().is_some_and(|cfg| cfg.plugins_enabled());
+        let enabled = edition::PLUGIN_HOST && self.cfg.as_deref().is_some_and(|cfg| cfg.plugins_enabled());
         let st = self.state.lock();
         let state = &st.plugin_catalog;
         let applied = go_trim_space(&state.plugin_catalog_applied_fingerprint).to_string();

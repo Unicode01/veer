@@ -6,9 +6,11 @@
 //! plugin directory (no symlinks, regular files only), and the bounded
 //! write of an uploaded file with its sha256.
 
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::rc::Rc;
 
 use anyhow::{anyhow, Result};
 use sha2::{Digest, Sha256};
@@ -76,6 +78,49 @@ pub fn write_bounded_plugin_package_file(reader: &mut dyn Read, destination: &st
     Ok((hasher.finalize().iter().map(|b| format!("{b:02x}")).collect(), written))
 }
 
+/// The most a tar archive may hold in front of an entry: its header, a long
+/// name, a list of attributes.
+const TAR_HEADERS_MAX_BYTES: u64 = 64 << 10;
+
+/// The reader under a tar archive, which ends in an error at headers larger
+/// than [`TAR_HEADERS_MAX_BYTES`]. The tar crate reads a long name or a list
+/// of attributes into memory, whatever size it says it has, before it returns
+/// the entry, so checks of the entry come too late.
+pub(crate) struct TarInput<R> {
+    inner: R,
+    left: Rc<Cell<u64>>,
+}
+
+impl<R: Read> Read for TarInput<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let most = buf.len().min(self.left.get().try_into().unwrap_or(usize::MAX));
+        if most == 0 && !buf.is_empty() {
+            return Err(io::Error::other(format!("tar headers are larger than {TAR_HEADERS_MAX_BYTES} bytes")));
+        }
+        let n = self.inner.read(&mut buf[..most])?;
+        self.left.set(self.left.get() - n as u64);
+        Ok(n)
+    }
+}
+
+/// How far a tar archive may be read ([`bounded_tar`]).
+pub(crate) struct TarAllowance(Rc<Cell<u64>>);
+
+impl TarAllowance {
+    /// Called for each entry before the next: lets its `size` bytes be read,
+    /// or skipped, and the headers after them.
+    pub fn entry(&self, size: u64) {
+        self.0.set(size.saturating_add(512 + TAR_HEADERS_MAX_BYTES));
+    }
+}
+
+/// The tar archive `input` holds, for a caller that tells the allowance of
+/// every entry it gets.
+pub(crate) fn bounded_tar<R: Read>(input: R) -> (tar::Archive<TarInput<R>>, TarAllowance) {
+    let left = Rc::new(Cell::new(TAR_HEADERS_MAX_BYTES));
+    (tar::Archive::new(TarInput { inner: input, left: left.clone() }), TarAllowance(left))
+}
+
 /// Go `extractPluginPackageArchive`: the archive's one top-level directory,
 /// extracted beneath `destination`.
 pub fn extract_plugin_package_archive(archive_path: &str, destination: &str) -> Result<String> {
@@ -101,7 +146,7 @@ pub fn extract_plugin_package_archive(archive_path: &str, destination: &str) -> 
     let gz = flate2::read::MultiGzDecoder::new(archive);
     mkdir_all_private(destination).map_err(|err| path_error("mkdir", destination, err))?;
     let abs_destination = filepath_abs(destination)?;
-    let mut reader = tar::Archive::new(gz);
+    let (mut reader, allowance) = bounded_tar(gz);
     let mut seen = std::collections::HashSet::new();
     let mut top_levels = std::collections::BTreeSet::new();
     let mut entry_count = 0usize;
@@ -113,6 +158,15 @@ pub fn extract_plugin_package_archive(archive_path: &str, destination: &str) -> 
         if entry_count > PLUGIN_PACKAGE_MAX_ENTRIES {
             return Err(anyhow!("plugin package contains more than {PLUGIN_PACKAGE_MAX_ENTRIES} entries"));
         }
+        // The size as the archive is read by, which attributes may set apart
+        // from the one in the header. It counts for an entry nothing is
+        // written of too: that is unpacked to be read past.
+        let size = i64::try_from(entry.size()).unwrap_or(i64::MAX);
+        if size > PLUGIN_PACKAGE_MAX_EXTRACTED_BYTES - extracted_bytes {
+            return Err(anyhow!("plugin package extracted content exceeds {PLUGIN_PACKAGE_MAX_EXTRACTED_BYTES} bytes"));
+        }
+        extracted_bytes += size;
+        allowance.entry(size as u64);
         let header_name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
         let name = normalize_plugin_package_entry_name(&header_name)?;
         if name.is_empty() {
@@ -133,14 +187,9 @@ pub fn extract_plugin_package_archive(archive_path: &str, destination: &str) -> 
         match kind.as_byte() {
             b'5' => mkdir_all_private(&target).map_err(|err| anyhow!("create directory {}: {}", quote(&name), veer_gocompat::os::PathError::new("mkdir", &target, err)))?,
             b'0' | 0 => {
-                let size = entry.header().size().unwrap_or(0) as i64;
-                if !(0..=PLUGIN_PACKAGE_MAX_ENTRY_BYTES).contains(&size) {
+                if size > PLUGIN_PACKAGE_MAX_ENTRY_BYTES {
                     return Err(anyhow!("plugin package entry {} exceeds {PLUGIN_PACKAGE_MAX_ENTRY_BYTES} bytes", quote(&name)));
                 }
-                if extracted_bytes > PLUGIN_PACKAGE_MAX_EXTRACTED_BYTES - size {
-                    return Err(anyhow!("plugin package extracted content exceeds {PLUGIN_PACKAGE_MAX_EXTRACTED_BYTES} bytes"));
-                }
-                extracted_bytes += size;
                 if let Some(parent) = Path::new(&target).parent() {
                     mkdir_all_private(&parent.to_string_lossy()).map_err(|err| path_error("mkdir", &parent.to_string_lossy(), err))?;
                 }
@@ -217,10 +266,7 @@ pub fn portable_plugin_package_path_component(component: &str) -> bool {
     let upper = base.to_ascii_uppercase();
     match upper.as_str() {
         "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" => false,
-        _ => {
-            let bytes = upper.as_bytes();
-            bytes.len() != 4 || (&upper[..3] != "COM" && &upper[..3] != "LPT") || !(b'1'..=b'9').contains(&bytes[3])
-        }
+        _ => !matches!(upper.as_bytes(), [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']),
     }
 }
 
@@ -298,5 +344,7 @@ pub fn remove_plugin_package_managed_path(root: &str, target: &str) -> Result<()
     result.map_err(|err| path_error("unlinkat", &abs_target, err))
 }
 
+#[cfg(test)]
+pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;

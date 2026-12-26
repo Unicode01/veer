@@ -25,6 +25,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::edition;
 use crate::gosync::{Condvar, Mutex};
 
 use veer_gocompat::log;
@@ -39,13 +40,14 @@ use crate::kernel_runtime_recovery::{
     kernel_attachment_heal_outcome_summary, next_kernel_attachment_heal_state, snapshot_kernel_attachment_health, summarize_kernel_attachment_heal_results,
     summarize_unhealthy_kernel_attachments,
 };
+use crate::kernel_runtime::PluginHookLinks;
 use crate::kernel_runtime_view::snapshot_kernel_runtime_engines;
 use crate::kernel_runtime_pressure::KernelRuntimePressureLevel;
 use crate::plugin_hot_reload::PLUGIN_CATALOG_DRIFT_SAFETY_EVERY;
 use crate::plugin_package_probation::{plugin_package_probation_check_idle, PLUGIN_PACKAGE_PROBATION_CHECK_EVERY, PLUGIN_PACKAGE_PROBATION_IDLE_RECHECK_EVERY};
 use crate::plugin_package_trust::plugin_package_state_generation;
 use crate::procmgr::{
-    PmState, ProcessManager, WorkerInfo, KERNEL_ATTACHMENT_CHECK_EVERY, KERNEL_DEGRADED_REBUILD_COOLDOWN, KERNEL_FALLBACK_RETRY_INTERVAL,
+    KernelState, PmState, ProcessManager, WorkerInfo, KERNEL_ATTACHMENT_CHECK_EVERY, KERNEL_DEGRADED_REBUILD_COOLDOWN, KERNEL_FALLBACK_RETRY_INTERVAL,
     KERNEL_STATS_REFRESH_INTERVAL, MANAGED_NETWORK_DRIFT_CHECK_EVERY, MANAGED_NETWORK_DRIFT_SAFETY_EVERY, MANAGED_NETWORK_RELOAD_DEBOUNCE,
     REDISTRIBUTE_RETRY_DELAY, WORKER_KIND_RANGE, WORKER_KIND_RULE, WORKER_KIND_SHARED,
 };
@@ -65,6 +67,10 @@ use crate::kernel_runtime_view::kernel_runtime_idle_degraded_rebuild_reason;
 /// The monitor's tick while something needs watching, and the shortest
 /// time between two passes.
 pub const MONITOR_INTERVAL: GoDuration = GoDuration::from_secs(2);
+
+/// How long an interface whose plugin hook a full re-evaluation could not
+/// attach waits for the next one, unless something changes on it.
+pub const PLUGIN_HOOK_RETRY_EVERY: GoDuration = GoDuration::from_secs(300);
 
 /// The longest the monitor sleeps when nothing is due sooner: the pressure
 /// sampler's idle interval (20 s), which a pass refreshes.
@@ -94,12 +100,9 @@ impl MonitorWake {
     /// Waits until `deadline` or a wake after `seen`; the generation then.
     pub fn wait_until(&self, seen: u64, deadline: Instant) -> u64 {
         let mut generation = self.generation.lock();
-        while *generation == seen {
-            let (next, timed_out) = self.cond.wait_until(generation, deadline);
-            generation = next;
-            if timed_out {
-                break;
-            }
+        // By the clock: a timed wait may end early, as on a busy Windows.
+        while *generation == seen && Instant::now() < deadline {
+            (generation, _) = self.cond.wait_until(generation, deadline);
         }
         *generation
     }
@@ -151,8 +154,7 @@ impl PmState {
                 due.push(due_after(&self.kernel_retry.kernel_retry_at, KERNEL_FALLBACK_RETRY_INTERVAL, now));
             }
             let ks = &self.kernel_stats;
-            let owners = !k.kernel_rules.is_empty() || !k.kernel_ranges.is_empty() || !k.kernel_egress_nats.is_empty();
-            if owners && !ks.kernel_stats_demand_at.is_zero() && now.sub(&ks.kernel_stats_demand_at) <= crate::procmgr::KERNEL_STATS_DEMAND_WINDOW {
+            if k.has_stats_owners() && !ks.kernel_stats_demand_at.is_zero() && now.sub(&ks.kernel_stats_demand_at) <= crate::procmgr::KERNEL_STATS_DEMAND_WINDOW {
                 due.push(due_after(&ks.kernel_stats_at, KERNEL_STATS_REFRESH_INTERVAL, now));
             }
         }
@@ -162,9 +164,11 @@ impl PmState {
             due.push(due_after(&catalog.plugin_catalog_check_at, PLUGIN_CATALOG_DRIFT_SAFETY_EVERY, now));
         }
         let pr = &self.plugin_reconcile;
-        let probation_idle = plugin_package_probation_check_idle(pr.plugin_probation_idle.as_ref(), plugin_package_state_generation(), now);
-        let probation_every = if probation_idle { PLUGIN_PACKAGE_PROBATION_IDLE_RECHECK_EVERY } else { PLUGIN_PACKAGE_PROBATION_CHECK_EVERY };
-        due.push(due_after(&pr.plugin_probation_check_at, probation_every, now));
+        if edition::PLUGIN_HOST {
+            let probation_idle = plugin_package_probation_check_idle(pr.plugin_probation_idle.as_ref(), plugin_package_state_generation(), now);
+            let probation_every = if probation_idle { PLUGIN_PACKAGE_PROBATION_IDLE_RECHECK_EVERY } else { PLUGIN_PACKAGE_PROBATION_CHECK_EVERY };
+            due.push(due_after(&pr.plugin_probation_check_at, probation_every, now));
+        }
         if !go_trim_space(&pr.plugin_reconcile_last_error).is_empty() {
             due.push(if pr.plugin_reconcile_next_retry_at.is_zero() { GoDuration(0) } else { pr.plugin_reconcile_next_retry_at.sub(now) });
         }
@@ -174,6 +178,26 @@ impl PmState {
         }
         let earliest = due.into_iter().min().unwrap_or(MONITOR_IDLE_MAX);
         earliest.max(MONITOR_INTERVAL).min(MONITOR_IDLE_MAX)
+    }
+}
+
+impl KernelState {
+    /// Notes where the plugin hooks run. The interfaces that need a full
+    /// re-evaluation now because their hook is missing: a hook goes by
+    /// ifindex, and no rule, NAT or egress target has to use the interface.
+    /// Each set is asked for once, then every PLUGIN_HOOK_RETRY_EVERY.
+    pub fn note_plugin_hook_links(&mut self, links: PluginHookLinks, now: &GoTime) -> Vec<String> {
+        self.plugin_hook_links = links.names;
+        let asked = links.unhooked == self.unhooked_links && now.sub(&self.unhooked_links_at) < PLUGIN_HOOK_RETRY_EVERY;
+        if links.unhooked.is_empty() || asked {
+            if links.unhooked.is_empty() {
+                self.unhooked_links.clear();
+            }
+            return Vec::new();
+        }
+        self.unhooked_links = links.unhooked;
+        self.unhooked_links_at = now.clone();
+        self.unhooked_links.keys().cloned().collect()
     }
 }
 
@@ -312,7 +336,8 @@ impl ProcessManager {
     /// See [`PmState::monitor_next_delay_locked`]. Also hands the plugin
     /// directory watch (which a pass may have opened) the wake.
     pub fn monitor_next_delay(&self) -> GoDuration {
-        let plugins_enabled = self.cfg.as_deref().is_some_and(|cfg| cfg.plugins_enabled());
+        // Without a plugin host there is no directory to watch.
+        let plugins_enabled = edition::PLUGIN_HOST && self.cfg.as_deref().is_some_and(|cfg| cfg.plugins_enabled());
         let st = self.state.lock();
         if let Some(watch) = &st.plugin_catalog.plugin_catalog_watch {
             let wake = self.monitor_wake.clone();
@@ -399,7 +424,7 @@ impl ProcessManager {
                 st.plugin_catalog.plugin_catalog_check_at = now.clone();
             }
             let probation_at = &st.plugin_reconcile.plugin_probation_check_at;
-            if probation_at.is_zero() || now.sub(probation_at) >= PLUGIN_PACKAGE_PROBATION_CHECK_EVERY {
+            if edition::PLUGIN_HOST && (probation_at.is_zero() || now.sub(probation_at) >= PLUGIN_PACKAGE_PROBATION_CHECK_EVERY) {
                 check_plugin_probations = true;
                 st.plugin_reconcile.plugin_probation_check_at = now.clone();
             }
@@ -520,6 +545,15 @@ impl ProcessManager {
                 kernel_attachment_recovered = recovered;
                 attempt_kernel_attachment_heal = attempt;
                 k.kernel_attachment_heal_at = heal_at;
+                drop(st);
+                #[cfg(target_os = "linux")]
+                rt.repair_device_v6();
+                let hook_links = rt.plugin_hook_links();
+                let unhooked = self.state.lock().kernel.note_plugin_hook_links(hook_links, &now);
+                if !unhooked.is_empty() {
+                    log::printf!("kernel dataplane self-heal: no plugin hook on {}; scheduling full re-evaluation", unhooked.join(", "));
+                    self.request_redistribute_workers(GoDuration(0));
+                }
             }
             if self.plugin_runtime().and_then(|rt| rt.as_health()).is_some_and(|health| !health.plugin_dataplane_healthy()) {
                 repair_plugin_dataplane = true;
@@ -615,7 +649,7 @@ impl ProcessManager {
         if !kernel_attachment_recovered.is_empty() {
             log::printf!("kernel dataplane attachments recovered: {kernel_attachment_recovered}");
         }
-        if retry_kernel_fallbacks {
+        if retry_kernel_fallbacks && self.kernel_may_take_a_waiting_owner() {
             self.request_redistribute_workers(REDISTRIBUTE_RETRY_DELAY);
         }
         if recover_pressure_fallbacks {
@@ -648,10 +682,10 @@ impl ProcessManager {
         if check_managed_runtime_drift {
             self.detect_managed_network_runtime_drift();
         }
-        if check_plugin_catalog_drift {
+        if edition::PLUGIN_HOST && check_plugin_catalog_drift {
             self.start_plugin_catalog_drift_check();
         }
-        if check_plugin_probations {
+        if edition::PLUGIN_HOST && check_plugin_probations {
             self.check_plugin_package_probations(&now);
         }
 

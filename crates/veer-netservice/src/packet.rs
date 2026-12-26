@@ -11,6 +11,9 @@ pub(crate) const PACKET_SOCKET_IPV6_ICMP_TYPE_OFFSET: u32 = 14 + 40;
 pub(crate) const PACKET_SOCKET_IPV6_UDP_SOURCE_PORT_OFFSET: u32 = 14 + 40;
 pub(crate) const PACKET_SOCKET_IPV6_UDP_DEST_PORT_OFFSET: u32 = 14 + 42;
 pub(crate) const PACKET_SOCKET_ACCEPT_BYTES: u32 = 0xffff;
+/// The VLAN tag of a frame, which the kernel takes out of it before a packet
+/// socket sees it (`SKF_AD_OFF + SKF_AD_VLAN_TAG`, linux/filter.h).
+pub(crate) const PACKET_SOCKET_VLAN_TAG: u32 = 0xffff_f000 + 44;
 
 /// The `golang.org/x/net/bpf` instructions the filters use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +22,8 @@ pub enum BpfInstruction {
     LoadAbsolute { off: u32, size: usize },
     /// `bpf.JumpIf{Cond: bpf.JumpEqual, Val, SkipTrue, SkipFalse}`.
     JumpIfEqual { val: u32, skip_true: u8, skip_false: u8 },
+    /// `bpf.ALUOpConstant{Op: bpf.ALUOpAnd, Val}`.
+    AndConstant { val: u32 },
     /// `bpf.RetConstant{Val}`.
     RetConstant { val: u32 },
 }
@@ -34,7 +39,7 @@ pub struct SockFilter {
 
 /// `bpf.Assemble`.
 pub fn assemble_filter(insts: &[BpfInstruction]) -> anyhow::Result<Vec<SockFilter>> {
-    const LD_ABS: u16 = 0x00 | 0x20; // BPF_LD | BPF_ABS
+    const LD_ABS: u16 = 0x20; // BPF_LD (0) | BPF_ABS
     insts
         .iter()
         .enumerate()
@@ -57,6 +62,7 @@ pub fn assemble_filter(insts: &[BpfInstruction]) -> anyhow::Result<Vec<SockFilte
             BpfInstruction::JumpIfEqual { val, skip_true, skip_false } => {
                 Ok(SockFilter { code: 0x05 | 0x10, jt: skip_true, jf: skip_false, k: val })
             }
+            BpfInstruction::AndConstant { val } => Ok(SockFilter { code: 0x04 | 0x50, jt: 0, jf: 0, k: val }),
             BpfInstruction::RetConstant { val } => Ok(SockFilter { code: 0x06, jt: 0, jf: 0, k: val }),
         })
         .collect()
@@ -91,13 +97,34 @@ pub fn build_packet_socket_equality_filter(checks: &[PacketSocketEqualityCheck])
     insts
 }
 
-/// Runs a filter over frame as `bpf.VM.Run` does (a load past the end of the
-/// frame rejects it). For tests.
+/// The same for frames without a VLAN tag, or with priority only (VLAN 0).
+/// A frame of another VLAN looks like one of the interface's own network
+/// otherwise, although the answer to it would go out untagged.
+pub(crate) fn build_untagged_packet_socket_filter(checks: &[PacketSocketEqualityCheck]) -> Vec<BpfInstruction> {
+    let rest = build_packet_socket_equality_filter(checks);
+    let mut insts = vec![
+        BpfInstruction::LoadAbsolute { off: PACKET_SOCKET_VLAN_TAG, size: 4 },
+        BpfInstruction::AndConstant { val: 0x0fff },
+        BpfInstruction::JumpIfEqual { val: 0, skip_true: 0, skip_false: (rest.len() - 1) as u8 },
+    ];
+    insts.extend(rest);
+    insts
+}
+
+/// Runs a filter over an untagged frame as `bpf.VM.Run` does (a load past the
+/// end of the frame rejects it). For tests.
 pub fn run_filter(insts: &[BpfInstruction], frame: &[u8]) -> u32 {
+    run_filter_tagged(insts, 0, frame)
+}
+
+/// The same with the VLAN tag that came with the frame.
+pub(crate) fn run_filter_tagged(insts: &[BpfInstruction], vlan_tag: u32, frame: &[u8]) -> u32 {
     let mut acc: u32 = 0;
     let mut pc = 0usize;
     while pc < insts.len() {
         match insts[pc] {
+            BpfInstruction::LoadAbsolute { off: PACKET_SOCKET_VLAN_TAG, .. } => acc = vlan_tag,
+            BpfInstruction::AndConstant { val } => acc &= val,
             BpfInstruction::LoadAbsolute { off, size } => {
                 let start = off as usize;
                 let Some(bytes) = frame.get(start..start + size) else {
@@ -191,19 +218,18 @@ mod linux {
         })
     }
 
-    /// Go `resolveIPv6ControlIdentity`: a bridge port sends with its
-    /// master's MAC and link-local address; anything else with its own.
+    /// Go `resolveIPv6ControlIdentity`: a bridge port sends with the MAC and
+    /// link-local address of its bridge (for a guest behind Proxmox VE's
+    /// firewall the one at the end of that chain, not in Go); anything else
+    /// with its own.
     pub(crate) fn resolve_ipv6_control_identity(target_interface: &str) -> anyhow::Result<IPv6ControlIdentity> {
         let (iface, link) = net_interface_by_name(target_interface)?;
         if iface.index <= 0 {
             return Err(anyhow!("interface {} is unavailable", quote(target_interface)));
         }
-        let master_index = link.attrs().master_index;
-        if master_index > 0 {
-            if let Ok(master) = netlink::link_by_index(master_index) {
-                if let Ok(identity) = resolve_ipv6_control_identity_for_interface(&net_interface_of(&master)) {
-                    return Ok(identity);
-                }
+        if let Ok(Some(bridge)) = crate::guest_port::bridge_behind_port(&link) {
+            if let Ok(identity) = resolve_ipv6_control_identity_for_interface(&net_interface_of(&bridge)) {
+                return Ok(identity);
             }
         }
         if let Ok(identity) = resolve_ipv6_control_identity_for_interface(&iface) {

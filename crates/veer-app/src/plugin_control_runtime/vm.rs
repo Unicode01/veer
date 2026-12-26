@@ -131,10 +131,6 @@ impl ReplySlot {
         }
     }
 
-    /// Takes the reply when there is one (tests).
-    pub fn try_take(&self) -> Option<PluginControlResult> {
-        self.value.lock().take()
-    }
 }
 
 /// Why waiting for a reply ended without one.

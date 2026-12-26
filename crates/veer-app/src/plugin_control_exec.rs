@@ -27,7 +27,7 @@ use anyhow::{anyhow, Result};
 use veer_gocompat::hostvalue::{self as hv, FunctionCall, Value};
 use veer_gocompat::json::{self, Decoder, GoSlice, GoValue};
 
-use crate::model::{Config, PluginFileInfo, PluginProcessFile};
+use crate::model::{PluginFileInfo, PluginProcessFile};
 use crate::plugin_control_process::{materialize_plugin_process_files, platform, validate_plugin_work_dir_files, PLUGIN_PROCESS_WORK_DIR_PLACEHOLDER};
 use crate::plugin_control_runtime::{throwf, HostResult, PluginControlHost};
 
@@ -100,10 +100,6 @@ impl PluginControlHost {
     pub fn process_exec(&self, call: &FunctionCall) -> HostResult<Value> {
         const API: &str = "process.exec";
         self.require_permission("exec")?;
-        let cfg = self.cfg();
-        if !cfg.as_deref().map(Config::plugin_exec_enabled).unwrap_or_else(|| Config::default().plugin_exec_enabled()) {
-            throwf!("{API} is disabled while remote plugin installation is enabled");
-        }
         let obj = self.required_object_arg(call, 0, "request")?;
         let data = match json::marshal(&obj.export()) {
             Ok(data) if data.len() <= PLUGIN_EXEC_MAX_INPUT_BYTES => data,

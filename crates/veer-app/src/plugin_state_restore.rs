@@ -28,10 +28,10 @@ use crate::model::{
 use crate::plugin_secrets::{PLUGIN_SECRET_ENVELOPE_FIELD, PLUGIN_SECRET_KEYRING_MAX_BYTES, PLUGIN_SECRET_KEY_FILE_SUFFIX};
 use crate::plugin_paths::path_within_root;
 use crate::plugin_runtime::DEFAULT_PLUGINS_DIR;
-use crate::plugin_state_backup::pending::{normalize_plugin_package_entry_name, write_plugin_package_cli_json, PLUGIN_PACKAGE_STATE_SUFFIX};
+use crate::plugin_state_backup::pending::{write_plugin_package_cli_json, PLUGIN_PACKAGE_STATE_SUFFIX};
 use crate::plugin_state_backup::{
-    bounded_regular_file_exists, copy_plugin_state_backup_file, fsx, hex, paths, PLUGIN_STATE_BACKUP_FORMAT_VERSION, PLUGIN_STATE_BACKUP_MANIFEST_PATH,
-    PLUGIN_STATE_BACKUP_MAX_ENTRIES, PLUGIN_STATE_BACKUP_MAX_FILE_BYTES, PLUGIN_STATE_BACKUP_MAX_TOTAL_BYTES,
+    bounded_regular_file_exists, copy_plugin_state_backup_file, fsx, hex, paths, valid_backup_entry_name, PLUGIN_STATE_BACKUP_FORMAT_VERSION,
+    PLUGIN_STATE_BACKUP_MANIFEST_PATH, PLUGIN_STATE_BACKUP_MAX_ENTRIES, PLUGIN_STATE_BACKUP_MAX_FILE_BYTES, PLUGIN_STATE_BACKUP_MAX_TOTAL_BYTES,
 };
 
 pub const PLUGIN_STATE_RESTORE_FORMAT_VERSION: i64 = 1;
@@ -173,7 +173,7 @@ pub fn manage_plugin_state_restore(database_path: &str, plugins_dir: &str, statu
 /// Go `ensurePluginStateRestoreHasNoBackups`.
 pub fn ensure_plugin_state_restore_has_no_backups(journal: &PluginStateRestoreJournal) -> Result<()> {
     for item in journal.items.iter() {
-        if plugin_state_restore_path_exists(&item.backup, &item.kind)? {
+        if plugin_state_restore_path_exists(&item.backup, &item.kind)? || companion_exists(item, &item.backup)? {
             return Err(anyhow!("restore request {} still has an active rollback backup for {}", journal.id, item.name));
         }
     }
@@ -267,6 +267,7 @@ pub fn new_plugin_state_restore_journal(
         phase: PLUGIN_STATE_RESTORE_PHASE_STAGED.to_string(),
         last_error: String::new(),
         items: items.into(),
+        host: None,
     }
 }
 
@@ -297,6 +298,11 @@ pub fn recover_pending_plugin_state_restore(database_path: &str, plugins_dir: &s
         return Ok(PluginStateRestoreStartupResult::default());
     }
     let journal: PluginStateRestoreJournal = pending::read_plugin_package_json(&journal_path).map_err(|err| anyhow!("read plugin restore journal: {err:#}"))?;
+    if journal.host.is_some() {
+        // Of a full restore: host_restore.rs has applied it and keeps the
+        // journal until the daemon serves.
+        return Ok(PluginStateRestoreStartupResult::default());
+    }
     validate_plugin_state_restore_journal(&journal, &database, &plugins_root).map_err(|err| anyhow!("validate plugin restore journal: {err:#}"))?;
     let mut result = PluginStateRestoreStartupResult { id: journal.id.clone(), ..Default::default() };
     if journal.phase == PLUGIN_STATE_RESTORE_PHASE_FAILED {
@@ -430,6 +436,7 @@ pub fn install_plugin_state_restore_item(journal_path: &str, journal: &mut Plugi
                 (true, true) => return Err(anyhow!("both target and backup exist while backing up")),
                 (false, false) => return Err(anyhow!("both target and backup are missing while backing up")),
             }
+            back_up_database_companions(&item)?;
         } else if plugin_state_restore_path_exists(&item.target, &item.kind)? {
             return Err(anyhow!("target appeared after restore preparation"));
         }
@@ -445,6 +452,11 @@ pub fn install_plugin_state_restore_item(journal_path: &str, journal: &mut Plugi
     if item.phase == PLUGIN_STATE_RESTORE_ITEM_INSTALLING {
         if item.desired {
             let candidate_exists = plugin_state_restore_path_exists(&item.candidate, &item.kind)?;
+            if candidate_exists {
+                // Of a database that was not there (no original): they
+                // would be replayed into the restored one.
+                remove_database_companions(&item, &item.target)?;
+            }
             let target_exists = plugin_state_restore_path_exists(&item.target, &item.kind)?;
             match (candidate_exists, target_exists) {
                 (true, false) => fsx::rename(&item.candidate, &item.target)?,
@@ -497,13 +509,7 @@ pub fn rollback_plugin_state_restore(journal: &PluginStateRestoreJournal) -> Res
             }
         };
         if backup_exists {
-            if target_exists {
-                if let Err(err) = remove_plugin_state_restore_typed_path(&item.target, &item.kind) {
-                    rollback_errors.push(format!("{}: {err:#}", item.name));
-                    continue;
-                }
-            }
-            if let Err(err) = fsx::rename(&item.backup, &item.target) {
+            if let Err(err) = put_back_plugin_state_restore_item(item, target_exists) {
                 rollback_errors.push(format!("{}: {err:#}", item.name));
             }
             continue;
@@ -513,7 +519,7 @@ pub fn rollback_plugin_state_restore(journal: &PluginStateRestoreJournal) -> Res
             && target_exists
             && (item.phase == PLUGIN_STATE_RESTORE_ITEM_INSTALLING || item.phase == PLUGIN_STATE_RESTORE_ITEM_INSTALLED)
         {
-            if let Err(err) = remove_plugin_state_restore_typed_path(&item.target, &item.kind) {
+            if let Err(err) = remove_database_companions(item, &item.target).and_then(|()| remove_plugin_state_restore_typed_path(&item.target, &item.kind)) {
                 rollback_errors.push(format!("{}: {err:#}", item.name));
             }
         }
@@ -524,12 +530,56 @@ pub fn rollback_plugin_state_restore(journal: &PluginStateRestoreJournal) -> Res
     Ok(())
 }
 
+/// The backup of an item back in its place. What a crash leaves half done
+/// is finished by the next run: the new target's companions go first, so
+/// those beside a missing target are the original's.
+fn put_back_plugin_state_restore_item(item: &PluginStateRestoreItem, target_exists: bool) -> Result<()> {
+    if target_exists {
+        remove_database_companions(item, &item.target)?;
+        remove_plugin_state_restore_typed_path(&item.target, &item.kind)?;
+    }
+    if item.name == "database" {
+        let (backup, target) = (format!("{}-wal", item.backup), format!("{}-wal", item.target));
+        if plugin_state_restore_path_exists(&backup, "file")? {
+            fsx::rename(&backup, &target)?;
+        }
+    }
+    fsx::rename(&item.backup, &item.target)
+}
+
+/// A database that was not closed has committed changes in its `-wal` (and
+/// an index of it in `-shm`). It moves with the file: the engine would
+/// replay it into whatever database it finds beside it.
+fn back_up_database_companions(item: &PluginStateRestoreItem) -> Result<()> {
+    if item.name != "database" {
+        return Ok(());
+    }
+    let wal = format!("{}-wal", item.target);
+    if plugin_state_restore_path_exists(&wal, "file")? {
+        fsx::rename(&wal, &format!("{}-wal", item.backup))?;
+    }
+    fsx::remove_if_exists(&format!("{}-shm", item.target))
+}
+
+fn remove_database_companions(item: &PluginStateRestoreItem, path: &str) -> Result<()> {
+    if item.name != "database" {
+        return Ok(());
+    }
+    fsx::remove_if_exists(&format!("{path}-wal"))?;
+    fsx::remove_if_exists(&format!("{path}-shm"))
+}
+
+fn companion_exists(item: &PluginStateRestoreItem, path: &str) -> Result<bool> {
+    Ok(item.name == "database" && plugin_state_restore_path_exists(&format!("{path}-wal"), "file")?)
+}
+
 /// Go `cleanupPluginStateRestore`.
 pub fn cleanup_plugin_state_restore(journal_path: &str, journal: &PluginStateRestoreJournal) -> Result<()> {
     for item in journal.items.iter() {
         for path in [&item.candidate, &item.backup] {
             remove_plugin_state_restore_typed_path(path, &item.kind)?;
         }
+        remove_database_companions(item, &item.backup)?;
     }
     fsx::remove_all(&journal.stage_root)?;
     std::fs::remove_file(journal_path).map_err(|err| anyhow!("{}", veer_gocompat::os::path_error("remove", journal_path, &err)))
@@ -569,9 +619,24 @@ pub fn validate_plugin_state_restore_targets(database: &str, plugins_root: &str)
 /// exactly the restore of these targets (format, id, digest, paths, items,
 /// phases).
 pub fn validate_plugin_state_restore_journal(journal: &PluginStateRestoreJournal, database: &str, plugins_root: &str) -> Result<()> {
+    if journal.host.is_some() {
+        return Err(anyhow!("a full Veer restore is pending, not a plugin state restore: see `veer backup status`"));
+    }
     if journal.format_version != PLUGIN_STATE_RESTORE_FORMAT_VERSION || !valid_plugin_package_id(&journal.id) {
         return Err(anyhow!("unsupported or invalid restore journal"));
     }
+    let expected = |stage_root: &str, payload_root: &str| new_plugin_state_restore_journal(&journal.id, &journal.archive_sha256, database, plugins_root, stage_root, payload_root);
+    check_restore_journal(journal, database, plugins_root, &expected)
+}
+
+/// The journal's id, digest, paths, items and phases against the one
+/// `expected` makes for its stage and payload directories.
+pub(crate) fn check_restore_journal(
+    journal: &PluginStateRestoreJournal,
+    database: &str,
+    plugins_root: &str,
+    expected: &dyn Fn(&str, &str) -> PluginStateRestoreJournal,
+) -> Result<()> {
     if GoTime::parse(RFC3339_NANO, &journal.created_at).is_err() {
         return Err(anyhow!("invalid restore creation time"));
     }
@@ -583,7 +648,7 @@ pub fn validate_plugin_state_restore_journal(journal: &PluginStateRestoreJournal
         return Err(anyhow!("restore staging path is invalid"));
     }
     let payload_root = paths::join(&expected_stage, "payload");
-    let expected = new_plugin_state_restore_journal(&journal.id, &journal.archive_sha256, database, plugins_root, &expected_stage, &payload_root);
+    let expected = expected(&expected_stage, &payload_root);
     if journal.items.len() != expected.items.len() {
         return Err(anyhow!("restore journal item count is invalid"));
     }
@@ -639,6 +704,17 @@ pub fn same_file_path(a: &str, b: &str) -> bool {
 /// every listed regular entry, each of its listed size and SHA-256, below
 /// a new private `destination`; the archive's digest.
 pub fn extract_plugin_state_backup_archive(archive_path: &str, destination: &str) -> Result<(PluginStateBackupManifest, String)> {
+    let extracted = extract_backup_archive(archive_path, destination, &validate_plugin_state_backup_manifest)?;
+    for dir in ["plugins", "state"] {
+        veer_gocompat::os::mkdir_all(&paths::join(destination, dir), 0o700)?;
+    }
+    Ok(extracted)
+}
+
+/// The files a manifest lists, by path, when it is one this restore takes.
+pub(crate) type CheckBackupManifest<'a> = dyn Fn(&PluginStateBackupManifest) -> Result<BTreeMap<String, PluginStateBackupFile>> + 'a;
+
+pub(crate) fn extract_backup_archive(archive_path: &str, destination: &str, check: &CheckBackupManifest<'_>) -> Result<(PluginStateBackupManifest, String)> {
     let abs_archive = paths::abs(archive_path)?;
     let info = fsx::lstat(&abs_archive)?;
     let max_archive = PLUGIN_STATE_BACKUP_MAX_TOTAL_BYTES + PLUGIN_STATE_RESTORE_ARCHIVE_MAX_OVER;
@@ -648,7 +724,7 @@ pub fn extract_plugin_state_backup_archive(archive_path: &str, destination: &str
     let digest = crate::plugin_object::sha256_file(&abs_archive)?;
     fsx::mkdir(destination)?;
     let archive = std::fs::File::open(&abs_archive).map_err(|err| anyhow!("{}", veer_gocompat::os::path_error("open", &abs_archive, &err)))?;
-    let mut tar = tar::Archive::new(flate2::read::MultiGzDecoder::new(archive));
+    let (mut tar, allowance) = crate::plugin_package_archive::bounded_tar(flate2::read::MultiGzDecoder::new(archive));
     let mut entries = tar.entries().map_err(|err| anyhow!("{}", io_text(&err)))?;
     let mut first = match entries.next() {
         None => return Err(anyhow!("read backup manifest: EOF")),
@@ -656,7 +732,7 @@ pub fn extract_plugin_state_backup_archive(archive_path: &str, destination: &str
         Some(Ok(entry)) => entry,
     };
     let first_name = String::from_utf8_lossy(&first.path_bytes()).into_owned();
-    let first_size = first.header().size().map_err(|err| anyhow!("{}", io_text(&err)))? as i64;
+    let first_size = i64::try_from(first.size()).unwrap_or(i64::MAX);
     if first_name != PLUGIN_STATE_BACKUP_MANIFEST_PATH
         || first.header().entry_type() != tar::EntryType::Regular
         || first_size <= 0
@@ -664,6 +740,7 @@ pub fn extract_plugin_state_backup_archive(archive_path: &str, destination: &str
     {
         return Err(anyhow!("backup manifest must be the first bounded regular entry"));
     }
+    allowance.entry(first_size as u64);
     let mut manifest_data = Vec::new();
     let read = (&mut first).take(first_size as u64 + 1).read_to_end(&mut manifest_data);
     if read.is_err() || manifest_data.len() as i64 != first_size {
@@ -674,31 +751,37 @@ pub fn extract_plugin_state_backup_archive(archive_path: &str, destination: &str
     let mut decoder = json::Decoder::new(manifest_data.as_slice());
     decoder.disallow_unknown_fields();
     let mut manifest = PluginStateBackupManifest::default();
-    decoder.decode(&mut manifest).map_err(|err| anyhow!("decode backup manifest: {err}"))?;
+    decoder.decode(&mut manifest).map_err(|err| {
+        // A later format may have members this build does not know: what it
+        // says about itself comes first.
+        let mut known = PluginStateBackupManifest::default();
+        let refused = json::unmarshal(&manifest_data, &mut known).ok().and_then(|()| check(&known).err());
+        refused.unwrap_or_else(|| anyhow!("decode backup manifest: {err}"))
+    })?;
     let mut trailing = GoValue::Nil;
     match decoder.decode(&mut trailing) {
         Err(err) if err.is_eof() => {}
         _ => return Err(anyhow!("backup manifest contains trailing JSON")),
     }
-    let files = validate_plugin_state_backup_manifest(&manifest)?;
+    let files = check(&manifest)?;
     let mut seen: HashSet<String> = HashSet::with_capacity(files.len());
     for entry in entries {
         let mut entry = entry.map_err(|err| anyhow!("{}", io_text(&err)))?;
-        let header_name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
-        let name = match normalize_plugin_package_entry_name(&header_name) {
-            Ok(name) if !name.is_empty() && name == header_name && entry.header().entry_type() == tar::EntryType::Regular => name,
-            _ => return Err(anyhow!("backup contains invalid entry {}", veer_gocompat::fmt::quote(&header_name))),
-        };
+        let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+        if !valid_backup_entry_name(&name) || entry.header().entry_type() != tar::EntryType::Regular {
+            return Err(anyhow!("backup contains invalid entry {}", veer_gocompat::fmt::quote(&name)));
+        }
         let Some(expected) = files.get(&name) else {
             return Err(anyhow!("backup contains unlisted entry {}", veer_gocompat::fmt::quote(&name)));
         };
         if seen.contains(&name) {
             return Err(anyhow!("backup contains duplicate entry {}", veer_gocompat::fmt::quote(&name)));
         }
-        let size = entry.header().size().map_err(|err| anyhow!("{}", io_text(&err)))? as i64;
-        if size != expected.bytes {
+        let size = expected.bytes;
+        if entry.size() != size as u64 {
             return Err(anyhow!("backup entry {} has unexpected size", veer_gocompat::fmt::quote(&name)));
         }
+        allowance.entry(entry.size());
         let target = paths::join(destination, &name);
         if !path_within_root(destination, &target) {
             return Err(anyhow!("backup entry escapes extraction root"));
@@ -743,9 +826,6 @@ pub fn extract_plugin_state_backup_archive(archive_path: &str, destination: &str
     if seen.len() != files.len() {
         return Err(anyhow!("backup is missing {} manifest entries", files.len() - seen.len()));
     }
-    for dir in ["plugins", "state"] {
-        veer_gocompat::os::mkdir_all(&paths::join(destination, dir), 0o700)?;
-    }
     Ok((manifest, digest))
 }
 
@@ -755,7 +835,18 @@ fn io_text(err: &std::io::Error) -> String {
 
 /// Go `validatePluginStateBackupManifest`: the listed files by path.
 pub fn validate_plugin_state_backup_manifest(manifest: &PluginStateBackupManifest) -> Result<BTreeMap<String, PluginStateBackupFile>> {
-    if manifest.format_version != PLUGIN_STATE_BACKUP_FORMAT_VERSION || go_trim_space(&manifest.runtime_version).is_empty() {
+    if manifest.host.is_some() {
+        return Err(anyhow!("this is a full Veer backup, not a plugin state backup: restore it on the Settings page of the panel or with `veer backup restore`"));
+    }
+    if manifest.format_version != PLUGIN_STATE_BACKUP_FORMAT_VERSION {
+        return Err(anyhow!("unsupported or invalid plugin state backup manifest"));
+    }
+    backup_manifest_files(manifest, &valid_plugin_state_backup_path)
+}
+
+/// The files of `manifest` by path, each of a path `valid` takes.
+pub(crate) fn backup_manifest_files(manifest: &PluginStateBackupManifest, valid: &dyn Fn(&str) -> bool) -> Result<BTreeMap<String, PluginStateBackupFile>> {
+    if go_trim_space(&manifest.runtime_version).is_empty() {
         return Err(anyhow!("unsupported or invalid plugin state backup manifest"));
     }
     if GoTime::parse(RFC3339_NANO, &manifest.created_at).is_err() {
@@ -767,21 +858,21 @@ pub fn validate_plugin_state_backup_manifest(manifest: &PluginStateBackupManifes
     let mut files: BTreeMap<String, PluginStateBackupFile> = BTreeMap::new();
     let mut total: i64 = 0;
     for file in manifest.files.iter() {
-        let name = match normalize_plugin_package_entry_name(&file.path) {
-            Ok(name) if !name.is_empty() && name == file.path && valid_plugin_state_backup_path(&name) => name,
-            _ => return Err(anyhow!("backup manifest path {} is invalid", veer_gocompat::fmt::quote(&file.path))),
-        };
-        if files.contains_key(&name) {
-            return Err(anyhow!("backup manifest path {} is duplicated", veer_gocompat::fmt::quote(&name)));
+        let name = &file.path;
+        if !valid_backup_entry_name(name) || !valid(name) {
+            return Err(anyhow!("backup manifest path {} is invalid", veer_gocompat::fmt::quote(name)));
+        }
+        if files.contains_key(name) {
+            return Err(anyhow!("backup manifest path {} is duplicated", veer_gocompat::fmt::quote(name)));
         }
         if file.bytes < 0 || file.bytes > PLUGIN_STATE_BACKUP_MAX_FILE_BYTES || !valid_sha256_hex(&file.sha256) {
-            return Err(anyhow!("backup manifest metadata for {} is invalid", veer_gocompat::fmt::quote(&name)));
+            return Err(anyhow!("backup manifest metadata for {} is invalid", veer_gocompat::fmt::quote(name)));
         }
         if total > PLUGIN_STATE_BACKUP_MAX_TOTAL_BYTES - file.bytes {
             return Err(anyhow!("backup manifest exceeds {PLUGIN_STATE_BACKUP_MAX_TOTAL_BYTES} bytes"));
         }
         total += file.bytes;
-        files.insert(name, file.clone());
+        files.insert(name.clone(), file.clone());
     }
     if !files.contains_key("database/forward.db") {
         return Err(anyhow!("backup manifest does not contain database/forward.db"));
@@ -826,12 +917,15 @@ impl Drop for OpenDb {
 }
 
 /// Go `validatePluginStateSQLite`: read-only `quick_check` and the tables a
-/// Veer database has.
+/// Veer database has; nothing in it that would run by itself.
 pub fn validate_plugin_state_sqlite(database_path: &str) -> Result<()> {
     let abs_path = paths::abs(database_path)?;
     let db = OpenDb::open(&abs_path);
     db.0.set_max_open_conns(1);
     veer_store::RuleStore::exec(&db.0, "PRAGMA query_only = ON", &[]).map_err(|err| anyhow!("enable SQLite query-only validation: {err:#}"))?;
+    if veer_store::ENGINE_NAME == "sqlite" {
+        refuse_what_would_run(&db.0)?;
+    }
     let result = veer_store::query_row(&db.0, "PRAGMA quick_check(1)", &[], |row| row.string(0)).map_err(|err| anyhow!("SQLite quick_check: {err:#}"))?;
     if result != "ok" {
         return Err(anyhow!("SQLite quick_check: {result}"));
@@ -843,6 +937,47 @@ pub fn validate_plugin_state_sqlite(database_path: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Veer creates plain tables and indexes only. In a database from elsewhere
+/// a view in a table's place can keep whoever reads it busy for ever, a
+/// trigger writes what nobody asked for as long as the host runs, and an
+/// expression in a table or an index is worked out for every row that is
+/// checked or written. One call of a function in it can take days, and
+/// nothing interrupts that.
+fn refuse_what_would_run(db: &Db) -> Result<()> {
+    // The index of a key has no statement.
+    let statements = veer_store::query_rows(db, "SELECT COALESCE(name, ''), sql FROM sqlite_master WHERE sql IS NOT NULL", &[], |row| Ok((row.string(0)?, row.string(1)?)))?;
+    match statements.iter().find(|(_, sql)| !runs_nothing(sql)) {
+        Some((name, _)) => Err(anyhow!("the database has {name:?}, a view, a trigger, a virtual table or an expression in a table or an index, which Veer never creates")),
+        None => Ok(()),
+    }
+}
+
+/// Whether `sql`, a statement in the words SQLite keeps it in, makes a
+/// table whose only inner lists are those of keys, or an index on columns
+/// or one of Veer's own.
+fn runs_nothing(sql: &str) -> bool {
+    if sql.contains("--") || sql.contains("/*") {
+        return false;
+    }
+    if let Some(table) = sql.strip_prefix("CREATE TABLE ") {
+        // What an expression needs, a list does not have: CHECK, AS,
+        // DEFAULT or the name of a function in front of it.
+        let before: Vec<&str> = table.split('(').collect();
+        let inner = before.get(1..before.len() - 1).unwrap_or_default();
+        return inner.iter().all(|before| {
+            let before = before.trim_ascii_end().to_ascii_uppercase();
+            before.ends_with("KEY") || before.ends_with("UNIQUE")
+        });
+    }
+    if veer_store::SCHEMA_CONSTRAINT_INDEXES.iter().any(|index| index.create_sql.replacen("IF NOT EXISTS ", "", 1) == sql) {
+        return true;
+    }
+    let is_name = |column: &str| !column.is_empty() && column.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    let index = sql.strip_prefix("CREATE INDEX ").or_else(|| sql.strip_prefix("CREATE UNIQUE INDEX "));
+    let columns = index.and_then(|index| index.split_once('(')).and_then(|(_, columns)| columns.strip_suffix(')'));
+    columns.is_some_and(|columns| columns.split(',').all(|column| is_name(column.trim_ascii())))
 }
 
 /// Go `validatePluginStateSecretEnvelopes`: encrypted records and

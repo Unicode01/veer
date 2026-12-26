@@ -9,7 +9,7 @@ use tokio::sync::Notify;
 use veer_gocompat::time::{GoDuration, GoTime};
 
 use super::*;
-use crate::dataplane::{KernelAddressRefreshMetadata, KernelTransientFallbackMetadata, RULE_ENGINE_USERSPACE};
+use crate::dataplane::{KernelAddressRefreshMetadata, KernelTransientFallbackMetadata, RULE_ENGINE_FALLBACK};
 use crate::gosync::Mutex;
 use crate::kernel_runtime::{
     empty_kernel_rule_stats_snapshot, KernelRuleApplyResult, KernelRuleApplyResults, KernelRuleRuntime, KernelRuleStatsSnapshot,
@@ -62,7 +62,7 @@ impl KernelRuleSupportRuntime for StubNetlinkFallbackRuntime {
 }
 
 fn fallback_plan(reason: &str) -> RuleDataplanePlan {
-    RuleDataplanePlan { kernel_eligible: true, effective_engine: RULE_ENGINE_USERSPACE.into(), fallback_reason: reason.into(), ..Default::default() }
+    RuleDataplanePlan { kernel_eligible: true, effective_engine: RULE_ENGINE_FALLBACK.into(), fallback_reason: reason.into(), ..Default::default() }
 }
 
 fn pm_with_runtime() -> ProcessManager {

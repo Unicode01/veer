@@ -1,5 +1,6 @@
 //! DNS provider clients: Cloudflare, Aliyun DNS, Tencent Cloud DNSPod
-//! (TC3-HMAC-SHA256 & classic token), and Generic Webhook.
+//! (TC3-HMAC-SHA256 & classic token), Huawei Cloud DNS (in `huaweicloud`)
+//! and Generic Webhook.
 //!
 //! Every network call goes through the Veer host's `net.http.request`
 //! capability broker so egress interface binding and `net_access` are enforced.
@@ -10,8 +11,9 @@ use std::net::IpAddr;
 use veer_plugin::js::{self, get as g};
 use veer_plugin::{bail, json, Host, Result, Value};
 
-use crate::config::{Credentials, Profile, Provider};
+use crate::config::{dnspod_line, Credentials, Profile, Provider, DEFAULT_LINE};
 use crate::crypto::{base64_encode, hex_encode, hmac_sha1, hmac_sha256, percent_encode, sha256};
+use crate::{huaweicloud, message, request_timeout};
 
 const DEFAULT_CF_BASE: &str = "https://api.cloudflare.com/client/v4";
 const DEFAULT_ALIYUN_BASE: &str = "https://alidns.aliyuncs.com";
@@ -19,6 +21,9 @@ const DEFAULT_TC3_BASE: &str = "https://dnspod.tencentcloudapi.com";
 const DEFAULT_DNSPOD_TOKEN_BASE: &str = "https://dnsapi.cn";
 const HTTP_TIMEOUT_MS: u64 = 10_000;
 const HTTP_MAX_RESPONSE_BYTES: u64 = 131_072;
+/// More would not fit into the response limit.
+const ALIYUN_PAGE_SIZE: u64 = 100;
+const ALIYUN_MAX_PAGES: u64 = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordFamily {
@@ -92,13 +97,15 @@ pub fn execute(host: &Host, req: &SyncRequest<'_>) -> UpdateOutcome {
         Provider::Cloudflare => run_cloudflare(host, req, &ip_str),
         Provider::Aliyun => run_aliyun(host, req, &ip_str),
         Provider::Dnspod => run_dnspod(host, req, &ip_str),
+        Provider::Huaweicloud => huaweicloud::run(host, req, &ip_str),
         Provider::Webhook => run_webhook(host, req, &ip_str),
     };
     let duration_ms = host.monotonic_ms().saturating_sub(started);
+    let shown = |text: &str| message::cut(&req.creds.redact(text), message::MAX_BYTES);
     match res {
         Ok(mut outcome) => {
             outcome.duration_ms = duration_ms;
-            outcome.message = req.creds.redact(&outcome.message);
+            outcome.message = shown(&outcome.message);
             outcome
         }
         Err(err) => UpdateOutcome {
@@ -107,18 +114,18 @@ pub fn execute(host: &Host, req: &SyncRequest<'_>) -> UpdateOutcome {
             remote_ip: String::new(),
             result: "error",
             status_code: 0,
-            message: req.creds.redact(&err.to_string()),
+            message: shown(&err.to_string()),
             duration_ms,
         },
     }
 }
 
-struct HttpResp {
-    status_code: i64,
-    body_text: String,
+pub struct HttpResp {
+    pub status_code: i64,
+    pub body_text: String,
 }
 
-fn http_call(
+pub fn http_call(
     host: &Host,
     interface: &str,
     method: &str,
@@ -134,7 +141,7 @@ fn http_call(
         "method": method,
         "url": url,
         "headers": headers,
-        "timeout_ms": HTTP_TIMEOUT_MS,
+        "timeout_ms": request_timeout(host, HTTP_TIMEOUT_MS)?,
         "max_response_bytes": HTTP_MAX_RESPONSE_BYTES,
         "follow_redirects": false,
     });
@@ -143,7 +150,12 @@ fn http_call(
             req["body_text"] = json!(body);
         }
     }
-    let resp = host.call("net.http.request", json!([req]))?;
+    let resp = host.call("net.http.request", json!([req])).map_err(|err| {
+        let text = message::shorten_urls(&err.to_string());
+        // The address in a bad one can repeat the request's path.
+        let end = text.find("Location header").map_or(text.len(), |at| at + "Location header".len());
+        veer_plugin::Error::msg(&text[..end])
+    })?;
     Ok(HttpResp {
         status_code: g(&resp, "status_code").as_i64().unwrap_or(0),
         body_text: js::text(g(&resp, "body_text")),
@@ -214,7 +226,7 @@ fn run_cloudflare(host: &Host, req: &SyncRequest<'_>, ip_str: &str) -> Result<Up
     let zone_id = if !req.profile.zone_id.is_empty() {
         req.profile.zone_id.clone()
     } else {
-        resolve_cloudflare_zone(host, req.egress_interface, base, &headers, &zone_domain)?
+        resolve_cloudflare_zone(host, req.egress_interface, base, &headers, &zone_domain, &fqdn)?
     };
 
     let rec_type = req.family.record_type();
@@ -269,15 +281,16 @@ fn run_cloudflare(host: &Host, req: &SyncRequest<'_>, ip_str: &str) -> Result<Up
                 duration_ms: 0,
             });
         }
-        let put_url = format!("{base}/zones/{}/dns_records/{}", percent_encode(&zone_id), percent_encode(&rec_id));
-        let put_resp = http_call(host, req.egress_interface, "PUT", &put_url, &headers, Some(&payload))?;
-        let _ = cf_parse_json(&put_resp, "update record")?;
+        // PUT would clear the record's comment and tags.
+        let patch_url = format!("{base}/zones/{}/dns_records/{}", percent_encode(&zone_id), percent_encode(&rec_id));
+        let patch_resp = http_call(host, req.egress_interface, "PATCH", &patch_url, &headers, Some(&payload))?;
+        let _ = cf_parse_json(&patch_resp, "update record")?;
         Ok(UpdateOutcome {
             family: req.family,
             ip: ip_str.to_string(),
             remote_ip: ip_str.to_string(),
             result: "updated",
-            status_code: put_resp.status_code,
+            status_code: patch_resp.status_code,
             message: format!("updated {fqdn} ({rec_type}) -> {ip_str}"),
             duration_ms: 0,
         })
@@ -297,19 +310,25 @@ fn run_cloudflare(host: &Host, req: &SyncRequest<'_>, ip_str: &str) -> Result<Up
     }
 }
 
+/// The ID of the zone named `domain` or the closest parent of it. The record's
+/// full name comes last: it is a zone of its own when nobody split it right.
 fn resolve_cloudflare_zone(
     host: &Host,
     interface: &str,
     base: &str,
     headers: &BTreeMap<String, String>,
     domain: &str,
+    fqdn: &str,
 ) -> Result<String> {
     let labels: Vec<&str> = domain.split('.').collect();
     if labels.len() < 2 {
         bail!("cannot resolve cloudflare zone for '{domain}'");
     }
-    for start in 0..=labels.len() - 2 {
-        let candidate = labels[start..].join(".");
+    let mut candidates: Vec<String> = (0..=labels.len() - 2).map(|start| labels[start..].join(".")).collect();
+    if fqdn != domain {
+        candidates.push(fqdn.to_string());
+    }
+    for candidate in candidates {
         let url = format!("{base}/zones?name={}", percent_encode(&candidate));
         let resp = http_call(host, interface, "GET", &url, headers, None)?;
         let parsed = cf_parse_json(&resp, "lookup zone")?;
@@ -320,7 +339,7 @@ fn resolve_cloudflare_zone(
             }
         }
     }
-    bail!("cloudflare zone not found for '{domain}'")
+    bail!("cloudflare zone not found for '{fqdn}'")
 }
 
 // =========================================================================
@@ -389,6 +408,48 @@ fn aliyun_rpc(
     Ok((resp.status_code, parsed))
 }
 
+/// The record of exactly this name and type, and the HTTP status. The keyword
+/// finds every name that contains the host name, so the list can be long.
+/// There can be one per line: the default line's comes first, and the only one
+/// is taken whatever its line is.
+fn find_aliyun_record(host: &Host, req: &SyncRequest<'_>, base: &str, domain_name: &str, rr: &str) -> Result<(i64, Option<Value>)> {
+    let rec_type = req.family.record_type();
+    let mut others = Vec::new();
+    for page in 1..=ALIYUN_MAX_PAGES {
+        let (status_code, listed) = aliyun_rpc(
+            host,
+            req.egress_interface,
+            base,
+            req.creds,
+            "DescribeDomainRecords",
+            &[
+                ("DomainName", domain_name.to_string()),
+                ("RRKeyWord", rr.to_string()),
+                ("Type", rec_type.to_string()),
+                ("PageNumber", page.to_string()),
+                ("PageSize", ALIYUN_PAGE_SIZE.to_string()),
+            ],
+            req.now_ms,
+        )?;
+        for record in js::array(g(g(&listed, "DomainRecords"), "Record")) {
+            if !js::text(g(&record, "RR")).eq_ignore_ascii_case(rr) || !js::text(g(&record, "Type")).eq_ignore_ascii_case(rec_type) {
+                continue;
+            }
+            if matches!(js::lower(g(&record, "Line")).as_str(), "" | "default") {
+                return Ok((status_code, Some(record)));
+            }
+            others.push(record);
+        }
+        if page * ALIYUN_PAGE_SIZE >= g(&listed, "TotalCount").as_u64().unwrap_or(0) {
+            if others.len() > 1 {
+                bail!("aliyun has {} {rec_type} records for {} and none on the default line; add one there for DDNS to update", others.len(), req.profile.fqdn());
+            }
+            return Ok((status_code, others.pop()));
+        }
+    }
+    bail!("aliyun has more than {} {rec_type} records with '{rr}' in their name in {domain_name}", ALIYUN_MAX_PAGES * ALIYUN_PAGE_SIZE)
+}
+
 fn run_aliyun(host: &Host, req: &SyncRequest<'_>, ip_str: &str) -> Result<UpdateOutcome> {
     let base = if req.profile.api_base.is_empty() { DEFAULT_ALIYUN_BASE } else { &req.profile.api_base };
     let (domain_name, rr, fqdn) = req.profile.split_domain();
@@ -396,25 +457,7 @@ fn run_aliyun(host: &Host, req: &SyncRequest<'_>, ip_str: &str) -> Result<Update
         bail!("aliyun requires a valid domain");
     }
     let rec_type = req.family.record_type();
-    let (status_code, listed) = aliyun_rpc(
-        host,
-        req.egress_interface,
-        base,
-        req.creds,
-        "DescribeDomainRecords",
-        &[
-            ("DomainName", domain_name.clone()),
-            ("RRKeyWord", rr.clone()),
-            ("Type", rec_type.to_string()),
-            ("PageSize", "100".to_string()),
-        ],
-        req.now_ms,
-    )?;
-
-    let records = js::array(g(g(&listed, "DomainRecords"), "Record"));
-    let existing = records.into_iter().find(|r| {
-        js::text(g(r, "RR")).eq_ignore_ascii_case(&rr) && js::text(g(r, "Type")).eq_ignore_ascii_case(rec_type)
-    });
+    let (status_code, existing) = find_aliyun_record(host, req, base, &domain_name, &rr)?;
     let remote_ip = existing.as_ref().map(|r| js::text(g(r, "Value"))).unwrap_or_default();
 
     if req.dry_run {
@@ -450,21 +493,19 @@ fn run_aliyun(host: &Host, req: &SyncRequest<'_>, ip_str: &str) -> Result<Update
                 duration_ms: 0,
             });
         }
-        let (code, _) = aliyun_rpc(
-            host,
-            req.egress_interface,
-            base,
-            req.creds,
-            "UpdateDomainRecord",
-            &[
-                ("RecordId", rec_id),
-                ("RR", rr),
-                ("Type", rec_type.to_string()),
-                ("Value", ip_str.to_string()),
-                ("TTL", req.profile.ttl.to_string()),
-            ],
-            req.now_ms,
-        )?;
+        let mut changed = vec![
+            ("RecordId", rec_id),
+            ("RR", rr),
+            ("Type", rec_type.to_string()),
+            ("Value", ip_str.to_string()),
+            ("TTL", req.profile.ttl.to_string()),
+        ];
+        let line = js::text(g(&rec, "Line"));
+        if !line.is_empty() {
+            // Without it the record moves to the default line.
+            changed.push(("Line", line));
+        }
+        let (code, _) = aliyun_rpc(host, req.egress_interface, base, req.creds, "UpdateDomainRecord", &changed, req.now_ms)?;
         Ok(UpdateOutcome {
             family: req.family,
             ip: ip_str.to_string(),
@@ -546,7 +587,8 @@ fn utc_date_from_secs(timestamp_secs: u64) -> String {
 
 fn url_host(url: &str) -> String {
     let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or(url);
-    rest.split(['/', '?', '#']).next().unwrap_or("").to_ascii_lowercase()
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    authority.rsplit('@').next().unwrap_or("").to_ascii_lowercase()
 }
 
 fn run_dnspod(host: &Host, req: &SyncRequest<'_>, ip_str: &str) -> Result<UpdateOutcome> {
@@ -557,6 +599,19 @@ fn run_dnspod(host: &Host, req: &SyncRequest<'_>, ip_str: &str) -> Result<Update
     } else {
         bail!("dnspod credentials are not configured")
     }
+}
+
+/// The record this profile updates, among those of its name and type: there
+/// can be one per line, and each profile has its own.
+fn dnspod_record_of_line(records: Vec<Value>, name_field: &str, id_field: &str, req: &SyncRequest<'_>) -> Option<Value> {
+    let line_of = |record: &Value| {
+        let (name, id) = (js::text(g(record, name_field)), js::text(g(record, id_field)));
+        // The default line has this ID, whatever its name is.
+        let line = if id == "0" { DEFAULT_LINE } else if name.is_empty() { &id } else { &name };
+        dnspod_line(line).to_lowercase()
+    };
+    let line = req.profile.line.to_lowercase();
+    records.into_iter().find(|record| line_of(record) == line)
 }
 
 fn tc3_call(
@@ -621,9 +676,9 @@ fn run_dnspod_tc3(host: &Host, req: &SyncRequest<'_>, ip_str: &str) -> Result<Up
         let msg = js::text(g(g(&resp, "Error"), "Message"));
         bail!("dnspod DescribeRecordList failed ({err_code}): {msg}");
     } else {
-        js::array(g(&resp, "RecordList")).into_iter().find(|r| {
-            js::text(g(r, "Name")).eq_ignore_ascii_case(&sub_domain) && js::text(g(r, "Type")).eq_ignore_ascii_case(rec_type)
-        })
+        let mut records = js::array(g(&resp, "RecordList"));
+        records.retain(|r| js::text(g(r, "Name")).eq_ignore_ascii_case(&sub_domain) && js::text(g(r, "Type")).eq_ignore_ascii_case(rec_type));
+        dnspod_record_of_line(records, "Line", "LineId", req)
     };
 
     let remote_ip = existing.as_ref().map(|r| js::text(g(r, "Value"))).unwrap_or_default();
@@ -775,9 +830,9 @@ fn run_dnspod_token(host: &Host, req: &SyncRequest<'_>, ip_str: &str) -> Result<
     } else if code != "1" {
         bail!("dnspod Record.List failed (code {code}): {}", js::text(g(g(&parsed, "status"), "message")));
     } else {
-        js::array(g(&parsed, "records")).into_iter().find(|r| {
-            js::text(g(r, "name")).eq_ignore_ascii_case(&sub_domain) && js::text(g(r, "type")).eq_ignore_ascii_case(rec_type)
-        })
+        let mut records = js::array(g(&parsed, "records"));
+        records.retain(|r| js::text(g(r, "name")).eq_ignore_ascii_case(&sub_domain) && js::text(g(r, "type")).eq_ignore_ascii_case(rec_type));
+        dnspod_record_of_line(records, "line", "line_id", req)
     };
 
     let remote_ip = existing.as_ref().map(|r| js::text(g(r, "value"))).unwrap_or_default();
@@ -803,7 +858,8 @@ fn run_dnspod_token(host: &Host, req: &SyncRequest<'_>, ip_str: &str) -> Result<
     let ttl_str = req.profile.ttl.to_string();
     if let Some(rec) = existing {
         let rec_id = js::text(g(&rec, "id"));
-        if remote_ip == ip_str {
+        let cur_ttl = js::text(g(&rec, "ttl")).parse().unwrap_or(0);
+        if remote_ip == ip_str && (cur_ttl == 0 || cur_ttl == req.profile.ttl) {
             return Ok(UpdateOutcome {
                 family: req.family,
                 ip: ip_str.to_string(),
@@ -901,7 +957,8 @@ pub fn render_template(template: &str, req: &SyncRequest<'_>, ip_str: &str, enco
 }
 
 fn run_webhook(host: &Host, req: &SyncRequest<'_>, ip_str: &str) -> Result<UpdateOutcome> {
-    let raw_url = if !req.creds.webhook_url.is_empty() {
+    let secret_url = !req.creds.webhook_url.is_empty();
+    let raw_url = if secret_url {
         &req.creds.webhook_url
     } else if !req.profile.webhook_url.is_empty() {
         &req.profile.webhook_url
@@ -911,7 +968,9 @@ fn run_webhook(host: &Host, req: &SyncRequest<'_>, ip_str: &str) -> Result<Updat
 
     let url = render_template(raw_url, req, ip_str, true);
     let method = req.profile.webhook_method.as_str();
-    let target_host = url_host(&url);
+    // Of the template: a token in the rendered one would not be redacted in
+    // lower case.
+    let target_host = url_host(raw_url);
 
     if req.dry_run {
         return Ok(UpdateOutcome {
@@ -965,7 +1024,12 @@ fn run_webhook(host: &Host, req: &SyncRequest<'_>, ip_str: &str) -> Result<Updat
 
     let resp = http_call(host, req.egress_interface, method, &url, &headers, body.as_deref())?;
     if !(200..300).contains(&resp.status_code) {
-        let preview: String = resp.body_text.chars().take(160).collect();
+        if secret_url {
+            // An error page usually repeats the path, which can hold a key.
+            bail!("webhook returned HTTP {}", resp.status_code);
+        }
+        // Redacted before the cut, which could leave a part of a secret.
+        let preview: String = req.creds.redact(&resp.body_text).chars().take(160).collect();
         bail!("webhook returned HTTP {}: {preview}", resp.status_code);
     }
     if !req.profile.webhook_expect.is_empty() && !resp.body_text.contains(&req.profile.webhook_expect) {
