@@ -290,7 +290,9 @@ install_bundled_plugins
                 plugins=[("wan_core", "ok", "")], bundle=False, rc=0, upgrade="", says="已安装插件保持现有版本"),
             "after the bundle a blocked plugin fails": dict(
                 plugins=[("wan_core", "blocked", "control_script")], phase="after", rc=1),
-            "check that fails stops": dict(raw="boom", status="2", rc=1, says="插件兼容性检查未完成"),
+            "check that fails stops": dict(raw="boom", status="2", rc=1, says="插件兼容性检查未完成，未替换"),
+            "a check that fails after the bundle is the caller's to undo": dict(
+                raw="boom", status="2", phase="after", rc=1, says="插件兼容性检查未完成: boom"),
             "no config means a fresh install": dict(raw="unused", config=False, rc=0, upgrade="", called=False),
         }
         for name, case in cases.items():
@@ -326,14 +328,14 @@ install_bundled_plugins
                                 for plugin, status, problem in case["plugins"]],
                 })
                 (root / "report.json").write_text(report, encoding="utf-8")
-                binary = root / "veer-linux-amd64"
+                binary = install / "veer.next"
                 binary.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$TEST_ARGS"\ncat "$TEST_REPORT"\nexit "$TEST_STATUS"\n',
                                   encoding="utf-8")
                 binary.chmod(0o755)
                 result = run_shell(
                     source, TEST_PHASE=case.get("phase", "before"), TEST_REPORT=(root / "report.json").as_posix(),
                     TEST_STATUS=case.get("status", "0"), TEST_ARGS=(root / "args").as_posix(),
-                    INSTALL_DIR=install.as_posix(), BINARY_PATH=binary.as_posix(), PLUGIN_BUNDLE_PATH=bundle.as_posix(),
+                    INSTALL_DIR=install.as_posix(), BINARY_STAGED_PATH=binary.as_posix(), PLUGIN_BUNDLE_PATH=bundle.as_posix(),
                     INSTALL_BUNDLED_PLUGINS="0", ALLOW_INCOMPATIBLE_PLUGINS=case.get("allow", "0"), PLUGIN_UPGRADE_IDS="",
                     PLUGIN_KEEP_IDS="", PLUGIN_INSTALL_DIR=plugins.as_posix(),
                     PLUGIN_STAGING_DIR=(install / ".plugins.next").as_posix(),
@@ -358,8 +360,6 @@ install_bundled_plugins
                 self.assertTrue((plugins / "vpn_core" / "control.js").exists(), "plugins outside the bundle stay")
                 # Plugins that were not installed stay out.
                 self.assertFalse((plugins / "lan_core").exists())
-                # The check runs a copy of the new binary from the install directory.
-                self.assertEqual(list(install.glob(".veer-plugin-check.*")), [])
                 if case.get("called", True):
                     args = (root / "args").read_text(encoding="utf-8").splitlines()
                     self.assertEqual(args, ["plugin", "preflight", "--json", "--install-dir", install.as_posix(),

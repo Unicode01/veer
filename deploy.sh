@@ -167,12 +167,17 @@ CLI_LINKED=false
 KERNEL_MODULE_RELEASES=()
 KERNEL_MODULE_DESTS=()
 KERNEL_MODULE_BACKUPS=()
+BINARY_STAGED_PATH="${INSTALL_DIR}/veer.next.$$"
+FIREWALL_PENDING_PATH="${INSTALL_DIR}/.firewall-pending"
 PLUGIN_STAGING_DIR="${INSTALL_DIR}/.plugins.next.$$"
 PLUGIN_BACKUP_DIR="${INSTALL_DIR}/.plugins.rollback"
 PLUGIN_INSTALL_DIR=""
 API_READY_URL=""
 PRESERVE_HOT_RESTART_MARKERS_ON_EXIT=0
 HAS_EXISTING_INSTALL=false
+HAS_EXISTING_PROGRAM=false
+PREVIOUS_WEB_BIND=""
+PREVIOUS_WEB_PORT=""
 PREVIOUS_SERVICE_NAME=""
 PREVIOUS_SERVICE_RUNNING=false
 ORIGINAL_BINARY_NAME=""
@@ -192,7 +197,14 @@ case "${INSTALL_BUNDLED_PLUGINS}" in
         ;;
 esac
 
-cleanup_hot_restart_marker() {
+cleanup_on_exit() {
+    rm -f -- "${BINARY_STAGED_PATH}"
+    # Of no use while config.json (still or again) has the address it holds.
+    local pending=""
+    if [[ -s "${FIREWALL_PENDING_PATH}" ]] && read -r pending < "${FIREWALL_PENDING_PATH}" &&
+        [[ "$(panel_address 2>/dev/null)" == "${pending}" ]]; then
+        rm -f -- "${FIREWALL_PENDING_PATH}"
+    fi
     if [[ "${PRESERVE_HOT_RESTART_MARKERS_ON_EXIT}" == "1" ]]; then
         return
     fi
@@ -204,7 +216,14 @@ cleanup_hot_restart_marker() {
     fi
 }
 
-trap cleanup_hot_restart_marker EXIT
+trap cleanup_on_exit EXIT
+
+# "<port> <bind>" of the panel by config.json.
+panel_address() {
+    local values
+    values="$(load_config_runtime_values "${INSTALL_DIR}/config.json")" || return 1
+    (eval "${values}"; printf '%s %s' "$WEB_PORT" "$WEB_BIND")
+}
 
 normalize_bind_value() {
     local value="${1:-}"
@@ -1166,9 +1185,6 @@ PY
 # VEER_ALLOW_INCOMPATIBLE_PLUGINS=1 turns both stops into warnings.
 check_installed_plugins() {
     local phase="$1"
-    # The new binary runs from the install directory, which the service
-    # executes from anyway; its upload directory may be a noexec /tmp.
-    local checker="${INSTALL_DIR}/.veer-plugin-check.$$"
     local report=""
     local assignments=""
     local status=0
@@ -1177,13 +1193,16 @@ check_installed_plugins() {
     local PLUGIN_CHECK_BLOCKED=0
 
     [[ -f "${INSTALL_DIR}/config.json" ]] || return 0
-    install -m 700 "${BINARY_PATH}" "${checker}"
-    report="$("${checker}" plugin preflight --json --install-dir "${INSTALL_DIR}" --config "${INSTALL_DIR}/config.json" 2>&1)" || status=$?
-    rm -f "${checker}"
+    # The new binary runs from the install directory, which the service
+    # executes from anyway; its upload directory may be a noexec /tmp.
+    report="$("${BINARY_STAGED_PATH}" plugin preflight --json --install-dir "${INSTALL_DIR}" --config "${INSTALL_DIR}/config.json" 2>&1)" || status=$?
     if (( status != 0 )); then
         if [[ "${ALLOW_INCOMPATIBLE_PLUGINS}" == "1" ]]; then
             warn "插件兼容性检查未完成，按 VEER_ALLOW_INCOMPATIBLE_PLUGINS=1 继续: ${report##*$'\n'}"
             return 0
+        elif [[ "${phase}" == "after" ]]; then
+            warn "插件兼容性检查未完成: ${report##*$'\n'}"
+            return 1
         fi
         fail "插件兼容性检查未完成，未替换二进制、配置与插件: ${report##*$'\n'}\n       确认已安装插件能在新版本运行后，可设置 VEER_ALLOW_INCOMPATIBLE_PLUGINS=1 跳过检查"
     fi
@@ -1752,9 +1771,18 @@ for key, value in current.items():
     if key not in result and key not in dropped_keys:
         result[key] = value
 
-with open(config_path, "w", encoding="utf-8", newline="\n") as f:
-    json.dump(result, f, indent=2, ensure_ascii=False)
-    f.write("\n")
+# Beside the old file first: a full disk must not leave half a config.
+target_path = os.path.realpath(config_path)
+next_path = f"{target_path}.next.{os.getpid()}"
+try:
+    with open(os.open(next_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8", newline="\n") as f:
+        json.dump(result, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(next_path, target_path)
+except OSError as exc:
+    if os.path.exists(next_path):
+        os.remove(next_path)
+    raise SystemExit(f"写入 config.json 失败，原文件未改动: {exc}")
 PY
 }
 
@@ -1975,7 +2003,11 @@ validate_port "$WEB_PORT"
 # ---------- 识别现有安装 ----------
 prepare_legacy_installation
 
-if [[ -f "${INSTALL_DIR}/veer" || -f "${INSTALL_DIR}/forward" || -f "${INSTALL_DIR}/config.json" || -f "${SERVICE_FILE}" || -f "${LEGACY_SERVICE_FILE}" ]]; then
+if [[ -f "${INSTALL_DIR}/veer" || -f "${INSTALL_DIR}/forward" || -f "${SERVICE_FILE}" || -f "${LEGACY_SERVICE_FILE}" ]]; then
+    HAS_EXISTING_INSTALL=true
+    HAS_EXISTING_PROGRAM=true
+elif [[ -f "${INSTALL_DIR}/config.json" ]]; then
+    # A config.json put there before the first installation.
     HAS_EXISTING_INSTALL=true
 fi
 
@@ -1996,6 +2028,14 @@ elif $HAS_EXISTING_INSTALL; then
     info "检测到已有安装但服务当前未运行，将执行冷启动更新"
 fi
 
+# ---------- 写入新程序 ----------
+# The new binary goes beside the old one while nothing has been changed yet:
+# a full disk then stops the deployment here, and later it only takes its place.
+mkdir -p "$INSTALL_DIR"
+if ! install -m 755 "$BINARY_PATH" "$BINARY_STAGED_PATH"; then
+    fail "写入新的 veer 失败（请检查 ${INSTALL_DIR} 的可用空间）；现有安装未改动"
+fi
+
 # ---------- 已安装插件兼容性 ----------
 if $HAS_EXISTING_INSTALL; then
     info "检查已安装插件能否在新版本运行..."
@@ -2004,12 +2044,26 @@ fi
 
 # ---------- 部署文件 ----------
 info "部署到 ${INSTALL_DIR}..."
-mkdir -p "$INSTALL_DIR"
 secure_runtime_secret_files
 
 if $HAS_EXISTING_INSTALL; then
     backup_existing_installation
 fi
+
+# The panel's address before this run, for the UFW step: nothing on a new
+# installation. A run that fails before that step leaves the file, since the
+# config.json it wrote no longer tells what UFW was opened for.
+if [[ ! -f "$FIREWALL_PENDING_PATH" ]]; then
+    previous_panel=""
+    if $HAS_EXISTING_PROGRAM && [[ -f "${INSTALL_DIR}/config.json" ]]; then
+        previous_panel="$(panel_address)" || fail "无法读取 ${INSTALL_DIR}/config.json；现有安装未改动"
+    fi
+    if ! printf '%s\n' "$previous_panel" > "$FIREWALL_PENDING_PATH"; then
+        rm -f "$FIREWALL_PENDING_PATH"
+        fail "写入 ${FIREWALL_PENDING_PATH} 失败（请检查可用空间）；现有安装未改动"
+    fi
+fi
+read -r PREVIOUS_WEB_PORT PREVIOUS_WEB_BIND < "$FIREWALL_PENDING_PATH" || true
 
 if [[ ! -f "${INSTALL_DIR}/config.json" ]]; then
     CONFIG_CREATED=true
@@ -2062,7 +2116,7 @@ if [[ "$INSTALL_KERNEL_MODULE" == "1" ]]; then
     ok "可选内核模块已部署（${KERNEL_MODULE_RELEASES[*]}），Veer 启动时验证能力并管理生命周期"
 fi
 
-install -m 755 "$BINARY_PATH" "${INSTALL_DIR}/veer"
+mv -f "$BINARY_STAGED_PATH" "${INSTALL_DIR}/veer"
 
 # DKMS builds a new kernel's module through this binary, and /usr/src keeps
 # the source it falls back to: register the new binary's source.
@@ -2177,7 +2231,7 @@ if ! is_loopback_bind "$WEB_BIND" && [[ "${WEB_TLS}" != "true" ]]; then
     warn "管理面 web_bind=${WEB_BIND} 使用明文 HTTP；可用 WEB_TLS=true 重新部署启用 HTTPS，或仅暴露到受信管理网/VPN、由前置代理终止 TLS"
 fi
 if command -v ufw &>/dev/null; then
-    info "配置 UFW 防火墙规则..."
+    ufw_new=()
     ufw_failed_ports=""
     add_ufw_rule() {
         local port="$1"
@@ -2191,19 +2245,27 @@ if command -v ufw &>/dev/null; then
         ufw_failed_ports+="$port"
         return 0
     }
+    # An upgrade adds no rule: whoever closed one of these ports, or let only
+    # some sources in, did so on purpose. Only a panel port that was not
+    # reachable before is new to UFW.
     if is_loopback_bind "$WEB_BIND"; then
         info "检测到 web_bind=${WEB_BIND}，跳过放行管理端口 ${WEB_PORT}"
-        ufw_ports="80/tcp, 443/tcp"
-    else
+    elif [[ "$PREVIOUS_WEB_PORT" != "$WEB_PORT" ]] || is_loopback_bind "$PREVIOUS_WEB_BIND"; then
         add_ufw_rule "$WEB_PORT/tcp" "forward-web"
-        ufw_ports="${WEB_PORT}/tcp, 80/tcp, 443/tcp"
+        ufw_new+=("${WEB_PORT}/tcp")
     fi
-    add_ufw_rule "80/tcp" "forward-http"
-    add_ufw_rule "443/tcp" "forward-https"
+    if [[ -z "$PREVIOUS_WEB_PORT" ]]; then
+        add_ufw_rule "80/tcp" "forward-http"
+        add_ufw_rule "443/tcp" "forward-https"
+        ufw_new+=("80/tcp" "443/tcp")
+    fi
     if [[ -n "$ufw_failed_ports" ]]; then
         warn "部分 UFW 规则添加失败: ${ufw_failed_ports}；请手动检查并放行所需端口"
-    else
-        ok "UFW 规则已添加: ${ufw_ports}"
+    elif (( ${#ufw_new[@]} > 0 )); then
+        ok "UFW 规则已添加: ${ufw_new[*]}"
+    fi
+    if [[ -n "$PREVIOUS_WEB_PORT" ]]; then
+        info "更新不改动已有的 UFW 规则；站点需要放行 TCP 80、443，可用 ufw status 查看"
     fi
     info "如启用 HTTP/3 (UDP 443)，请另行执行: ufw allow 443/udp"
 elif command -v nft &>/dev/null || command -v iptables &>/dev/null; then
@@ -2215,6 +2277,7 @@ elif command -v nft &>/dev/null || command -v iptables &>/dev/null; then
     fi
     info "如启用 HTTP/3 (UDP 443)，还需手动放行 UDP 443"
 fi
+rm -f "$FIREWALL_PENDING_PATH"
 
 # ---------- 内核转发 ----------
 SYSCTL_FILE="/etc/sysctl.d/99-veer.conf"
