@@ -491,7 +491,7 @@ for op in js::array(&host.call("operations.list", json!([{"resumable": true, "li
 
 ## 事件与插件协作
 
-订阅写在 manifest 的 `control.register.subscriptions` 中（`events.subscribe()` 的参数），事件异步投递给插件实例：同一订阅积压的事件按批交给 handler，`ctx.events` 最多 64 个，`ctx.event` 是其中最后一个。每个订阅有独立有界队列；队列满时发布方不会阻塞，容量丢弃进入 `dropped`。`events.publish()` 只能发布 `plugin.<本插件 ID>.*`，返回 `{matched,enqueued,persisted,deferred,dropped,rejected}`，其中 `rejected` 表示版本或 Schema 不兼容且事件未进入队列，`enqueued` 和 `persisted` 都不表示 handler 已执行完成。
+订阅写在 manifest 的 `control.register.subscriptions` 中（`events.subscribe()` 的参数），事件异步投递给插件实例：同一订阅积压的事件按批交给 handler，`ctx.events` 最多 64 个，`ctx.event` 是其中最后一个。每个订阅有独立有界队列；队列满时发布方不会阻塞，容量丢弃进入 `dropped`。volatile 订阅的 `resource.changed` 例外：队列满时仍然接收，同一来源对同一条记录的较早事件由新事件代替，其他记录可以超出 `queue_size` 排队，最多再加 1024 条记录，所以自己改动很多记录的插件不会漏掉别人的改动。因此队列满时，一条记录的多次变化只会通知最后一次；记录现在的内容以读取记录为准。`events.publish()` 只能发布 `plugin.<本插件 ID>.*`，返回 `{matched,enqueued,persisted,deferred,dropped,rejected}`，其中 `rejected` 表示版本或 Schema 不兼容且事件未进入队列，`enqueued` 和 `persisted` 都不表示 handler 已执行完成。
 
 订阅其他插件的自定义事件必须同时声明 `event`、`plugin.event` 和最小 topic 前缀白名单：
 

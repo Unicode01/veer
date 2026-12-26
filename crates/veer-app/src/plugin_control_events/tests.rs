@@ -489,7 +489,8 @@ fn stopped_subscription_discards_queued_events() {
         "stopped_events",
         PluginEventSubscription { id: "events".to_string(), queue_size: 1, ..Default::default() },
     );
-    assert!(sub.try_send(PluginControlBusEvent { topic: "plugin.stopped_events.test".to_string(), payload: b"{}".to_vec(), ..Default::default() }));
+    let event = PluginControlBusEvent { topic: "plugin.stopped_events.test".to_string(), payload: b"{}".to_vec(), ..Default::default() };
+    assert_eq!(sub.try_send(event), SendOutcome::Queued);
     sub.stop_runtime();
     sub.stop_runtime();
     let (done_tx, done_rx) = mpsc::channel();
@@ -1059,7 +1060,143 @@ fn net_queue_overflow_marks_a_resync() {
     let queued = sub.try_recv().unwrap();
     assert_eq!(queued.topic, PLUGIN_EVENT_TOPIC_NET_LINK, "a prefix subscription resyncs on net.link");
     assert_eq!(String::from_utf8(queued.payload).unwrap(), r#"{"operation":"resync","reason":"subscription_started"}"#);
-    assert!(sub.try_send(PluginControlBusEvent::default()));
+    assert_eq!(sub.try_send(PluginControlBusEvent::default()), SendOutcome::Queued);
     rt.queue_plugin_net_resync(&sub, "again");
     assert!(sub.lost.load(Ordering::SeqCst), "a full queue marks the subscription lost");
+}
+
+/// A `resource.changed` event as `publish_plugin_control_event` queues it.
+fn record_change(source: &str, target: &str, key: &str, sequence: u64) -> PluginControlBusEvent {
+    PluginControlBusEvent {
+        topic: PLUGIN_EVENT_TOPIC_RESOURCE_CHANGED.to_string(),
+        source_plugin: source.to_string(),
+        target_plugin: target.to_string(),
+        resource_id: "status".to_string(),
+        record_key: key.to_string(),
+        sequence,
+        ..Default::default()
+    }
+}
+
+fn record_subscription(queue_size: i64) -> Arc<PluginControlEventSubscriptionRuntime> {
+    let topic = PLUGIN_EVENT_TOPIC_RESOURCE_CHANGED.to_string();
+    PluginControlEventSubscriptionRuntime::new("records", PluginEventSubscription { id: "records".to_string(), topic, queue_size, schema_version: 1, ..Default::default() })
+}
+
+fn drain(sub: &PluginControlEventSubscriptionRuntime) -> Vec<u64> {
+    std::iter::from_fn(|| sub.try_recv()).map(|event| event.sequence).collect()
+}
+
+/// A full queue holds the last change of every record, in the order of those
+/// last changes. While there is room, every change stays.
+#[test]
+fn full_queue_keeps_the_last_change_of_every_record() {
+    let sub = record_subscription(3);
+    let steps = [
+        (record_change("a", "a", "x", 1), SendOutcome::Queued),
+        (record_change("a", "a", "x", 2), SendOutcome::Queued),
+        (record_change("a", "a", "y", 3), SendOutcome::Queued),
+        // Full from here on.
+        (record_change("a", "a", "y", 4), SendOutcome::Replaced),
+        (record_change("wan", "wan", "x", 5), SendOutcome::Queued),
+        (record_change("veer", "a", "y", 6), SendOutcome::Queued),
+        (record_change("a", "a", "x", 7), SendOutcome::Replaced),
+        (record_change("a", "a", "z", 8), SendOutcome::Queued),
+        (record_change("wan", "wan", "x", 9), SendOutcome::Replaced),
+        // No record of its own: nothing takes it in.
+        (PluginControlBusEvent { topic: "plugin.a.test".to_string(), sequence: 10, ..Default::default() }, SendOutcome::Full),
+        (record_change("a", "a", "", 11), SendOutcome::Full),
+        (PluginControlBusEvent { durable: true, ..record_change("a", "a", "new", 12) }, SendOutcome::Full),
+    ];
+    for (event, want) in steps {
+        let sequence = event.sequence;
+        assert_eq!(sub.try_send(event), want, "event {sequence}");
+    }
+    assert_eq!(drain(&sub), [2, 4, 6, 7, 8, 9]);
+}
+
+#[test]
+fn records_beyond_the_queue_have_a_bound() {
+    let sub = record_subscription(2);
+    let room = 2 + PLUGIN_EVENT_RESOURCE_OVERFLOW_MAX as u64;
+    for sequence in 1..=room {
+        assert_eq!(sub.try_send(record_change("a", "a", &format!("r{sequence}"), sequence)), SendOutcome::Queued, "record {sequence}");
+    }
+    assert_eq!(sub.try_send(record_change("a", "a", "one more", room + 1)), SendOutcome::Full);
+    assert_eq!(sub.try_send(record_change("a", "a", "r1", room + 2)), SendOutcome::Replaced);
+    let left = drain(&sub);
+    assert_eq!((left.len() as u64, left.first(), left.last()), (room, Some(&2), Some(&(room + 2))));
+}
+
+/// A plugin that is busy while it and others change more records than its
+/// queue holds: nothing is dropped, and the counters add up.
+#[test]
+fn burst_of_record_changes_drops_none() {
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "busy_events",
+        r#"{
+  "api_version": "v1",
+  "id": "busy_events",
+  "name": "Busy Events",
+  "version": "1.0.0",
+  "kind": "control",
+  "control": {
+    "main": "control.js",
+    "permissions": ["event", "kv", "plugin.register", "worker"]
+  }
+}"#,
+    );
+    write_plugin_control_script(
+        &dir.0,
+        "busy_events",
+        r#"
+events.subscribe({id: 'changes', topic: 'resource.changed', worker: 'changes', handler: 'onEvent', queue_size: 4});
+function told() {
+  for (var i = 0; i < 100; i++) { if (kv.get('go')) return true; }
+  return false;
+}
+exports.onEvent = function (ctx) {
+  var until = Date.now() + 10000;
+  while (ctx.event.payload.key === 'first' && !told() && Date.now() < until) {}
+};
+"#,
+    );
+    let cfg = test_config(&dir.0);
+    let db = open_test_db();
+    let rt = new_test_runtime(&db, &cfg);
+    let _closer = Closer(rt.clone());
+    rt.reconcile_catalog(&load_plugin_catalog_with_control_registration_for_test(&cfg));
+    let change = |key: &str| {
+        let payload = format!(r#"{{"plugin_id":"busy_events","resource_id":"status","operation":"set","key":"{key}"}}"#);
+        let result = rt.publish_plugin_control_event(PluginControlEventPublication {
+            resource_id: "status".to_string(),
+            ..publication(PLUGIN_EVENT_TOPIC_RESOURCE_CHANGED, "busy_events", "busy_events", 0, &payload)
+        });
+        assert!(result.matched == 1 && result.enqueued == 1 && result.dropped == 0, "{key}: {result:?}");
+    };
+    change("first");
+    wait_until("the handler is busy", Duration::from_secs(2), || rt.plugin_event_bus_snapshot("busy_events").pending == 0);
+    // Twice every record: four of them fill the queue, and from then on a
+    // second change takes the place of the first.
+    for round in 0..2 {
+        for record in 0..40 {
+            change(&format!("record{record}"));
+        }
+        assert_eq!(rt.plugin_event_bus_snapshot("busy_events").pending, 40, "round {round}");
+    }
+    // The handler of the first change has waited for this.
+    let go = veer_store::PluginRecord {
+        plugin_id: "busy_events".into(),
+        resource_id: PLUGIN_CONTROL_KV_RESOURCE_ID.into(),
+        record_key: "go".into(),
+        data_json: "true".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    veer_store::add_plugin_record(&*db, &go).expect("let the handler go on");
+    wait_until("every record told", Duration::from_secs(5), || rt.plugin_event_bus_snapshot("busy_events").delivered == 41);
+    let stats = rt.plugin_event_bus_snapshot("busy_events");
+    assert!(stats.enqueued == 41 && stats.dropped == 0 && stats.errors == 0 && stats.pending == 0, "event stats = {stats:?}");
 }
