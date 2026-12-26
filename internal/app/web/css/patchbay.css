@@ -458,9 +458,10 @@
     .patchbay #pluginsTable { min-width: 0; }
     #devicesTable .device-more { display: none; }
 }
-/* Even a limit of 1048.576 Mbit/s, which cannot break, fits there. */
-@media (min-width: 860px) and (max-width: 879px) {
+/* Even a limit of 1048.576 Mbit/s, which cannot break, fits there, also where glyphs are as wide as whole pixels. */
+@media (min-width: 860px) and (max-width: 899px) {
     .patchbay #devicesTable :is(th, td) { padding-inline: 4px; }
+    #devicesTable .device-status .badge { padding-inline: 6px; }
 }
 
 /* A state is a dot and a word, as in the summary above; what opens a panel is underlined. How full a
