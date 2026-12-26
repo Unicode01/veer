@@ -140,6 +140,39 @@ fn root_ipv6_assignment_route_follows_destroyed_bridge_port() {
     ops.sweep_ipv6_assignment_routes(&missing, &BTreeSet::new()).unwrap();
 }
 
+/// An assignment that moves from one guest of a bridge to another keeps the
+/// route on that bridge: old and new target share it, and only the last of
+/// them takes it away. The old guest may be gone by then.
+#[test]
+#[ignore = "needs root and a private network namespace"]
+fn root_an_ipv6_assignment_moves_to_another_guest_of_its_bridge() {
+    const PREFIX: &str = "2001:db8:7ad8:1::/64";
+    for old_guest_gone in [false, true] {
+        let bridge = add_bridge("v6mb0");
+        add_port("v6ma0", "v6mb0");
+        add_port("v6mb1", "v6mb0");
+        let runtime = NetserviceRuntime::new(Arc::new(new_linux_ipv6_assignment_net_ops()));
+        let plan = |target: &str| IPv6AssignmentPlan {
+            id: 1,
+            parent_interface: "v6mb0".into(),
+            target_interface: target.into(),
+            parent_prefix: "2001:db8:7ad8::/48".into(),
+            assigned_prefix: PREFIX.into(),
+            ..Default::default()
+        };
+        runtime.reconcile(&[plan("v6ma0")], &[]).unwrap();
+        assert!(routes_on(&bridge).contains_key(PREFIX), "no route to the first guest: {:?}", routes_on(&bridge));
+        if old_guest_gone {
+            remove_link("v6ma0");
+        }
+        runtime.reconcile(&[plan("v6mb1")], &[]).unwrap();
+        assert!(routes_on(&bridge).contains_key(PREFIX), "the route went with the first guest (gone: {old_guest_gone})");
+        runtime.reconcile(&[], &[]).unwrap();
+        assert!(!routes_on(&bridge).contains_key(PREFIX), "the route stayed without an assignment");
+        remove_link("v6mb0");
+    }
+}
+
 // TestLinuxIPv6AssignmentWithDestroyedTargetWaits: guests destroyed while
 // the inventory still plans their assignments: the reconcile does not fail
 // on the missing tap, and the route and proxy go away at once.

@@ -68,6 +68,15 @@ impl LinuxIpv6AssignmentNetOps {
         self.route_links.lock().get(spec).copied().unwrap_or(0)
     }
 
+    /// Whether the kernel route of spec's prefix on this link belongs to
+    /// another target as well: guests of one bridge share it, so an
+    /// assignment that moved from one of them to another keeps its route.
+    fn route_has_another_target(&self, spec: &Ipv6AssignmentRouteSpec, link_index: i32) -> bool {
+        let key = |spec: &Ipv6AssignmentRouteSpec| goip::parse_cidr(go_trim_space(&spec.prefix)).map(|(_, prefix)| ipv6_assignment_route_key(Some(&prefix))).ok();
+        let prefix = key(spec);
+        self.route_links.lock().iter().any(|(other, link)| *link == link_index && other != spec && key(other) == prefix)
+    }
+
     /// Go `deleteOrphanIPv6AssignmentRoute`: removes the route of spec after
     /// its target interface disappeared: on the link it was installed on
     /// when that is known, otherwise any route this runtime would have
@@ -85,6 +94,9 @@ impl LinuxIpv6AssignmentNetOps {
         let (ones, bits) = prefix.size();
         for route in &routes {
             if !is_ipv6_assignment_route(route, &prefix, ones, bits) || (link_index > 0 && route.link_index != link_index) {
+                continue;
+            }
+            if self.route_has_another_target(spec, route.link_index) {
                 continue;
             }
             if let Err(err) = netlink::route_del(route) {
@@ -283,6 +295,10 @@ impl Ipv6AssignmentNetOps for LinuxIpv6AssignmentNetOps {
         };
         if previous > 0 {
             route.link_index = previous;
+        }
+        if self.route_has_another_target(spec, route.link_index) {
+            self.remember_route_link(spec, 0);
+            return Ok(());
         }
         if let Err(err) = netlink::route_del(&route) {
             if netlink::errno_is(&err, ESRCH) {
