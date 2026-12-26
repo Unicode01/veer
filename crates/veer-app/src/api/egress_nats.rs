@@ -9,7 +9,7 @@ use anyhow::Result;
 use veer_store::{is_no_rows, Db};
 
 use super::support::{
-    build_egress_nat_status, query_id, redistribute, require_db, write_deleted, write_enabled_state, write_internal_error, write_invalid_request_body,
+    build_egress_nat_status, process_manager_config, query_id, redistribute, require_db, running_catalog_for_plans, write_deleted, write_enabled_state, write_internal_error, write_invalid_request_body,
     write_validation_issue_response, Pm,
 };
 use super::write_json;
@@ -22,8 +22,8 @@ use crate::db::{
 use crate::egress_nat::{load_egress_nat_interface_snapshot, normalize_egress_nat_items_with_current_interfaces, normalize_egress_nat_items_with_snapshot, EgressNATInterfaceSnapshot};
 use crate::gohttp::{Request, ResponseWriter};
 use crate::managed_network_runtime::compile_managed_network_runtime;
-use crate::model::{Config, EgressNAT, EgressNATStatus};
-use crate::plugin_egress_nat_plan::load_plugin_egress_nat_plans;
+use crate::model::{EgressNAT, EgressNATStatus};
+use crate::plugin_egress_nat_plan::{load_plugin_egress_nat_plans, PLUGIN_EGRESS_NAT_PLANS_RESOURCE_ID};
 
 /// Go `handleListEgressNATs`: only the stored NATs.
 pub fn handle_list_egress_nats(w: &mut ResponseWriter, _r: &mut Request, db: Option<&Db>, pm: Pm<'_>) {
@@ -39,7 +39,7 @@ pub fn handle_list_egress_nats(w: &mut ResponseWriter, _r: &mut Request, db: Opt
 
 /// The stored NATs (normalized with `snapshot`) plus the managed networks'
 /// automatic NATs and the plugins' NAT plans compiled against them.
-fn load_effective_egress_nat_items(db: &dyn SqlRuleStore, cfg: Option<&Config>, explicit: Vec<EgressNAT>, snapshot: &EgressNATInterfaceSnapshot) -> Result<Vec<EgressNAT>> {
+fn load_effective_egress_nat_items(db: &dyn SqlRuleStore, pm: Pm<'_>, explicit: Vec<EgressNAT>, snapshot: &EgressNATInterfaceSnapshot) -> Result<Vec<EgressNAT>> {
     let mut items = normalize_egress_nat_items_with_snapshot(explicit, snapshot);
     let managed_networks = if crate::edition::MANAGED_NET { db_get_enabled_managed_networks(db)? } else { Vec::new() };
     if !managed_networks.is_empty() {
@@ -47,14 +47,16 @@ fn load_effective_egress_nat_items(db: &dyn SqlRuleStore, cfg: Option<&Config>, 
         let compiled = compile_managed_network_runtime(&managed_networks, &ipv6_assignments, &items, &snapshot.infos);
         items.extend(compiled.egress_nats);
     }
-    let (plugin_items, _) = load_plugin_egress_nat_plans(db, cfg, &items, snapshot)?;
+    let cfg = process_manager_config(pm);
+    let catalog = running_catalog_for_plans(pm, db, PLUGIN_EGRESS_NAT_PLANS_RESOURCE_ID)?;
+    let (plugin_items, _) = load_plugin_egress_nat_plans(db, cfg.as_ref(), catalog.as_ref(), &items, snapshot)?;
     items.extend(plugin_items);
     Ok(items)
 }
 
 /// Go `loadEffectiveEgressNATMetaByIDs`: the stored NATs by ID, plus the
 /// synthetic ones (negative IDs) from the effective list.
-pub fn load_effective_egress_nat_meta_by_ids(db: &dyn SqlRuleStore, ids: &[i64], cfg: Option<&Config>) -> Result<BTreeMap<i64, EgressNAT>> {
+pub fn load_effective_egress_nat_meta_by_ids(db: &dyn SqlRuleStore, ids: &[i64], pm: Pm<'_>) -> Result<BTreeMap<i64, EgressNAT>> {
     let mut result = BTreeMap::new();
     if ids.is_empty() {
         return Ok(result);
@@ -68,7 +70,7 @@ pub fn load_effective_egress_nat_meta_by_ids(db: &dyn SqlRuleStore, ids: &[i64],
         return Ok(result);
     }
     let requested: BTreeSet<i64> = ids.iter().copied().collect();
-    for item in load_effective_egress_nat_items(db, cfg, db_get_egress_nats(db)?, &snapshot)? {
+    for item in load_effective_egress_nat_items(db, pm, db_get_egress_nats(db)?, &snapshot)? {
         if requested.contains(&item.id) {
             result.insert(item.id, item);
         }
@@ -77,7 +79,7 @@ pub fn load_effective_egress_nat_meta_by_ids(db: &dyn SqlRuleStore, ids: &[i64],
 }
 
 /// Go `loadEffectiveEgressNATProtocolByIDs`.
-pub fn load_effective_egress_nat_protocol_by_ids(db: &dyn SqlRuleStore, ids: &[i64], cfg: Option<&Config>) -> Result<BTreeMap<i64, String>> {
+pub fn load_effective_egress_nat_protocol_by_ids(db: &dyn SqlRuleStore, ids: &[i64], pm: Pm<'_>) -> Result<BTreeMap<i64, String>> {
     if ids.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -87,7 +89,7 @@ pub fn load_effective_egress_nat_protocol_by_ids(db: &dyn SqlRuleStore, ids: &[i
     }
     let snapshot = load_egress_nat_interface_snapshot();
     let requested: BTreeSet<i64> = ids.iter().copied().collect();
-    for item in load_effective_egress_nat_items(db, cfg, db_get_egress_nats(db)?, &snapshot)? {
+    for item in load_effective_egress_nat_items(db, pm, db_get_egress_nats(db)?, &snapshot)? {
         if requested.contains(&item.id) {
             result.insert(item.id, item.protocol);
         }
@@ -97,10 +99,10 @@ pub fn load_effective_egress_nat_protocol_by_ids(db: &dyn SqlRuleStore, ids: &[i
 
 /// Go `loadEffectiveEnabledEgressNATItems`: every enabled NAT the dataplane
 /// would run.
-pub fn load_effective_enabled_egress_nat_items(db: &dyn SqlRuleStore, cfg: Option<&Config>) -> Result<Vec<EgressNAT>> {
+pub fn load_effective_enabled_egress_nat_items(db: &dyn SqlRuleStore, pm: Pm<'_>) -> Result<Vec<EgressNAT>> {
     let items = db_get_enabled_egress_nats(db)?;
     let snapshot = load_egress_nat_interface_snapshot();
-    load_effective_egress_nat_items(db, cfg, items, &snapshot)
+    load_effective_egress_nat_items(db, pm, items, &snapshot)
 }
 
 /// Go `handleAddEgressNAT`: created enabled.

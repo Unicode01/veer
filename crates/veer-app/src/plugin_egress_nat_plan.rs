@@ -39,10 +39,11 @@ veer_gocompat::go_json_struct! {
 pub fn load_plugin_egress_nat_plans(
     db: &dyn RuleStore,
     cfg: Option<&Config>,
+    catalog: Option<&PluginCatalog>,
     existing: &[EgressNAT],
     snapshot: &EgressNATInterfaceSnapshot,
 ) -> Result<(Vec<EgressNAT>, Vec<String>)> {
-    let records = load_active_plugin_egress_nat_plan_records_with_catalog(db, cfg, None)?;
+    let records = load_active_plugin_egress_nat_plan_records_with_catalog(db, cfg, catalog)?;
     if records.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
