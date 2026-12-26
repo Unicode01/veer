@@ -1082,6 +1082,8 @@
         view.peers.map(p=>[p.public_key.slice(0,10)+'…',p.endpoint,p.latest_handshake?ago(p.latest_handshake*1000):T('list.never'),bytes(p.rx_bytes),bytes(p.tx_bytes)]));
       table.querySelectorAll('tbody tr').forEach((row,i)=>{
         [0,1,3,4].forEach(c=>row.cells[c].classList.add(F.classes.mono));
+        // A long host name takes a second line rather than push the figures out of view.
+        row.cells[1].classList.add(F.classes.cellWrap || 'veer-cell-wrap');
         row.cells[0].title=view.peers[i].public_key;
         if (view.peers[i].latest_handshake) row.cells[2].title=new Date(view.peers[i].latest_handshake*1000).toLocaleString(I.locale());
       });
