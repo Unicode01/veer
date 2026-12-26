@@ -1207,7 +1207,15 @@ fn root_qdisc_list_stats_after_traffic() {
         let first = &plain["items"][0];
         assert!(first.get("stats").is_none() && first["kind"] == "cake" && first["owned"] == true, "{plain}");
         assert_eq!(first["options"]["bandwidth_bps"], 100_000_000, "{plain}");
-        let listed = qdisc_host_call(&host, "net.qdisc.list", serde_json::json!([{"interface": "qdb0", "stats": true}])).unwrap();
+        // At this rate it takes a millisecond until the last one is out.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let listed = loop {
+            let listed = qdisc_host_call(&host, "net.qdisc.list", serde_json::json!([{"interface": "qdb0", "stats": true}])).unwrap();
+            if listed["items"][0]["stats"]["backlog_packets"] == 0 || std::time::Instant::now() > deadline {
+                break listed;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
         let stats = &listed["items"][0]["stats"];
         assert!(stats["packets"].as_u64().unwrap() >= 50, "{listed}");
         assert!(stats["bytes"].as_u64().unwrap() >= 50 * 200, "{listed}");

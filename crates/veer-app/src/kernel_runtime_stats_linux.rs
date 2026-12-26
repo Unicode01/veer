@@ -832,10 +832,19 @@ pub fn kernel_datagram_flow_idle_timeout(proto: u8) -> u64 {
 pub fn prune_orphan_kernel_flow_front_banks(
     refs: &KernelRuntimeMapRefs<'_>,
     snapshot: &KernelFlowOrphanBankSnapshot,
+    active_state: KernelFlowPruneState,
+    old_state: KernelFlowPruneState,
+) -> (KernelFlowPruneState, KernelFlowPruneState, i64, Result<()>) {
+    prune_orphan_kernel_flow_front_banks_at(refs, snapshot, active_state, old_state, kernel_monotonic_now_ns())
+}
+
+fn prune_orphan_kernel_flow_front_banks_at(
+    refs: &KernelRuntimeMapRefs<'_>,
+    snapshot: &KernelFlowOrphanBankSnapshot,
     mut active_state: KernelFlowPruneState,
     mut old_state: KernelFlowPruneState,
+    (now_ns, have_now): (u64, bool),
 ) -> (KernelFlowPruneState, KernelFlowPruneState, i64, Result<()>) {
-    let (now_ns, have_now) = kernel_monotonic_now_ns();
     let mut deleted = 0;
 
     let (next, count, result) = prune_orphan_kernel_flow_fronts_v4(

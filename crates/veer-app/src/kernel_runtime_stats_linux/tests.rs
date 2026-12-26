@@ -1103,15 +1103,17 @@ fn root_orphan_fronts_are_deleted_on_the_second_pass() {
     let nat_key = TcNATPortKeyV4 { if_index: 9, nat_addr: 3, nat_port: 30000, proto: IPPROTO_TCP, ..Default::default() };
     nat.put(&nat_key, &TcNATPortValue { rule_id: 5, session_id: 77, ..Default::default() }).unwrap();
     let refs = KernelRuntimeMapRefs { rules_v4: Some(&rules), flows_v4: Some(&flows), nat_v4: Some(&nat), ..Default::default() };
+    // Not the machine's own clock: it may have started less than that ago.
+    let clock = (front.last_seen_ns + KERNEL_TCP_ORPHAN_FRONT_IDLE_TIMEOUT + 1, true);
+    let prune = |orphans: &KernelFlowOrphanBankSnapshot, active, old| prune_orphan_kernel_flow_front_banks_at(&refs, orphans, active, old, clock);
 
     let live = snapshot_kernel_live_state_from_runtime_map_refs(&refs, true).unwrap();
     assert_eq!(live.orphan_fronts_by_bank.active_v4.as_ref().map(HashSet::len), Some(1));
-    let (active, old, deleted, result) =
-        prune_orphan_kernel_flow_front_banks(&refs, &live.orphan_fronts_by_bank, KernelFlowPruneState::default(), KernelFlowPruneState::default());
+    let (active, old, deleted, result) = prune(&live.orphan_fronts_by_bank, KernelFlowPruneState::default(), KernelFlowPruneState::default());
     result.unwrap();
     assert_eq!(deleted, 0, "the first pass only notes the candidate");
     assert!(active.orphan_fronts_v4.is_some() && old.orphan_fronts_v4.is_none());
-    let (active, _, deleted, result) = prune_orphan_kernel_flow_front_banks(&refs, &live.orphan_fronts_by_bank, active, old);
+    let (active, _, deleted, result) = prune(&live.orphan_fronts_by_bank, active, old);
     result.unwrap();
     assert_eq!(deleted, 1);
     assert!(active.orphan_fronts_v4.is_none());

@@ -529,9 +529,12 @@ fn root_tcp_latency_times_the_handshakes_of_each_exit_and_device() {
     let t = setup_egress_nat_integration_topology();
     seed_egress_nat_integration_neighbor(&t);
     let cfg = Config { device_table: true, tcp_latency: true, ..Default::default() };
-    let listen: SocketAddr = format!("{EGRESS_NAT_BACKEND_ADDR}:{BULK_PORT}").parse().unwrap();
-    let _listener = in_named_netns(&t.backend_ns, move || TcpListener::bind(listen)).expect("backend listener");
-    for nat_type in [EGRESS_NAT_TYPE_SYMMETRIC, EGRESS_NAT_TYPE_FULL_CONE] {
+    // A port of the backend's for each kind. The backend keeps its side of a
+    // connection the client closed, and full cone takes any port of the NAT's:
+    // one of those again would be answered with an ACK first, not a SYN-ACK.
+    for (nat_type, port) in [(EGRESS_NAT_TYPE_SYMMETRIC, BULK_PORT), (EGRESS_NAT_TYPE_FULL_CONE, BULK_PORT + 2)] {
+        let listen: SocketAddr = format!("{EGRESS_NAT_BACKEND_ADDR}:{port}").parse().unwrap();
+        let _listener = in_named_netns(&t.backend_ns, move || TcpListener::bind(listen)).expect("backend listener");
         let (rt, _rule) = tc_running_config(&cfg, egress_nat_rule_of(&t, "tcp", nat_type));
         let table = table_on(&rt, &t);
         let device = *table.snapshot_indices().get(&client_mac(&t)).expect("the client is registered from the bridge's neighbour table");
@@ -542,7 +545,7 @@ fn root_tcp_latency_times_the_handshakes_of_each_exit_and_device() {
         backend_delay(&t, "40ms");
         assert!(open_connections(&t, ECHO_PORT, 3).iter().all(|result| result.is_err()), "nobody listens there");
         assert!(read().counts.is_empty(), "{nat_type}: a refused connection has no handshake");
-        let mut took: Vec<Duration> = open_connections(&t, BULK_PORT, CONNECTIONS).into_iter().map(|result| result.expect("connect")).collect();
+        let mut took: Vec<Duration> = open_connections(&t, port, CONNECTIONS).into_iter().map(|result| result.expect("connect")).collect();
         took.sort();
         let snapshot = read();
         assert_eq!(snapshot.counts.keys().copied().collect::<Vec<_>>(), [(exit, device)], "{nat_type}: {snapshot:?}");
@@ -554,7 +557,7 @@ fn root_tcp_latency_times_the_handshakes_of_each_exit_and_device() {
         assert!((32_768..=49_152).contains(&median) && (32_768..=65_536).contains(&p90), "{nat_type}: median {median} us, p90 {p90} us: {times:?}");
 
         backend_delay(&t, "1200ms");
-        assert!(open_connections(&t, BULK_PORT, 1).iter().all(|result| result.is_ok()), "{nat_type}: the slow line");
+        assert!(open_connections(&t, port, 1).iter().all(|result| result.is_ok()), "{nat_type}: the slow line");
         let times = read().counts[&(exit, device)];
         assert_eq!((times.samples(), times.late), (CONNECTIONS as u64, 1), "{nat_type}: {times:?}");
         // Answers of the slow line are still under way.
