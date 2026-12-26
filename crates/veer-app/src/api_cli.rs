@@ -12,6 +12,7 @@ use serde_json::{json, Map, Value};
 use veer_gocompat::fmt::quote;
 use veer_gocompat::strings::equal_fold;
 
+use crate::api::stats::MAX_STATS_PAGE_SIZE;
 use crate::api_local::local_api_socket_path;
 use crate::api_read_only::{read_only_changed_by, read_read_only_file, record_active, unix_time_text, write_read_only_file, ReadOnlyRecord, ReadOnlyStatus, READ_ONLY_FILE_NAME, READ_ONLY_HEADER};
 
@@ -995,7 +996,8 @@ fn run_show(args: &CliArgs, client: &Client, out: &mut dyn Write) -> Result<()> 
         "stats" => {
             let of = args.arg(1, "what to show stats of (rules, sites, ranges, egress-nats)")?;
             match of {
-                "rules" | "sites" | "ranges" | "egress-nats" => format!("/api/{of}/stats"),
+                "sites" => "/api/sites/stats".to_string(),
+                "rules" | "ranges" | "egress-nats" => format!("/api/{of}/stats?page_size={MAX_STATS_PAGE_SIZE}"),
                 other => bail!("no stats for {}", quote(other)),
             }
         }
@@ -1003,7 +1005,19 @@ fn run_show(args: &CliArgs, client: &Client, out: &mut dyn Write) -> Result<()> 
         other => bail!("unknown thing to show {} (see veer show help)", quote(other)),
     };
     args.no_more_args(if what == "stats" { 2 } else { 1 })?;
-    print_json(out, &client.json("GET", &path, None)?)
+    let mut view = client.json("GET", &path, None)?;
+    // Statistics come in pages. One past the end, after entries went, is
+    // answered with the last page.
+    for page in 2.. {
+        let total = view.get("total").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let Some(items) = view.get_mut("items").and_then(Value::as_array_mut).filter(|items| what == "stats" && items.len() < total) else { break };
+        let more = client.json("GET", &format!("{path}&page={page}"), None)?;
+        match more.get("items").and_then(Value::as_array) {
+            Some(next) if !next.is_empty() && more.get("page").and_then(Value::as_u64) == Some(page) => items.extend(next.iter().cloned()),
+            _ => break,
+        }
+    }
+    print_json(out, &view)
 }
 
 /// Watches packet drops and prints them once the watch is over.
