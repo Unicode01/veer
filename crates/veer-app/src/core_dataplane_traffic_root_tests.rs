@@ -12,7 +12,8 @@
 
 use std::collections::BTreeSet;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::mem::offset_of;
+use std::net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,9 +24,11 @@ use crate::core_dataplane_test_support::*;
 use crate::dataplane::{new_rule_dataplane_planner, RULE_ENGINE_KERNEL};
 use crate::dataplane_perf_test_support::*;
 use crate::egress_nat::{build_egress_nat_synthetic_rule, EGRESS_NAT_TYPE_FULL_CONE, EGRESS_NAT_TYPE_SYMMETRIC};
+use crate::kernel_dualstack_maps_linux::{TcFlowValueV6, KERNEL_FLOWS_MAP_NAME_V4, KERNEL_FLOWS_MAP_NAME_V6};
 use crate::kernel_runtime::{KernelRuleRuntime, KERNEL_ENGINE_TC, KERNEL_ENGINE_XDP};
 use crate::kernel_runtime_linux::{
-    kernel_release, lookup_kernel_collection_pieces, new_tc_kernel_rule_runtime, TcFlowKeyV4, TcFlowValueV4, KERNEL_FLOW_FLAG_FRONT_ENTRY, KERNEL_FLOW_FLAG_FULL_NAT,
+    kernel_release, lookup_kernel_collection_pieces, new_tc_kernel_rule_runtime, TcFlowKeyV4, TcFlowValueV4, KERNEL_FLOW_FLAG_FRONT_CLOSING,
+    KERNEL_FLOW_FLAG_FRONT_ENTRY, KERNEL_FLOW_FLAG_FULL_NAT, KERNEL_FLOW_FLAG_HALF_OPEN, KERNEL_FLOW_FLAG_REPLY_CLOSING,
 };
 use crate::kernel_runtime_xdp_linux::{new_xdp_kernel_rule_runtime, xdp_veth_nat_redirect_guard_reason_for_release};
 use crate::model::{Config, EgressNAT, KernelEngineRuntimeView, PortRange, Rule};
@@ -40,11 +43,14 @@ const BACKEND_PORT: i64 = DATAPLANE_PERF_BACKEND_PORT;
 struct Engine {
     name: &'static str,
     rt: Arc<dyn KernelRuleRuntime>,
+    /// The programs and maps it runs now.
+    coll: Box<dyn Fn() -> Option<Arc<veer_ebpf::Collection>>>,
 }
 
 impl Engine {
     fn tc() -> Engine {
-        Engine { name: KERNEL_ENGINE_TC, rt: Arc::new(new_tc_kernel_rule_runtime(Some(&Config::default()))) }
+        let rt = Arc::new(new_tc_kernel_rule_runtime(Some(&Config::default())));
+        Engine { name: KERNEL_ENGINE_TC, rt: rt.clone(), coll: Box::new(move || rt.state.lock().coll.clone()) }
     }
 
     /// None (and the reason) where the kernel cannot redirect translated
@@ -55,7 +61,8 @@ impl Engine {
             eprintln!("skipped: {reason}");
             return None;
         }
-        Some(Engine { name: KERNEL_ENGINE_XDP, rt: Arc::new(new_xdp_kernel_rule_runtime(Some(&Config::default()))) })
+        let rt = Arc::new(new_xdp_kernel_rule_runtime(Some(&Config::default())));
+        Some(Engine { name: KERNEL_ENGINE_XDP, rt: rt.clone(), coll: Box::new(move || rt.state.lock().coll.clone()) })
     }
 
     /// Runs exactly `rules`, every one of them on this engine.
@@ -74,6 +81,24 @@ impl Engine {
     fn connections(&self, rule: &Rule) -> i64 {
         let stats = self.rt.snapshot_stats().unwrap_or_else(|err| panic!("{} statistics: {err:#}", self.name));
         stats.by_rule_id.get(&(rule.id as u32)).map_or(0, |stats| stats.total_conns)
+    }
+
+    /// The flags of every flow entry of a client's port.
+    fn flow_flags(&self, client_port: u16) -> Vec<u16> {
+        let coll = (self.coll)().expect("the engine has a collection");
+        let mut found = Vec::new();
+        for (name, port_at) in [(KERNEL_FLOWS_MAP_NAME_V4, offset_of!(TcFlowValueV4, client_port)), (KERNEL_FLOWS_MAP_NAME_V6, offset_of!(TcFlowValueV6, client_port))] {
+            let Some(flows) = coll.maps.get(name) else { continue };
+            for key in flows.keys().unwrap_or_else(|err| panic!("{}: read {name}: {err:#}", self.name)) {
+                // The entries of both engines begin alike, up to the flags.
+                let Some(entry) = flows.lookup_bytes(&key).expect("read a flow") else { continue };
+                let field = |at: usize| u16::from_ne_bytes([entry[at], entry[at + 1]]);
+                if field(port_at) == client_port {
+                    found.push(field(port_at + 4));
+                }
+            }
+        }
+        found
     }
 }
 
@@ -253,8 +278,18 @@ fn ipv4_packet(src: SocketAddrV4, dst: SocketAddrV4, proto: u8, id: u16, payload
     packet
 }
 
+fn ipv6_packet(src: SocketAddrV6, dst: SocketAddrV6, proto: u8, payload: &[u8]) -> Vec<u8> {
+    let mut packet = vec![0x60, 0, 0, 0];
+    packet.extend((payload.len() as u16).to_be_bytes());
+    packet.extend([proto, 64]);
+    packet.extend(src.ip().octets());
+    packet.extend(dst.ip().octets());
+    packet.extend(payload);
+    packet
+}
+
 /// An empty TCP segment with only `flags` set.
-fn tcp_segment(src: SocketAddrV4, dst: SocketAddrV4, flags: u8, seq: u32) -> Vec<u8> {
+fn tcp_segment(src: SocketAddr, dst: SocketAddr, flags: u8, seq: u32) -> Vec<u8> {
     let mut tcp = Vec::with_capacity(20);
     tcp.extend(src.port().to_be_bytes());
     tcp.extend(dst.port().to_be_bytes());
@@ -262,21 +297,32 @@ fn tcp_segment(src: SocketAddrV4, dst: SocketAddrV4, flags: u8, seq: u32) -> Vec
     tcp.extend([0, 0, 0, 0, 5 << 4, flags]);
     tcp.extend(64240u16.to_be_bytes());
     tcp.extend([0; 4]);
-    let mut pseudo = [src.ip().octets(), dst.ip().octets()].concat();
-    pseudo.extend([0, nix::libc::IPPROTO_TCP as u8, 0, tcp.len() as u8]);
+    let proto = nix::libc::IPPROTO_TCP as u8;
+    let mut pseudo: Vec<u8> = [src, dst]
+        .iter()
+        .flat_map(|end| match end.ip() {
+            IpAddr::V4(ip) => ip.octets().to_vec(),
+            IpAddr::V6(ip) => ip.octets().to_vec(),
+        })
+        .collect();
+    pseudo.extend([0, proto, 0, tcp.len() as u8]);
     pseudo.extend(&tcp);
     let sum = checksum(&pseudo);
     tcp[16..18].copy_from_slice(&sum);
-    ipv4_packet(src, dst, nix::libc::IPPROTO_TCP as u8, seq as u16, &tcp)
+    match (src, dst) {
+        (SocketAddr::V4(src), SocketAddr::V4(dst)) => ipv4_packet(src, dst, proto, seq as u16, &tcp),
+        (SocketAddr::V6(src), SocketAddr::V6(dst)) => ipv6_packet(src, dst, proto, &tcp),
+        _ => panic!("{src} and {dst} are of two families"),
+    }
 }
 
-/// Sends packets that bring their own IP header.
-fn send_ipv4(netns: &str, packets: &[Vec<u8>]) {
+/// Sends packets that bring their own IP header to `dst`.
+fn send_raw(netns: &str, dst: IpAddr, packets: &[Vec<u8>]) {
     in_named_netns(netns, || {
-        let socket = Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::from(nix::libc::IPPROTO_RAW))).expect("raw socket");
+        let raw = Some(Protocol::from(nix::libc::IPPROTO_RAW));
+        let socket = Socket::new(if dst.is_ipv4() { Domain::IPV4 } else { Domain::IPV6 }, Type::RAW, raw).expect("raw socket");
         for packet in packets {
-            let dst: [u8; 4] = packet[16..20].try_into().unwrap();
-            socket.send_to(packet, &SockAddr::from(SocketAddrV4::new(dst.into(), 0))).expect("send a packet");
+            socket.send_to(packet, &SockAddr::from(SocketAddr::new(dst, 0))).expect("send a packet");
         }
     });
 }
@@ -288,8 +334,8 @@ fn socket_addr(ip: &str, port: u16) -> SocketAddrV4 {
 /// `count` TCP segments with only `flags` set, each from another port.
 fn send_segments(client_ns: &str, port: i64, flags: u8, count: u16) {
     let front = socket_addr(DATAPLANE_PERF_FRONT_ADDR, port as u16);
-    let segments: Vec<_> = (0..count).map(|n| tcp_segment(socket_addr(DATAPLANE_PERF_CLIENT_ADDR, 10000 + n), front, flags, u32::from(n) + 1)).collect();
-    send_ipv4(client_ns, &segments);
+    let segments: Vec<_> = (0..count).map(|n| tcp_segment(socket_addr(DATAPLANE_PERF_CLIENT_ADDR, 10000 + n).into(), front.into(), flags, u32::from(n) + 1)).collect();
+    send_raw(client_ns, IpAddr::V4(*front.ip()), &segments);
 }
 
 /// What new sessions leave behind: the rule's connections, the engine's
@@ -640,18 +686,27 @@ struct Connection {
     client: TcpStream,
     server: TcpStream,
     /// The client as the server sees it.
-    seen: SocketAddrV4,
+    seen: SocketAddr,
 }
 
 impl Connection {
     fn open(t: &EgressNATIntegrationTopology, port: u16, server_port: u16) -> Connection {
-        let server = socket_addr(EGRESS_NAT_BACKEND_ADDR, server_port);
-        let listener = in_named_netns(&t.backend_ns, || TcpListener::bind(server).expect("listen on the backend"));
-        let client = in_named_netns(&t.client_ns, || {
-            let socket = Socket::new(Domain::IPV4, Type::STREAM, None).expect("client socket");
+        let server = socket_addr(EGRESS_NAT_BACKEND_ADDR, server_port).into();
+        let connection = Connection::between((&t.client_ns, socket_addr(EGRESS_NAT_CLIENT_ADDR, port).into()), server, (&t.backend_ns, server));
+        assert_eq!(connection.seen.ip().to_string(), EGRESS_NAT_UPLINK_ADDR, "the client as the server sees it");
+        connection
+    }
+
+    /// The client, a namespace and an address there, connects to `target`,
+    /// which leads to the address of the server in its namespace.
+    fn between(client: (&str, SocketAddr), target: SocketAddr, server: (&str, SocketAddr)) -> Connection {
+        let listener = in_named_netns(server.0, || TcpListener::bind(server.1).expect("listen on the backend"));
+        let client = in_named_netns(client.0, || {
+            let socket = Socket::new(Domain::for_address(target), Type::STREAM, None).expect("client socket");
             socket.set_reuse_address(true).unwrap();
-            socket.bind(&SockAddr::from(socket_addr(EGRESS_NAT_CLIENT_ADDR, port))).expect("bind the client");
-            socket.connect_timeout(&SockAddr::from(server), Duration::from_secs(3)).unwrap_or_else(|err| panic!("connect {port} to {server}: {err}"));
+            socket.bind(&SockAddr::from(client.1)).expect("bind the client");
+            // Time for three SYNs.
+            socket.connect_timeout(&SockAddr::from(target), Duration::from_secs(5)).unwrap_or_else(|err| panic!("connect {} to {target}: {err}", client.1));
             TcpStream::from(socket)
         });
         let (server, seen) = listener.accept().expect("accept");
@@ -659,8 +714,6 @@ impl Connection {
             end.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             end.set_nodelay(true).unwrap();
         }
-        let SocketAddr::V4(seen) = seen else { panic!("{seen}") };
-        assert_eq!(seen.ip().to_string(), EGRESS_NAT_UPLINK_ADDR, "the client as the server sees it");
         let mut connection = Connection { client, server, seen };
         connection.exchange("a new connection");
         connection
@@ -689,6 +742,29 @@ impl Connection {
         std::thread::sleep(Duration::from_millis(100));
     }
 
+    /// The server has nothing more to say, the client still has.
+    fn half_close(&mut self, context: &str) {
+        self.server.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(self.client.read(&mut [0u8; 8]).unwrap_or_else(|err| panic!("{context}: the server's FIN: {err}")), 0, "{context}");
+        for round in 0..3 {
+            std::thread::sleep(Duration::from_millis(50));
+            self.client_says(&format!("{context}: round {round} after the server's FIN"));
+        }
+    }
+
+    fn client_says(&mut self, context: &str) {
+        self.client.write_all(b"more").unwrap_or_else(|err| panic!("{context}: write: {err}"));
+        self.server.read_exact(&mut [0u8; 4]).unwrap_or_else(|err| panic!("{context}: read: {err}"));
+    }
+
+    /// The client's FIN, and the server's reset in answer to it. The client's
+    /// port is free again at once.
+    fn close_and_reset(mut self) {
+        self.client.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(self.server.read(&mut [0u8; 8]).expect("the client's FIN"), 0);
+        self.reset("server");
+    }
+
     /// Ends the connection with a reset of `end`.
     fn reset(self, end: &str) {
         let (sender, mut receiver) = if end == "server" { (self.server, self.client) } else { (self.client, self.server) };
@@ -710,14 +786,286 @@ fn root_egress_nat_connection_survives_a_forged_reset() {
             let context = format!("{nat_type} on {}", engine.name);
             let mut connection = Connection::open(t, 25010, 24210);
             for round in 0..3 {
-                let forged = tcp_segment(socket_addr(EGRESS_NAT_BACKEND_ADDR, 24210), connection.seen, RST, 0x1234_5678 + round);
-                send_ipv4(&t.backend_ns, &[forged.clone(), forged]);
+                let forged = tcp_segment(socket_addr(EGRESS_NAT_BACKEND_ADDR, 24210).into(), connection.seen, RST, 0x1234_5678 + round);
+                send_raw(&t.backend_ns, connection.seen.ip(), &[forged.clone(), forged]);
                 std::thread::sleep(Duration::from_millis(50));
                 connection.exchange(&format!("{context}: after a forged reset"));
             }
             connection.reset("server");
             Connection::open(t, 25011, 24210).reset("client");
         });
+    }
+}
+
+/// A port forward, and how a connection through it is made.
+struct Forwarded<'a> {
+    t: &'a DataplanePerfTopology,
+    engine: &'a Engine,
+    context: String,
+    client: IpAddr,
+    front: SocketAddr,
+    backend: SocketAddr,
+}
+
+impl<'a> Forwarded<'a> {
+    /// `rule`, which the engine runs, to its own address.
+    fn new(t: &'a DataplanePerfTopology, engine: &'a Engine, kind: &str, rule: &Rule) -> Forwarded<'a> {
+        let end = |ip: &str, port: i64| SocketAddr::new(ip.parse().unwrap(), port as u16);
+        let (front, backend) = (end(&rule.in_ip, rule.in_port), end(&rule.out_ip, rule.out_port));
+        let client = if front.is_ipv6() { TC_IPV6_INTEGRATION_CLIENT_ADDR } else { DATAPLANE_PERF_CLIENT_ADDR };
+        Forwarded { t, engine, context: format!("{kind} on {}", engine.name), client: client.parse().unwrap(), front, backend }
+    }
+
+    fn client(&self, port: u16) -> SocketAddr {
+        SocketAddr::new(self.client, port)
+    }
+
+    fn open(&self, port: u16) -> Connection {
+        Connection::between((&self.t.client_ns, self.client(port)), self.front, (&self.t.backend_ns, self.backend))
+    }
+
+    /// Two resets that no TCP takes: from the client's address, or from the
+    /// backend's to the client as the backend sees it.
+    fn forge_resets(&self, from: &str, port: u16, seen: SocketAddr, seq: u32) {
+        let (netns, src, dst) = if from == "client" { (&self.t.client_ns, self.client(port), self.front) } else { (&self.t.backend_ns, self.backend, seen) };
+        let forged = tcp_segment(src, dst, RST, seq);
+        send_raw(netns, dst.ip(), &[forged.clone(), forged]);
+    }
+}
+
+/// A port forward of each kind.
+fn port_forward_rules(t: &DataplanePerfTopology) -> [(&'static str, Rule); 3] {
+    [("full NAT", full_nat(t, 1, "tcp", FRONT_PORT)), ("transparent", transparent(t, 2, "tcp", FRONT_PORT + 1)), ("IPv6", ipv6_forward(t, 3, "tcp"))]
+}
+
+/// Every kind of port forward on each engine.
+fn port_forwards(check: impl Fn(&Forwarded)) {
+    let t = forward_topology();
+    seed_tc_ipv6_integration_neighbors(&t);
+    let rules = port_forward_rules(&t);
+    for engine in [Some(Engine::tc()), Engine::xdp()].into_iter().flatten() {
+        engine.run(&rules.each_ref().map(|(_, rule)| rule.clone()));
+        for (kind, rule) in &rules {
+            check(&Forwarded::new(&t, &engine, kind, rule));
+        }
+    }
+}
+
+// The same for a port forward, whose client is anybody on the Internet, and
+// whose backend may be there too.
+#[test]
+#[ignore = "root: needs a forwarding topology and the wrapper's namespaces"]
+fn root_port_forward_connection_survives_a_forged_reset() {
+    port_forwards(|forward| {
+        let mut connection = forward.open(25030);
+        for round in 0..3 {
+            for from in ["client", "backend"] {
+                forward.forge_resets(from, 25030, connection.seen, 0x1234_5678 + round);
+                std::thread::sleep(Duration::from_millis(50));
+                connection.exchange(&format!("{}: after a forged reset of the {from}", forward.context));
+            }
+        }
+        connection.reset("server");
+        forward.open(25031).reset("client");
+        // The flows of both are still there, for the next connection of the port.
+        forward.open(25030).close();
+        forward.open(25031).close();
+    });
+}
+
+// What the client sent before it learnt of the server's reset still passes. It
+// must not keep the flow of a connection that has ended: its server is silent.
+#[test]
+#[ignore = "root: needs a forwarding topology and the wrapper's namespaces"]
+fn root_port_forward_flow_ends_with_the_reset_of_a_silent_server() {
+    port_forwards(|forward| {
+        // Every entry of the flow is half-open, or none is.
+        let assert_half_open = |want: bool, when: &str| {
+            let flags = forward.engine.flow_flags(25050);
+            let as_wanted = |flags: &u16| (flags & KERNEL_FLOW_FLAG_HALF_OPEN != 0) == want;
+            assert!(!flags.is_empty() && flags.iter().all(as_wanted), "{}: {when}: flags {flags:x?}, want half-open {want}", forward.context);
+        };
+        let mut connection = forward.open(25050);
+        assert_half_open(false, "a connection in use");
+        forward.forge_resets("backend", 25050, connection.seen, 0x1234_5678);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_half_open(true, "after a forged reset");
+        connection.exchange(&format!("{}: after a forged reset", forward.context));
+        assert_half_open(false, "the server went on after it");
+
+        connection.reset("server");
+        // The backend sends nothing more, not even a reset.
+        let family = if forward.front.is_ipv4() { "-4" } else { "-6" };
+        let silence = |action: &str| must_run_dataplane_perf_cmd(&["ip", "netns", "exec", &forward.t.backend_ns, "ip", family, "rule", action, "pref", "1", "blackhole"]);
+        silence("add");
+        let late = tcp_segment(forward.client(25050), forward.front, ACK, 0x1234_5678);
+        send_raw(&forward.t.client_ns, forward.front.ip(), &[late.clone(), late]);
+        std::thread::sleep(Duration::from_millis(50));
+        silence("del");
+        assert_half_open(true, "after a late packet of the client's");
+        forward.open(25050).close();
+    });
+}
+
+// A backend that still holds an old connection from the same port answers a
+// SYN with an ACK for that one, and the client resets it. That is no answer to
+// the client: the flow must not stay and tie the next SYN to the same NAT port.
+#[test]
+#[ignore = "root: needs a forwarding topology and the wrapper's namespaces"]
+fn root_port_forward_flow_ends_where_the_backend_holds_an_old_connection() {
+    let t = forward_topology();
+    seed_tc_ipv6_integration_neighbors(&t);
+    for (kind, rule) in port_forward_rules(&t).iter().filter(|(kind, _)| *kind != "transparent") {
+        for start in [|| Some(Engine::tc()), Engine::xdp] {
+            let run = || start().inspect(|engine| engine.run(std::slice::from_ref(rule)));
+            let Some(engine) = run() else { continue };
+            // A client port of the NAT pool stays what it is.
+            let Connection { client, mut server, .. } = Forwarded::new(&t, &engine, kind, rule).open(25070);
+            // The client acknowledges the last data late. A server that misses
+            // that sends the data again, and this host would reset it.
+            std::thread::sleep(Duration::from_millis(100));
+            // While the engine is down nobody tells the backend of the client's end.
+            drop(engine);
+            socket2::SockRef::from(&client).set_linger(Some(Duration::ZERO)).unwrap();
+            drop(client);
+            std::thread::sleep(Duration::from_millis(50));
+
+            let engine = run().expect("the engine again");
+            let forward = Forwarded::new(&t, &engine, kind, rule);
+            server.set_nonblocking(true).unwrap();
+            let before = server.peek(&mut [0u8; 8]).map_err(|err| err.kind());
+            assert_eq!(before, Err(ErrorKind::WouldBlock), "{}: the backend still has the old connection", forward.context);
+            server.set_nonblocking(false).unwrap();
+            send_raw(&t.client_ns, forward.front.ip(), &[tcp_segment(forward.client(25070), forward.front, SYN, 0x1234_5678)]);
+            // The client's reset for the ACK ends the old connection.
+            let err = server.read(&mut [0u8; 8]).expect_err("the old connection");
+            assert_eq!(err.kind(), ErrorKind::ConnectionReset, "{}: the end of the old connection", forward.context);
+            assert_eq!(engine.flow_flags(25070), [0u16; 0], "{}: flows after the reset", forward.context);
+            forward.open(25070).close();
+        }
+    }
+}
+
+/// The addresses and ports that lead a client to one backend: a transparent
+/// rule for every address of the host, and a second one on another port. The
+/// backend sees the same client on each.
+fn transparent_fronts(t: &DataplanePerfTopology) -> ([Rule; 2], [SocketAddr; 3]) {
+    const SECOND_FRONT_ADDR: &str = "198.18.0.3";
+    must_run_dataplane_perf_cmd(&["ip", "addr", "add", &format!("{SECOND_FRONT_ADDR}/24"), "dev", &t.client_host_if]);
+    let rule = Rule { in_ip: "0.0.0.0".into(), ..transparent(t, 1, "tcp", FRONT_PORT) };
+    let second = Rule { id: 2, in_port: FRONT_PORT + 1, ..rule.clone() };
+    let fronts = [(DATAPLANE_PERF_FRONT_ADDR, FRONT_PORT), (SECOND_FRONT_ADDR, FRONT_PORT), (DATAPLANE_PERF_FRONT_ADDR, FRONT_PORT + 1)];
+    ([rule, second], fronts.map(|(ip, port)| SocketAddr::from(socket_addr(ip, port as u16))))
+}
+
+// The replies of a connection come from the address and port it was made to,
+// and packets to the others do not end it.
+#[test]
+#[ignore = "root: needs a forwarding topology and the wrapper's namespaces"]
+fn root_transparent_forward_answers_from_the_address_of_the_connection() {
+    let t = forward_topology();
+    let (rules, fronts) = transparent_fronts(&t);
+    for engine in [Some(Engine::tc()), Engine::xdp()].into_iter().flatten() {
+        engine.run(&rules);
+        for front in [fronts[0], fronts[1], fronts[2], fronts[0]] {
+            let forward = Forwarded { front, ..Forwarded::new(&t, &engine, &front.to_string(), &rules[0]) };
+            // All of them reach the same interface, so one address leads the way.
+            let forge = |port: u16, packets: &[(SocketAddr, u8)]| {
+                let segments: Vec<_> = packets.iter().map(|(to, flags)| tcp_segment(forward.client(port), *to, *flags, 0x1234_5678)).collect();
+                send_raw(&t.client_ns, front.ip(), &segments);
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let others = || fronts.into_iter().filter(|other| *other != front);
+            let mut connection = forward.open(25060);
+            for other in others() {
+                for (kind, flags) in [("reset", RST), ("ACK", ACK), ("SYN", SYN)] {
+                    forge(25060, &[(other, flags)]);
+                    connection.exchange(&format!("{}: after a forged {kind} to {other}", forward.context));
+                }
+                forge(25060, &[(front, RST), (other, SYN)]);
+                connection.exchange(&format!("{}: after a forged reset and a SYN to {other}", forward.context));
+            }
+            let mut half_closed = forward.open(25062);
+            half_closed.half_close(&forward.context);
+            for other in others() {
+                forge(25062, &[(other, SYN)]);
+                half_closed.client_says(&format!("{}: half-closed, after a SYN to {other}", forward.context));
+            }
+            // The reset leaves the flow for the next connection of the port.
+            connection.reset("server");
+            assert_eq!(engine.flow_flags(25060).len(), 1, "{}", forward.context);
+        }
+    }
+}
+
+// A client that is gone without a word leaves its connection's flow in use. A
+// new connection from its port to another address still gets through, though
+// whatever still comes from the first address is lost on the way to it.
+#[test]
+#[ignore = "root: needs a forwarding topology and the wrapper's namespaces"]
+fn root_transparent_forward_gives_way_to_a_new_connection() {
+    let t = forward_topology();
+    let (rules, fronts) = transparent_fronts(&t);
+    let ip = |netns: &str, args: &str| must_run_dataplane_perf_cmd(&["ip", "-n", netns].into_iter().chain(args.split(' ')).collect::<Vec<_>>());
+    // Closes the socket, and the other end does not hear of it.
+    let forget = |stream: TcpStream, netns: &str| {
+        ip(netns, "rule add pref 1 blackhole");
+        socket2::SockRef::from(&stream).set_linger(Some(Duration::ZERO)).unwrap();
+        drop(stream);
+        ip(netns, "rule del pref 1 blackhole");
+    };
+    for engine in [Some(Engine::tc()), Engine::xdp()].into_iter().flatten() {
+        engine.run(&rules);
+        for (port, server_forgets) in [(25064, false), (25065, true)] {
+            for (old, new) in [(fronts[0], fronts[1]), (fronts[1], fronts[2])] {
+                let [old, new] = [old, new].map(|front| Forwarded { front, ..Forwarded::new(&t, &engine, &front.to_string(), &rules[0]) });
+                let Connection { client, server, .. } = old.open(port);
+                forget(client, &t.client_ns);
+                let mut server = Some(server);
+                if server_forgets {
+                    forget(server.take().unwrap(), &t.backend_ns);
+                }
+                ip(&t.client_ns, &format!("route add blackhole {}/32", old.front.ip()));
+                new.open(port).close();
+                ip(&t.client_ns, &format!("route del blackhole {}/32", old.front.ip()));
+            }
+        }
+    }
+}
+
+// A connection that ends with a FIN and a reset leaves its flow for a while.
+// The next one from the same port must not inherit the end of the last.
+#[test]
+#[ignore = "root: needs a forwarding topology and the wrapper's namespaces"]
+fn root_connection_from_a_port_just_closed_is_a_new_one() {
+    port_forwards(|forward| {
+        forward.open(25040).close_and_reset();
+        forward.open(25040).half_close(&forward.context);
+    });
+    for nat_type in [EGRESS_NAT_TYPE_SYMMETRIC, EGRESS_NAT_TYPE_FULL_CONE] {
+        egress_nat_engines("tcp", nat_type, |t, engine| {
+            Connection::open(t, 25040, 24240).close_and_reset();
+            Connection::open(t, 25040, 24240).half_close(&format!("{nat_type} on {}", engine.name));
+        });
+    }
+}
+
+// A refused connection leaves nothing behind: the backend has not answered it.
+#[test]
+#[ignore = "root: needs a forwarding topology and the wrapper's namespaces"]
+fn root_refused_connection_leaves_no_flow() {
+    let t = forward_topology();
+    seed_tc_ipv6_integration_neighbors(&t);
+    let rules = [full_nat(&t, 1, "tcp", FRONT_PORT), transparent(&t, 2, "tcp", FRONT_PORT + 1), ipv6_forward(&t, 3, "tcp")];
+    for engine in [Some(Engine::tc()), Engine::xdp()].into_iter().flatten() {
+        engine.run(&rules);
+        for rule in &rules {
+            let front = SocketAddr::new(rule.in_ip.parse().unwrap(), rule.in_port as u16);
+            let refused = in_named_netns(&t.client_ns, || TcpStream::connect_timeout(&front, Duration::from_secs(3)).map(drop));
+            assert_eq!(refused.map_err(|err| err.kind()), Err(ErrorKind::ConnectionRefused), "{}: {front}", engine.name);
+            assert_eq!(engine.connections(rule), 1, "{}: {front}", engine.name);
+        }
+        assert_eq!(engine.view().flows_map_entries, 0, "{}: flows after refused connections", engine.name);
     }
 }
 
@@ -739,6 +1087,36 @@ fn root_full_cone_connections_do_not_end_with_a_neighbour() {
             }
             stays.exchange(&context);
         }
+    });
+}
+
+// The client also listens on the port of its mapping. A connection that comes
+// in after the last one has closed is a new one, also when the client sends no
+// data in it.
+#[test]
+#[ignore = "root: needs the egress NAT topology and the wrapper's namespaces"]
+fn root_full_cone_connection_from_outside_is_a_new_one() {
+    const CLOSING: u16 = KERNEL_FLOW_FLAG_FRONT_CLOSING | KERNEL_FLOW_FLAG_REPLY_CLOSING;
+    egress_nat_engines("tcp", EGRESS_NAT_TYPE_FULL_CONE, |t, engine| {
+        let connection = Connection::open(t, 25080, 24250);
+        let mapped = connection.seen;
+        connection.close();
+        let flags = engine.flow_flags(25080);
+        assert!(!flags.is_empty() && flags.iter().all(|flags| flags & CLOSING == CLOSING), "{}: flags after the close: {flags:x?}", engine.name);
+
+        let inside = SocketAddr::from(socket_addr(EGRESS_NAT_CLIENT_ADDR, 25080));
+        let listener = in_named_netns(&t.client_ns, || TcpListener::bind(inside).expect("listen on the client's port"));
+        let mut outside = in_named_netns(&t.backend_ns, || TcpStream::connect_timeout(&mapped, Duration::from_secs(3)).expect("connect to the mapping"));
+        let (mut accepted, _) = listener.accept().expect("accept");
+        accepted.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        for _ in 0..3 {
+            outside.write_all(b"data").unwrap();
+            accepted.read_exact(&mut [0u8; 4]).expect("data from outside");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let flags = engine.flow_flags(25080);
+        let ends = CLOSING | KERNEL_FLOW_FLAG_HALF_OPEN;
+        assert!(!flags.is_empty() && flags.iter().all(|flags| flags & ends == 0), "{}: flags of the connection from outside: {flags:x?}", engine.name);
     });
 }
 

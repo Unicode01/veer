@@ -801,7 +801,9 @@ mod tests {
             // two; holding them back with one too large for its exit
             // (the path MTU check) 17: 442 and 322. The two programs of the
             // devices' IPv6 (device_ingress_v6, device_egress_v6) have one
-            // limiter each: 444 and 324.
+            // limiter each: 444 and 324. Each of the ten places a transparent
+            // forward is inlined in asks how long a flow has been half-open
+            // (tcp_flow_yields): 334.
             let settings = fold::LoadSettings { traffic_stats: stats, terminals, terminal_pacing, tcp_latency, bridge_kfunc };
             assert_eq!(spec.set_kernel_load_settings(settings).unwrap(), 444 + TC_BRIDGE_KFUNC_READS + TC_TERMINAL_PACING_READS + TC_LATENCY_READS);
             assert_eq!(spec.variable_value(fold::TRAFFIC_STATS_VARIABLE).unwrap(), &(stats as u32).to_ne_bytes());
@@ -809,7 +811,7 @@ mod tests {
             assert_eq!(spec.variable_value(fold::BRIDGE_KFUNC_VARIABLE).unwrap(), &(bridge_kfunc as u32).to_ne_bytes());
             assert_eq!(spec.variable_value(fold::TERMINAL_PACING_VARIABLE).unwrap(), &(terminal_pacing as u32).to_ne_bytes());
             assert_eq!(spec.variable_value(fold::TCP_LATENCY_VARIABLE).unwrap(), &(tcp_latency as u32).to_ne_bytes());
-            assert_eq!(spec.use_coarse_clock(), 324);
+            assert_eq!(spec.use_coarse_clock(), 334);
             // TestEmbeddedObjectsFoldEveryTrafficStatsRead: no read of
             // any setting is left.
             for setting in [fold::TRAFFIC_STATS_VARIABLE, fold::TERMINALS_VARIABLE, fold::TERMINAL_PACING_VARIABLE, fold::TCP_LATENCY_VARIABLE, fold::BRIDGE_KFUNC_VARIABLE] {

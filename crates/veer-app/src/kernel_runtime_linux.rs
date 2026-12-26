@@ -218,8 +218,10 @@ pub const KERNEL_FLOW_FLAG_REPLY_CLOSING: u16 = 0x100;
 /// Marks a flow that holds its NAT port shared, through an entry in
 /// nat_peers_v4/v6; any other NAT flow holds an exclusive nat_ports entry.
 pub const KERNEL_FLOW_FLAG_NAT_PEER: u16 = 0x200;
-/// The reply's SYN-ACK has passed and the client has not answered it. A
-/// flow an older dataplane made never has it and counts as established.
+/// A SYN-ACK, a reset or the SYN of a new connection has passed, and the end
+/// that has to go on after it has not done so yet. A flow an older dataplane
+/// made never has it and counts as established. (The programs also use 0x800,
+/// always with it.)
 pub const KERNEL_FLOW_FLAG_HALF_OPEN: u16 = 0x400;
 
 /// `tcNATPortValue.Mode`: how a nat_ports entry holds its port. An exclusive

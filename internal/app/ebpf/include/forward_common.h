@@ -261,7 +261,7 @@ static __always_inline int tcp_flow_close_complete(__u16 flow_flags, __u8 proto,
 }
 
 /*
- * The flags the first packet of a flow's reply direction sets. A SYN-ACK
+ * The flags the first answer to the client sets, see tcp_reply_answers. A SYN-ACK
  * leaves the flow half-open until the client's next packet: whoever sent
  * SYNs from addresses that are not its own never sends one, and user space
  * removes such a flow after a minute instead of keeping it as an established
@@ -272,10 +272,34 @@ static __always_inline __u16 tcp_reply_seen_flags(__u8 tcp_flags)
 	return FORWARD_FLOW_FLAG_REPLY_SEEN | ((tcp_flags & FORWARD_TCP_FLAG_SYN) != 0 ? FORWARD_FLOW_FLAG_HALF_OPEN : 0);
 }
 
-/* Whether a packet from the client answers the SYN-ACK of a half-open flow. */
-static __always_inline int tcp_flow_answered(__u16 flow_flags, __u8 tcp_flags)
+/*
+ * Whether a packet of the reply direction answers the client at all. The
+ * backend of a port forward that still holds an old connection from the same
+ * NAT port answers a SYN with an ACK for that one. The client resets it, and
+ * the flow must then go at once: the next SYN gets a NAT port anew. In an
+ * egress NAT every packet counts.
+ */
+static __always_inline int tcp_reply_answers(__u16 pair_flags, __u8 tcp_flags)
 {
-	return (flow_flags & FORWARD_FLOW_FLAG_HALF_OPEN) != 0 && (tcp_flags & FORWARD_TCP_FLAG_ACK) != 0;
+	return (pair_flags & (FORWARD_FLOW_FLAG_REPLY_SEEN | FORWARD_FLOW_FLAG_EGRESS_NAT)) != 0 || (tcp_flags & FORWARD_TCP_FLAG_SYN) != 0;
+}
+
+#define FORWARD_FLOW_FLAGS_HALF_OPEN (FORWARD_FLOW_FLAG_HALF_OPEN | FORWARD_FLOW_FLAG_REPLY_RESET)
+
+/*
+ * Whether a packet of this direction, not a reset, makes a half-open flow
+ * whole. After a SYN-ACK and after a reset of the client's that is the
+ * client's next one. After a reset of the server's only the server can tell
+ * that it was forged: what the client sent before the reset reached it still
+ * passes here, and says nothing about the server.
+ */
+static __always_inline int tcp_flow_answered(__u16 flow_flags, __u8 tcp_flags, __u16 direction)
+{
+	if (direction == FORWARD_FLOW_FLAG_REPLY_CLOSING)
+		return (flow_flags & FORWARD_FLOW_FLAG_REPLY_RESET) != 0 &&
+			(tcp_flags & (FORWARD_TCP_FLAG_SYN | FORWARD_TCP_FLAG_ACK)) == FORWARD_TCP_FLAG_ACK;
+	return (flow_flags & FORWARD_FLOW_FLAGS_HALF_OPEN) == FORWARD_FLOW_FLAG_HALF_OPEN &&
+		(tcp_flags & FORWARD_TCP_FLAG_ACK) != 0;
 }
 
 static __always_inline void mark_tcp_flow_closing_v4(struct flow_value_v4 *flow, __u16 direction, __u64 now)
@@ -286,9 +310,9 @@ static __always_inline void mark_tcp_flow_closing_v4(struct flow_value_v4 *flow,
 		return;
 	old_flags = flow->flags;
 	flow->flags |= direction;
-	/* The client's FIN answers the SYN-ACK. */
-	if (direction == FORWARD_FLOW_FLAG_FRONT_CLOSING)
-		flow->flags &= ~FORWARD_FLOW_FLAG_HALF_OPEN;
+	/* A FIN answers like any other packet. */
+	if (tcp_flow_answered(old_flags, FORWARD_TCP_FLAG_ACK, direction))
+		flow->flags &= ~FORWARD_FLOW_FLAGS_HALF_OPEN;
 	if ((old_flags & direction) == 0 &&
 		(flow->front_close_seen_ns == 0 ||
 		 (flow->flags & (FORWARD_FLOW_FLAG_FRONT_CLOSING | FORWARD_FLOW_FLAG_REPLY_CLOSING)) ==
@@ -305,9 +329,9 @@ static __always_inline void mark_tcp_flow_closing_v6(struct flow_value_v6 *flow,
 		return;
 	old_flags = flow->flags;
 	flow->flags |= direction;
-	/* The client's FIN answers the SYN-ACK. */
-	if (direction == FORWARD_FLOW_FLAG_FRONT_CLOSING)
-		flow->flags &= ~FORWARD_FLOW_FLAG_HALF_OPEN;
+	/* A FIN answers like any other packet. */
+	if (tcp_flow_answered(old_flags, FORWARD_TCP_FLAG_ACK, direction))
+		flow->flags &= ~FORWARD_FLOW_FLAGS_HALF_OPEN;
 	if ((old_flags & direction) == 0 &&
 		(flow->front_close_seen_ns == 0 ||
 		 (flow->flags & (FORWARD_FLOW_FLAG_FRONT_CLOSING | FORWARD_FLOW_FLAG_REPLY_CLOSING)) ==
@@ -316,18 +340,70 @@ static __always_inline void mark_tcp_flow_closing_v6(struct flow_value_v6 *flow,
 	flow->last_seen_ns = now;
 }
 
+#define FORWARD_FLOW_FLAGS_CLOSING (FORWARD_FLOW_FLAG_FRONT_CLOSING | FORWARD_FLOW_FLAG_REPLY_CLOSING)
+
+#define FORWARD_FLOW_FLAGS_ENDING (FORWARD_FLOW_FLAGS_CLOSING | FORWARD_FLOW_FLAG_REPLY_RESET)
+
+/*
+ * Whether the client opens a new connection where the end of the last one
+ * still stands in the flow. Left there, it would close the new one early.
+ */
+static __always_inline int tcp_flow_reopened(__u16 flow_flags, __u8 tcp_flags)
+{
+	return tcp_flags == FORWARD_TCP_FLAG_SYN && (flow_flags & FORWARD_FLOW_FLAGS_ENDING) != 0;
+}
+
+/* Longer than an active connection is silent, shorter than TCP waits before it sends a SYN again. */
+#define FORWARD_TCP_FLOW_YIELD_NS 500000000ULL
+
+/*
+ * Whether the SYN of another connection takes over a flow that can only serve
+ * one. The first SYN on a flow in use only marks it like a reset of the
+ * client's, with the same end if the client stays silent for a minute
+ * (mark_tcp_flow_reset_v4): if the old connection is alive, its next packet
+ * clears the mark. If not, the SYN that TCP sends again takes the flow, as a
+ * SYN does with one that has been half-open that long for another reason. A
+ * flow that nobody has answered, or that both ends have closed, goes at once.
+ */
+static __always_inline int tcp_flow_yields(__u16 flow_flags, __u64 last_seen_ns, __u64 now)
+{
+	if ((flow_flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0 || (flow_flags & FORWARD_FLOW_FLAGS_CLOSING) == FORWARD_FLOW_FLAGS_CLOSING)
+		return 1;
+	return (flow_flags & FORWARD_FLOW_FLAG_HALF_OPEN) != 0 && now > last_seen_ns && now - last_seen_ns >= FORWARD_TCP_FLOW_YIELD_NS;
+}
+
+/* The server has to answer the SYN before the flow counts as open again. */
+static __always_inline void reopen_tcp_flow_v4(struct flow_value_v4 *flow, __u64 now)
+{
+	flow->flags = (flow->flags & ~FORWARD_FLOW_FLAGS_ENDING) | FORWARD_FLOW_FLAG_HALF_OPEN;
+	flow->front_close_seen_ns = 0;
+	flow->last_seen_ns = now;
+}
+
+static __always_inline void reopen_tcp_flow_v6(struct flow_value_v6 *flow, __u64 now)
+{
+	flow->flags = (flow->flags & ~FORWARD_FLOW_FLAGS_ENDING) | FORWARD_FLOW_FLAG_HALF_OPEN;
+	flow->front_close_seen_ns = 0;
+	flow->last_seen_ns = now;
+}
+
 static __always_inline int update_tcp_flow_pair_close_v4(struct flow_value_v4 *front, struct flow_value_v4 *reply, __u8 proto, __u8 tcp_flags, __u16 direction, __u64 now)
 {
 	if (tcp_packet_is_rst(proto, tcp_flags))
 		return FORWARD_TCP_CLOSE_DELETE;
+	if (direction == FORWARD_FLOW_FLAG_FRONT_CLOSING && tcp_flow_reopened(front->flags | reply->flags, tcp_flags)) {
+		reopen_tcp_flow_v4(front, now);
+		reopen_tcp_flow_v4(reply, now);
+		return FORWARD_TCP_CLOSE_UPDATE;
+	}
 	if (tcp_packet_has_fin(proto, tcp_flags)) {
 		mark_tcp_flow_closing_v4(front, direction, now);
 		mark_tcp_flow_closing_v4(reply, direction, now);
 		return FORWARD_TCP_CLOSE_UPDATE;
 	}
-	if (direction == FORWARD_FLOW_FLAG_FRONT_CLOSING && tcp_flow_answered(front->flags | reply->flags, tcp_flags)) {
-		front->flags &= ~FORWARD_FLOW_FLAG_HALF_OPEN;
-		reply->flags &= ~FORWARD_FLOW_FLAG_HALF_OPEN;
+	if (tcp_flow_answered(front->flags | reply->flags, tcp_flags, direction)) {
+		front->flags &= ~FORWARD_FLOW_FLAGS_HALF_OPEN;
+		reply->flags &= ~FORWARD_FLOW_FLAGS_HALF_OPEN;
 		front->last_seen_ns = now;
 		reply->last_seen_ns = now;
 		return FORWARD_TCP_CLOSE_UPDATE;
@@ -337,22 +413,41 @@ static __always_inline int update_tcp_flow_pair_close_v4(struct flow_value_v4 *f
 	return FORWARD_TCP_CLOSE_NONE;
 }
 
+/* The flags of a flow after a reset that passed in this direction. */
+static __always_inline __u16 tcp_reset_flags(__u16 direction)
+{
+	return direction == FORWARD_FLOW_FLAG_REPLY_CLOSING ? FORWARD_FLOW_FLAGS_HALF_OPEN : FORWARD_FLOW_FLAG_HALF_OPEN;
+}
+
 /*
  * A reset ends nothing by itself where its sender is not known to be the peer:
  * nobody here checks sequence numbers, the end hosts do, and go on after a
- * forged one. The pair is half-open again: the client's next packet makes it
- * whole, and without one user space removes it after a minute. A second reset
- * does not start that minute over. Returns whether the pair changed.
+ * forged one. The pair is half-open again: the next packet of the end the
+ * reset claims to come from makes it whole (tcp_flow_answered), and without
+ * one user space removes it after a minute. The resets that follow do not each
+ * start that minute over. direction is the one the reset passes in. Returns
+ * whether the pair changed. A transparent flow has one entry, which is both.
  */
-static __always_inline int mark_tcp_flow_reset_v4(struct flow_value_v4 *front, struct flow_value_v4 *reply, __u64 now)
+static __always_inline int mark_tcp_flow_reset_v4(struct flow_value_v4 *front, struct flow_value_v4 *reply, __u16 direction, __u64 now)
 {
-	if ((reply->flags & FORWARD_FLOW_FLAG_HALF_OPEN) != 0)
+	if ((reply->flags & tcp_reset_flags(direction)) == tcp_reset_flags(direction))
 		return 0;
-	front->flags |= FORWARD_FLOW_FLAG_HALF_OPEN;
-	reply->flags |= FORWARD_FLOW_FLAG_HALF_OPEN;
+	front->flags |= tcp_reset_flags(direction);
+	reply->flags |= tcp_reset_flags(direction);
 	front->last_seen_ns = now;
 	reply->last_seen_ns = now;
 	return 1;
+}
+
+/*
+ * update_tcp_flow_pair_close_v4 for a client's packet of a port forward, where
+ * the client is anybody on the Internet: see mark_tcp_flow_reset_v4.
+ */
+static __always_inline int update_port_forward_close_v4(struct flow_value_v4 *front, struct flow_value_v4 *reply, __u8 proto, __u8 tcp_flags, __u64 now)
+{
+	if (tcp_packet_is_rst(proto, tcp_flags) && (reply->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) != 0)
+		return mark_tcp_flow_reset_v4(front, reply, FORWARD_FLOW_FLAG_FRONT_CLOSING, now) ? FORWARD_TCP_CLOSE_UPDATE : FORWARD_TCP_CLOSE_NONE;
+	return update_tcp_flow_pair_close_v4(front, reply, proto, tcp_flags, FORWARD_FLOW_FLAG_FRONT_CLOSING, now);
 }
 
 /*
@@ -364,24 +459,25 @@ static __always_inline int mark_tcp_flow_reset_v4(struct flow_value_v4 *front, s
  */
 static __always_inline int update_full_cone_close_v4(struct flow_value_v4 *front, struct flow_value_v4 *reply, const struct packet_ctx *ctx, __u64 now)
 {
-	const __u16 closing = FORWARD_FLOW_FLAG_FRONT_CLOSING | FORWARD_FLOW_FLAG_REPLY_CLOSING;
+	const __u16 closing = FORWARD_FLOW_FLAGS_CLOSING;
 
 	if (tcp_packet_is_rst(ctx->proto, ctx->tcp_flags)) {
 		if ((reply->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0)
 			return FORWARD_TCP_CLOSE_DELETE;
-		return mark_tcp_flow_reset_v4(front, reply, now) ? FORWARD_TCP_CLOSE_UPDATE : FORWARD_TCP_CLOSE_NONE;
+		return mark_tcp_flow_reset_v4(front, reply, FORWARD_FLOW_FLAG_FRONT_CLOSING, now) ? FORWARD_TCP_CLOSE_UPDATE : FORWARD_TCP_CLOSE_NONE;
+	}
+	/* Its SYN, or its SYN-ACK for a connection from outside. */
+	if (((front->flags | reply->flags) & closing) != 0 && (ctx->tcp_flags & (FORWARD_TCP_FLAG_FIN | FORWARD_TCP_FLAG_SYN)) == FORWARD_TCP_FLAG_SYN) {
+		reopen_tcp_flow_v4(front, now);
+		reopen_tcp_flow_v4(reply, now);
+		return FORWARD_TCP_CLOSE_UPDATE;
 	}
 	if (((front->flags | reply->flags) & closing) != 0 && (ctx->tcp_flags & FORWARD_TCP_FLAG_FIN) == 0 &&
-		((ctx->tcp_flags & FORWARD_TCP_FLAG_SYN) != 0 || ctx->tot_len > sizeof(struct iphdr) + ctx->l4_hdr_len)) {
+		ctx->tot_len > sizeof(struct iphdr) + ctx->l4_hdr_len) {
 		front->flags &= ~closing;
 		reply->flags &= ~closing;
 		front->front_close_seen_ns = 0;
 		reply->front_close_seen_ns = 0;
-		/* The server has to answer a SYN before the mapping counts as open. */
-		if ((ctx->tcp_flags & FORWARD_TCP_FLAG_SYN) != 0) {
-			front->flags |= FORWARD_FLOW_FLAG_HALF_OPEN;
-			reply->flags |= FORWARD_FLOW_FLAG_HALF_OPEN;
-		}
 		front->last_seen_ns = now;
 		reply->last_seen_ns = now;
 		return FORWARD_TCP_CLOSE_UPDATE;
@@ -395,14 +491,19 @@ static __always_inline int update_tcp_flow_pair_close_v6(struct flow_value_v6 *f
 {
 	if (tcp_packet_is_rst(proto, tcp_flags))
 		return FORWARD_TCP_CLOSE_DELETE;
+	if (direction == FORWARD_FLOW_FLAG_FRONT_CLOSING && tcp_flow_reopened(front->flags | reply->flags, tcp_flags)) {
+		reopen_tcp_flow_v6(front, now);
+		reopen_tcp_flow_v6(reply, now);
+		return FORWARD_TCP_CLOSE_UPDATE;
+	}
 	if (tcp_packet_has_fin(proto, tcp_flags)) {
 		mark_tcp_flow_closing_v6(front, direction, now);
 		mark_tcp_flow_closing_v6(reply, direction, now);
 		return FORWARD_TCP_CLOSE_UPDATE;
 	}
-	if (direction == FORWARD_FLOW_FLAG_FRONT_CLOSING && tcp_flow_answered(front->flags | reply->flags, tcp_flags)) {
-		front->flags &= ~FORWARD_FLOW_FLAG_HALF_OPEN;
-		reply->flags &= ~FORWARD_FLOW_FLAG_HALF_OPEN;
+	if (tcp_flow_answered(front->flags | reply->flags, tcp_flags, direction)) {
+		front->flags &= ~FORWARD_FLOW_FLAGS_HALF_OPEN;
+		reply->flags &= ~FORWARD_FLOW_FLAGS_HALF_OPEN;
 		front->last_seen_ns = now;
 		reply->last_seen_ns = now;
 		return FORWARD_TCP_CLOSE_UPDATE;
@@ -410,6 +511,26 @@ static __always_inline int update_tcp_flow_pair_close_v6(struct flow_value_v6 *f
 	if (reply && tcp_flow_close_complete(reply->flags, proto, tcp_flags))
 		return FORWARD_TCP_CLOSE_DELETE;
 	return FORWARD_TCP_CLOSE_NONE;
+}
+
+/* See mark_tcp_flow_reset_v4. */
+static __always_inline int mark_tcp_flow_reset_v6(struct flow_value_v6 *front, struct flow_value_v6 *reply, __u16 direction, __u64 now)
+{
+	if ((reply->flags & tcp_reset_flags(direction)) == tcp_reset_flags(direction))
+		return 0;
+	front->flags |= tcp_reset_flags(direction);
+	reply->flags |= tcp_reset_flags(direction);
+	front->last_seen_ns = now;
+	reply->last_seen_ns = now;
+	return 1;
+}
+
+/* See update_port_forward_close_v4; every IPv6 rule is a port forward. */
+static __always_inline int update_port_forward_close_v6(struct flow_value_v6 *front, struct flow_value_v6 *reply, __u8 proto, __u8 tcp_flags, __u64 now)
+{
+	if (tcp_packet_is_rst(proto, tcp_flags) && (reply->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) != 0)
+		return mark_tcp_flow_reset_v6(front, reply, FORWARD_FLOW_FLAG_FRONT_CLOSING, now) ? FORWARD_TCP_CLOSE_UPDATE : FORWARD_TCP_CLOSE_NONE;
+	return update_tcp_flow_pair_close_v6(front, reply, proto, tcp_flags, FORWARD_FLOW_FLAG_FRONT_CLOSING, now);
 }
 
 static __always_inline void build_reply_flow_key_from_front_v6(const struct rule_value_v6 *rule, const struct flow_value_v6 *front_value, __u8 proto, struct flow_key_v6 *key)
