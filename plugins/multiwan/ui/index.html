@@ -275,7 +275,12 @@
           'error.matchValue': '匹配值格式无效（请检查 IPv4/IPv6 CIDR、MAC 地址或接口名）。',
           'error.ipv6Prefix': '请填写带长度的 IPv6 前缀，长度 /1 到 /64，例如 2001:db8:aa00::/56；要自动使用运营商分配的前缀，请留空。',
           'error.nptv6Source': 'NPTv6 需要线路的 IPv6 前缀：请填写前缀，或填写 wan_core 状态 ID 以自动使用运营商分配的前缀。',
-          'error.targetWan': '动作选择“固定指定 WAN”时必须选择目标 WAN 成员。'
+          'error.targetWan': '动作选择“固定指定 WAN”时必须选择目标 WAN 成员。',
+          'error.notLoaded': '没有读到当前配置，页面上显示的可能是默认值。重新加载成功之前不能保存。',
+          'error.lanName': 'LAN 接口 {{name}} 的名称无效：最长 15 个字符，且不能是 lo。',
+          'error.lanCount': '最多填写 8 个 LAN 接口。',
+          'error.slotUsed': '出口槽位 {{slot}} 已被 WAN 成员 {{key}} 使用，请换一个。',
+          'error.wanInUse': '策略路由规则 {{rule}} 仍在使用这个 WAN，请先修改或删除该规则。'
         },
         'en-US': {
           'desc': 'Multi-WAN load balancing, failover and policy routing.',
@@ -474,7 +479,12 @@
           'error.matchValue': 'Invalid match value (check IPv4/IPv6 CIDR, MAC address, or interface name).',
           'error.ipv6Prefix': 'Enter an IPv6 prefix with its length, /1 to /64, for example 2001:db8:aa00::/56; leave it blank to use the prefix the ISP delegates.',
           'error.nptv6Source': 'NPTv6 needs the IPv6 prefix of the line: enter it, or enter a wan_core status ID to use the prefix the ISP delegates.',
-          'error.targetWan': 'Select a target WAN member when action is Pin to WAN.'
+          'error.targetWan': 'Select a target WAN member when action is Pin to WAN.',
+          'error.notLoaded': 'The current settings could not be read, so this page may show defaults. Nothing can be saved until it loads again.',
+          'error.lanName': 'The LAN interface name {{name}} is not valid: at most 15 characters, and not lo.',
+          'error.lanCount': 'Enter at most 8 LAN interfaces.',
+          'error.slotUsed': 'Egress slot {{slot}} is taken by the WAN member {{key}}. Choose another one.',
+          'error.wanInUse': 'The policy routing rule {{rule}} still uses this WAN. Change or delete that rule first.'
         }
       };
 
@@ -572,6 +582,9 @@
         if (enabled && lan_interfaces.length === 0) {
           throw new Error(translate('error.lanRequired'));
         }
+        const badName = lan_interfaces.find(function (name) { return !validIface(name); });
+        if (badName !== undefined) throw new Error(translate('error.lanName', { name: badName }));
+        if (lan_interfaces.length > 8) throw new Error(translate('error.lanCount'));
         const probe_interval_seconds = Number(String(form.probe_interval_seconds || '15').trim());
         const probe_timeout_ms = Number(String(form.probe_timeout_ms || '3000').trim());
         const probe_rise = Number(String(form.probe_rise || '2').trim());
@@ -773,6 +786,7 @@
       let statusData = { wans: [], events: [], warnings: [], steer_interfaces: [] };
       let wanRecords = [];
       let ruleRecords = [];
+      let recordsRead = false;
       let busy = false;
       let statusInFlight = false;
       let statusFailures = 0;
@@ -1161,6 +1175,25 @@
         }
       }
 
+      // The host stores a record before the plugin hears of it, so what the
+      // plugin would refuse is refused before. data null: its removal.
+      async function checkRecord(resource, key, data) {
+        if (!recordsRead) throw new Error(T('error.notLoaded'));
+        try {
+          await F.action('check_record', { resource: resource, key: key, data: data });
+        } catch (err) {
+          const code = String((err && err.message) || '');
+          const holder = code.includes('multiwan_slot_conflict') && wanRecords.find(function (r) { return r.key !== key && Number(r.data && r.data.slot) === data.slot; });
+          if (holder) throw new Error(T('error.slotUsed', { slot: data.slot, key: holder.key }));
+          const user = data === null && code.includes('multiwan_unknown_wan') && ruleRecords.find(function (r) {
+            const d = r.data || {};
+            return d.action === 'pool' ? (d.pool_wans || []).includes(key) : (d.action || 'wan') === 'wan' && d.target_wan === key;
+          });
+          if (user) throw new Error(T('error.wanInUse', { rule: user.key }));
+          throw err;
+        }
+      }
+
       async function saveSettings() {
         await withBusy(async function () {
           const payload = buildSettingsPayload({
@@ -1177,6 +1210,7 @@
             probe_rise: fRise.value,
             probe_fall: fFall.value
           }, T);
+          await checkRecord('settings', SETTINGS_KEY, payload);
           await F.data.upsert('settings', SETTINGS_KEY, payload, { enabled: true });
           setDirty('settings', false);
           notify(T('toast.saved'));
@@ -1206,6 +1240,7 @@
             resolver_ip: wResolver.value,
             remark: wRemark.value
           }, T);
+          await checkRecord('wans', built.key, built.data);
           await F.data.upsert('wans', built.key, built.data, { enabled: true });
           closeWanEditor();
           notify(T('toast.saved'));
@@ -1218,6 +1253,7 @@
         const ok = await F.confirm({ title: T('confirm.deleteTitle'), message: T('confirm.deleteWan', { key: key }), confirmText: T('action.delete'), cancelText: T('action.cancel'), danger: true });
         if (!ok) return;
         await withBusy(async function () {
+          await checkRecord('wans', key, null);
           await F.data.delete('wans', key);
           if (editingWanKey === key) closeWanEditor();
           notify(T('toast.deleted'));
@@ -1240,6 +1276,7 @@
             pool_wans: rPoolWans.value,
             remark: rRemark.value
           }, T);
+          await checkRecord('rules', built.key, built.data);
           await F.data.upsert('rules', built.key, built.data, { enabled: true });
           closeRuleEditor();
           notify(T('toast.saved'));
@@ -1601,14 +1638,19 @@
             F.data.list('settings', { limit: 1 }),
             F.data.list('wans', { limit: 32 }),
             F.data.list('rules', { limit: 64 }),
-            query('status')
+            // Stored settings the plugin refuses fail the status as well, and
+            // here is where they are put right.
+            query('status').catch(function (err) { notifyError(err); return null; })
           ]);
           const rec = settingsRes && settingsRes.records && settingsRes.records[0];
-          // Unsaved settings stay in the form across refreshes and other saves.
+          // Unsaved settings stay in the form across refreshes and other saves;
+          // what was typed over the defaults before the first read does not.
+          if (!recordsRead) setDirty('settings', false);
           if (!settingsDirty) fillSettingsForm(rec ? rec.data : {});
           wanRecords = (wansRes && wansRes.records) || [];
           ruleRecords = (rulesRes && rulesRes.records) || [];
-          statusData = statusRes || { wans: [], events: [], warnings: [], steer_interfaces: [] };
+          recordsRead = true;
+          statusData = statusRes || statusData;
           renderAll();
         } catch (err) {
           notifyError(err);

@@ -2418,6 +2418,7 @@ test('Multi-WAN, DDNS and UPnP pages read query results and write through the ho
   // Query actions answer with a result; apply actions answer without one.
   const results = {
     multiwan: {
+      check_record: { ok: true },
       status: { enabled: true, active: true, healthy_wans: 1, enabled_wans: 1, active_tier: 1, active_rules: 0, total_rules: 0, steer_interfaces: ['br-lan'], warnings: [], events: [],
         wans: [{ key: 'fiber', name: 'Fiber', interface: 'eth1', egress_id: 63001, tier: 1, weight: 10, share_percent: 100, ring_slots: 256, role: 'active', probe_mode: 'ping', probe_targets: ['223.5.5.5'], health: { ewma_rtt_ms: 12 }, tcp_latency: { samples: 40, late: 2, median_us: 9400, p90_us: 81000 } }] }
     },

@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "multiwan",
   "name": "Multi-WAN",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "kind": "pipeline",
   "stability": "lab",
   "description": "Multi-WAN weighted load balancing, source-hash stickiness, net.icmp.ping/TCP/HTTP health probing with automatic failover, and IPv4/IPv6 (route/NPTv6) policy routing using TC new_flows hooks and egress_target_plans.",
@@ -593,6 +593,12 @@
           "max_payload_bytes": 1024
         },
         {
+          "id": "check_record",
+          "description": "Whether a change of a record would be refused, without making it: resource (settings, wans or rules), key and data, the record's new content or null for its removal.",
+          "runtime_update": "runtime_query",
+          "max_payload_bytes": 10240
+        },
+        {
           "id": "apply",
           "description": "Re-validate and reconcile egress targets, eBPF maps and hook bindings immediately.",
           "runtime_update": "runtime_apply",
@@ -648,7 +654,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "ae3e2b67e189fbcc073eb1e39697cf759df30b7bb085454de4fce68422f6c5b6",
+        "sha256": "bd32ce9358b624cff0b584980992001912f2e9ed19409f9e69ff250bc4432106",
         "page": "multiwan",
         "page_title": "Multi-WAN",
         "resources": [
@@ -694,6 +700,7 @@
           "status",
           "interfaces",
           "events",
+          "check_record",
           "apply",
           "probe_now",
           "force_state",

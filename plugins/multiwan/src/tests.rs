@@ -1072,6 +1072,48 @@ fn resource_apply_rejects_duplicate_rule_slot_conflict_and_read_only() {
     assert!(ro.to_string().contains("read_only"));
 }
 
+/// The host stores a record before the plugin hears of it: the page asks
+/// first whether `apply` would refuse it.
+#[test]
+fn a_change_is_checked_before_it_is_stored() {
+    let (fake, mut h) = setup_harness(default_links(), Arc::new(Mutex::new(MockEbpf { loaded: true, ..Default::default() })));
+    let rule = |value: &str, wan: &str| json!({"match_type": "source_cidr", "match_value": value, "action": "wan", "target_wan": wan});
+    fake.put_record("wans", "wan1", wan("eth0", 1, 1, json!({"probe_mode": "link"})), true);
+    fake.put_record("wans", "wan3", wan("eth1", 3, 1, json!({"probe_mode": "link"})), true);
+    fake.put_record("rules", "r1", rule("192.168.1.50/32", "wan1"), true);
+    let mut check = |resource: &str, key: &str, data: Value| {
+        let asked = h.action("check_record", json!({"resource": resource, "key": key, "data": data}));
+        asked.map(|_| String::new()).unwrap_or_else(|err| err.to_string())
+    };
+    let ok = String::new();
+    let link = |slot: u64| wan("eth1", slot, 1, json!({"probe_mode": "link"}));
+
+    assert_eq!(check("settings", "default", json!({"enabled": true, "lan_interfaces": ["br-lan"]})), ok);
+    assert!(check("settings", "default", json!({"enabled": true, "lan_interfaces": ["lo"]})).contains("Invalid interface name: lo"));
+    assert_eq!(check("wans", "wan1", link(1)), ok, "a record does not stand in its own way");
+    assert_eq!(check("wans", "wan2", link(2)), ok);
+    // The other record of the slot comes later in the list and gets the blame.
+    assert!(check("wans", "wan2", link(3)).contains("WAN slot 3 is already assigned"));
+    assert!(check("wans", "wan4", link(3)).contains("WAN slot 3 is already assigned"));
+    assert!(check("wans", "wan2", wan("eth1", 2, 1, json!({"probe_mode": "link", "source_ip": "999.1.1.1"}))).contains("source_ip"));
+    assert!(check("wans", "wan1", Value::Null).contains("unknown WAN member: wan1"), "a rule still names it");
+    assert_eq!(check("wans", "wan3", Value::Null), ok);
+    assert_eq!(check("rules", "r2", rule("192.168.1.51", "wan3")), ok);
+    assert!(check("rules", "r0", rule("192.168.1.50", "wan3")).contains("multiwan_duplicate_rule"));
+    assert!(check("rules", "r2", rule("192.168.1.51", "wan2")).contains("unknown WAN member: wan2"));
+    assert_eq!(check("rules", "r1", Value::Null), ok);
+    assert!(check("status", "summary", json!({})).contains("resource must be"));
+
+    // Two records that are wrong already can be put right one by one.
+    fake.put_record("wans", "wan5", json!({"interface": "lo", "slot": 5, "probe_mode": "link"}), true);
+    fake.put_record("wans", "wan6", json!({"interface": "lo", "slot": 6, "probe_mode": "link"}), true);
+    assert_eq!(check("wans", "wan5", link(5)), ok);
+    assert_eq!(check("wans", "wan6", Value::Null), ok);
+    assert!(check("wans", "wan5", json!({"interface": "lo", "slot": 5, "probe_mode": "link"})).contains("Invalid interface name"));
+    // Nothing of it was stored.
+    assert_eq!(fake.records("rules").len(), 1);
+}
+
 fn wan(interface: &str, slot: u64, tier: u64, probe: Value) -> Value {
     js::merge(&json!({"interface": interface, "slot": slot, "tier": tier}), &probe)
 }

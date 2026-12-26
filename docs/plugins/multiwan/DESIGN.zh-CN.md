@@ -12,7 +12,7 @@
 - **NPTv6 自动跟随 `wan_core` 的 `pd_prefix`**：解析 `wan.adapter`（`control.typed_services.v1`），并订阅 `wan_core/status` 和 `lan_core/status` 的 `resource.changed`。运营商下发或更换 DHCPv6-PD 前缀（`pd_prefix`）时，`multiwan` 把明确的 `prefix` 和 `lan_prefix` 写进 `egress_target_plans`（从不写 `"auto"`，与 SDK v34 一致）。
 - **变动最小的加权粘滞**：把当前优先级里健康的 WAN 编成 256 格的环（`mwan_rings`），格数按精确的 Hamilton（最大余数）法分配，更新时只改必须改的格子，所以一条 WAN 故障或恢复时，用着其他健康 WAN 的终端不会换出口。
 - **由宿主管控的健康探测（`net.icmp.ping` v28 / TCP / HTTP / 链路）**：所有探测都经 `worker.dispatch`（`onProbeRun`）在轻量的 `"shared"` worker 里异步执行，没有自己的原始套接字，也不依赖 `libc`。`net.icmp.ping` 在 Linux worker 本地执行，受宿主 `net_access`（`operations: ["icmp"]`）约束。
-- **只读模式（`control.read_only.v1`）**：查询动作（`status`、`interfaces`、`events`）完全可用；只读模式开着时，所有资源修改和写动作（`apply`、`probe_now`、`force_state`、`evict_flows`、`reset_health`）都会被拒绝。
+- **只读模式（`control.read_only.v1`）**：查询动作（`status`、`interfaces`、`events`、`check_record`）完全可用；只读模式开着时，所有资源修改和写动作（`apply`、`probe_now`、`force_state`、`evict_flows`、`reset_health`）都会被拒绝。
 
 ---
 

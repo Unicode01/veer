@@ -155,6 +155,48 @@ pub struct MultiWanPlugin {
     recalled: bool,
 }
 
+/// Records in the order of their keys, and what is wrong with the others.
+type Sorted = (Vec<(String, Value)>, Vec<(String, veer_plugin::Error)>);
+
+fn read_wans(mut records: Vec<Value>) -> Sorted {
+    records.sort_by(|a, b| text(a, "key").cmp(text(b, "key")));
+    let mut used_slots = BTreeSet::new();
+    let (mut wans, mut faults) = (Vec::new(), Vec::new());
+    for rec in records {
+        let key = text(&rec, "key").to_string();
+        match normalize_wan(&key, g(&rec, "data"), &used_slots, None) {
+            Ok(wan) => {
+                used_slots.insert(js::number(g(&wan, "slot")) as u64);
+                wans.push((key, wan));
+            }
+            Err(err) => faults.push((key, err)),
+        }
+    }
+    (wans, faults)
+}
+
+fn read_rules(mut records: Vec<Value>, wan_keys: &BTreeSet<String>) -> Sorted {
+    records.sort_by(|a, b| text(a, "key").cmp(text(b, "key")));
+    let mut seen = BTreeSet::new();
+    let (mut rules, mut faults) = (Vec::new(), Vec::new());
+    for rec in records {
+        let key = text(&rec, "key").to_string();
+        match normalize_rule(&key, g(&rec, "data"), wan_keys) {
+            Ok(rule) => {
+                let (kind, value) = (text(&rule, "match_type"), text(&rule, "match_value"));
+                if seen.insert((kind.to_string(), value.to_string())) {
+                    rules.push((key, rule));
+                } else {
+                    let err = fail("multiwan_duplicate_rule", &format!("Duplicate policy rule for {kind} {value} ({key})"));
+                    faults.push((key, err));
+                }
+            }
+            Err(err) => faults.push((key, err)),
+        }
+    }
+    (rules, faults)
+}
+
 impl MultiWanPlugin {
     fn kv_get_data(host: &Host, key: &str) -> Value {
         host.kv_get(key)
@@ -173,64 +215,63 @@ impl MultiWanPlugin {
     }
 
     fn load_wans(&self, host: &Host, strict: bool) -> Result<Vec<(String, Value)>> {
-        let mut records = host.resources_list(WANS_RES)?;
-        records.sort_by(|a, b| text(a, "key").cmp(text(b, "key")));
-        let mut used_slots = BTreeSet::new();
-        let mut out = Vec::new();
-        for rec in records {
-            let key = text(&rec, "key").to_string();
-            let raw = g(&rec, "data");
-            match normalize_wan(&key, raw, &used_slots, None) {
-                Ok(w) => {
-                    used_slots.insert(js::number(g(&w, "slot")) as u64);
-                    out.push((key, w));
-                }
-                Err(err) => {
-                    if strict {
-                        return Err(err);
-                    }
-                    host.warn(&format!("Ignoring invalid WAN record {key}: {err}"));
-                }
+        let (wans, faults) = read_wans(host.resources_list(WANS_RES)?);
+        for (key, err) in faults {
+            if strict {
+                return Err(err);
             }
+            host.warn(&format!("Ignoring invalid WAN record {key}: {err}"));
         }
-        Ok(out)
+        Ok(wans)
     }
 
     fn load_rules(&self, host: &Host, wan_keys: &BTreeSet<String>, strict: bool) -> Result<Vec<(String, Value)>> {
-        let mut records = host.resources_list(RULES_RES)?;
+        let records = host.resources_list(RULES_RES)?;
         if strict && records.len() > MAX_RULES {
             return Err(fail("multiwan_limit", &format!("At most {MAX_RULES} policy routing rules")));
         }
-        records.sort_by(|a, b| text(a, "key").cmp(text(b, "key")));
-        let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
-        for rec in records {
-            let key = text(&rec, "key").to_string();
-            match normalize_rule(&key, g(&rec, "data"), wan_keys) {
-                Ok(r) => {
-                    let sel = (text(&r, "match_type").to_string(), text(&r, "match_value").to_string());
-                    if !seen.insert(sel.clone()) {
-                        let err = fail(
-                            "multiwan_duplicate_rule",
-                            &format!("Duplicate policy rule for {} {} ({key})", sel.0, sel.1),
-                        );
-                        if strict {
-                            return Err(err);
-                        }
-                        host.warn(&err.to_string());
-                        continue;
-                    }
-                    out.push((key, r));
-                }
-                Err(err) => {
-                    if strict {
-                        return Err(err);
-                    }
-                    host.warn(&format!("Ignoring invalid Multi-WAN rule {key}: {err}"));
-                }
+        let (rules, faults) = read_rules(records, wan_keys);
+        for (key, err) in faults {
+            if strict {
+                return Err(err);
             }
+            host.warn(&format!("Ignoring invalid Multi-WAN rule {key}: {err}"));
         }
-        Ok(out)
+        Ok(rules)
+    }
+
+    /// Refuses a change of a record that `apply` would refuse: the host stores
+    /// a record before the plugin hears of it, so the page asks first. `data`
+    /// is the record's new content, or null for its removal. A record that is
+    /// wrong already does not count: the change may be the first of several
+    /// that put things right.
+    fn check_record(host: &Host, payload: &Value) -> Result<Value> {
+        let (resource, key, data) = (text(payload, "resource"), text(payload, "key"), g(payload, "data"));
+        let mut stored = [host.resources_list(WANS_RES)?, host.resources_list(RULES_RES)?];
+        let place = match resource {
+            SETTINGS_RES => {
+                normalize_settings(data)?;
+                return Ok(json!({"ok": true}));
+            }
+            WANS_RES => 0,
+            RULES_RES => 1,
+            _ => return Err(fail("invalid_request", "resource must be settings, wans or rules")),
+        };
+        let faults = |[wans, rules]: [Vec<Value>; 2]| {
+            let (wans, wan_faults) = read_wans(wans);
+            let rule_faults = read_rules(rules, &wans.into_iter().map(|(key, _)| key).collect()).1;
+            let wan_faults = wan_faults.into_iter().map(|(key, err)| ((0, key), err));
+            wan_faults.chain(rule_faults.into_iter().map(|(key, err)| ((1, key), err))).collect::<Vec<_>>()
+        };
+        let known: BTreeSet<_> = faults(stored.clone()).into_iter().map(|(of, _)| of).collect();
+        stored[place].retain(|rec| text(rec, "key") != key);
+        if !data.is_null() {
+            stored[place].push(json!({"key": key, "data": data}));
+        }
+        match faults(stored).into_iter().find(|(of, _)| (of.0, of.1.as_str()) == (place, key) || !known.contains(of)) {
+            Some((_, err)) => Err(err),
+            None => Ok(json!({"ok": true})),
+        }
     }
 
     fn health_from_json(stored: &Value) -> BTreeMap<String, WanHealth> {
@@ -1424,6 +1465,7 @@ impl MultiWanPlugin {
                 "events": self.load_events(host),
                 "read_only": read_only,
             }))),
+            "check_record" => Ok(Outcome::Value(Self::check_record(host, &payload)?)),
             "apply" => {
                 if read_only {
                     return Err(read_only_error());

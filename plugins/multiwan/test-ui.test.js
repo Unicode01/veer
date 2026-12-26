@@ -126,6 +126,10 @@ test('Multi-WAN UI validates settings, WAN members (including IPv6 route/NPTv6),
   assert.deepEqual(st.lan_interfaces, ['br-lan', 'br-guest']);
   assert.equal(st.ipv6_lan_prefix, '2001:db8:1::/64');
   assert.throws(() => buildSettingsPayload({ enabled: false, ipv6_lan_prefix: 'auto' }, T), /error\.ipv6Prefix/);
+  for (const name of ['lo', 'a-name-of-16-char', 'br/lan']) {
+    assert.throws(() => buildSettingsPayload({ enabled: true, lan_interfaces: 'br-lan, ' + name }, (key, params) => key + ' ' + (params && params.name)), new RegExp('error\\.lanName ' + name));
+  }
+  assert.throws(() => buildSettingsPayload({ enabled: true, lan_interfaces: 'a b c d e f g h i' }, T), /error\.lanCount/);
 
   const wan = buildWanPayload({
     key: 'wan2',
