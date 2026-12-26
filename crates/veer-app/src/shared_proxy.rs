@@ -430,15 +430,14 @@ impl SharedProxyEngine {
     /// Go `handleHTTPSConn`: routes by the ClientHello's server name (15 s
     /// to receive it) and relays the TLS stream unchanged.
     pub async fn handle_https_conn(&self, ctx: &Ctx, mut src: TcpStream, peer: SocketAddr) {
-        let (record, prefix) = {
+        let (sni, prefix) = {
             let mut br = PeekReader::new(&mut src, SHARED_PROXY_TLS_READ_BUFFER_SIZE);
             let record = match tokio::time::timeout(SHARED_PROXY_INITIAL_READ_TIMEOUT, peek_shared_proxy_client_hello(&mut br)).await {
                 Ok(Ok(record)) => record,
                 _ => return,
             };
-            (record, br.into_parts().1)
+            (extract_sni(&record), br.into_parts().1)
         };
-        let sni = extract_sni(&record);
         if sni.is_empty() {
             return;
         }
