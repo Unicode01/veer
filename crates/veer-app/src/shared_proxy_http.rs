@@ -544,6 +544,11 @@ async fn handle_http_request(engine: &SharedProxyEngine, session: &Arc<SharedHtt
         }
         None => "/".to_string(),
     };
+    // A length for an empty body too, which hyper leaves out: some servers
+    // answer 411 to such a request without one.
+    if matches!(parts.method, Method::POST | Method::PUT | Method::PATCH) && body.is_end_stream() {
+        headers.insert("content-length", HeaderValue::from_static("0"));
+    }
     let mut out = Request::new(body.boxed());
     *out.method_mut() = parts.method;
     *out.uri_mut() = match target.parse() {
