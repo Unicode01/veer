@@ -363,6 +363,16 @@ mod message_tests {
         assert!(!old.request_read_only());
     }
 
+    /// As the host lists them: without the payload, the time as text.
+    #[test]
+    fn fake_host_lists_timers_like_the_host() {
+        let fake = crate::testing::FakeHost::new();
+        fake.call_builtin("timer.setInterval", &[json!("check"), json!(60_000), json!({"n": 1})]).unwrap();
+        let listed = fake.call_builtin("timer.list", &[]).unwrap();
+        assert_eq!(listed, json!([{"name": "check", "kind": "interval", "delay_ms": 60_000, "next_fire": "2023-11-14T22:14:20.000Z"}]));
+        assert_eq!(fake.timer("check").unwrap()["payload"], json!({"n": 1}));
+    }
+
     #[test]
     fn fake_host_reports_read_only_mode() {
         let fake = crate::testing::FakeHost::new();

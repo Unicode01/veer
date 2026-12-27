@@ -76,7 +76,10 @@ impl Host {
         Ok(())
     }
 
-    /// `timer.list() || []`.
+    /// `timer.list()`: `{name, kind, delay_ms, next_fire}` of every timer
+    /// that is set, by name. `kind` is "interval" or "timeout", `next_fire` a
+    /// UTC time as text. What the running handler sets or clears shows only
+    /// after it has returned.
     pub fn timer_list(&self) -> Result<Vec<Value>> {
         Ok(match self.call("timer.list", json!([]))? {
             Value::Array(items) => items,

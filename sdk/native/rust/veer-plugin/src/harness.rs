@@ -421,7 +421,14 @@ impl FakeHost {
                 state.timers.remove(&key_of(0));
                 Ok(Value::Null)
             }
-            "timer.list" => Ok(Value::Array(state.timers.values().cloned().collect())),
+            // As the host lists them: no payload, and the time as text.
+            "timer.list" => {
+                let listed = |timer: &Value| {
+                    let next_fire = js::iso_time(timer["next_fire"].as_u64().unwrap_or_default());
+                    json!({"name": timer["name"], "kind": timer["kind"], "delay_ms": timer["delay_ms"], "next_fire": next_fire})
+                };
+                Ok(Value::Array(state.timers.values().map(listed).collect()))
+            }
             // The map's shape; adapters model real maps.
             "ebpf.mapOpen" => Ok(json!({"object": arg(0), "map": arg(1), "type": 1, "key_size": 4, "value_size": 8, "max_entries": 1, "per_cpu": false})),
             "log.info" | "log.warn" | "log.error" | "log.debug" => {
