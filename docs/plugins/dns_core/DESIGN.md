@@ -430,7 +430,7 @@ The direct rule sets of vpn_core let domestic destinations through by address (4
 
 - It is written after the service thread has received the upstream's answer and before it is sent to any device: when a device gets an address, the table has it already. `wire::addresses` takes the A and AAAA records of the answer, `ipv4hint` and `ipv6hint` of HTTPS / SVCB records, and the addresses that come along with HTTPS / SVCB, 128 per answer at most; addresses of name servers in the authority section are not taken.
 - An entry is valid for the TTL of the answer (after the plugin's lower and upper limits) plus 1 hour. Answers of these groups get a TTL of at most 1 hour, or a few names with a TTL of a day would fill the table. When the previous entry has more left than the TTL plus half an hour, it is not written again: repeated queries cause no system calls.
-- Cache hits write nothing. When a table is new (vpn_core has just started to use direct rule sets, or was loaded again), the answers in the cache that belong to these groups and have not expired are written once, so that the addresses that devices hold are in the table as well.
+- Cache hits write nothing, except for answers past their TTL (15.2). When a table is new (vpn_core has just started to use direct rule sets, or was loaded again), the answers in the cache that belong to these groups and have not expired are written once, so that the addresses that devices hold are in the table as well.
 - Changing the switch of a group empties the cache like any other change of the group.
 
 Every entry is one `bpf` system call, made directly on the service thread without the host: the descriptor of the table comes from the host's `ebpf.mapOpen(…, {plugin: "vpn_core"})` ("Sharing maps between plugins" in PLUGIN.md).
@@ -583,7 +583,7 @@ The action `status` has `updating`, with one entry for every list that is being 
 
 ### 14.5 What a lookup did
 
-When the answer belongs to an upstream group with `through_exit` (chapter 12), from upstream or from the cache, the result of `lookup` has `through_exit`: `{"state", "addresses", "kept", "error"}`, with the number of addresses in the answer and how many of them are in vpn_core's tables. For other answers it is null.
+When the answer belongs to an upstream group with `through_exit` (chapter 12), from upstream or from the cache, the result of `lookup` has `through_exit`: `{"state", "addresses", "kept", "error"}`, with the number of addresses in the answer and how many of them are in vpn_core's tables. For other answers it is null. A lookup is treated like the query of a client, also in read-only mode: a new answer goes into the cache, and when its group has `through_exit` its addresses go into vpn_core's tables, for the TTL and an hour (12.1). This is a deliberate exception to the rule that a `runtime_query` writes no eBPF map ([PLUGIN.md](../../PLUGIN.md)): the tables belong to the cache. Leaving out only the tables would be wrong, for `kept` would report a failure that no client has, and a client that then gets the answer from the cache would connect without its addresses in the tables, because a fresh cache hit does not write them again.
 
 | `state` | Meaning |
 |---|---|
