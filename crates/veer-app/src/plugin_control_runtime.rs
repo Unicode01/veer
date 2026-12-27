@@ -101,6 +101,8 @@ pub const PLUGIN_CONTROL_MAX_TIMER_PAYLOAD_BYTES: usize = 16 << 10;
 pub const PLUGIN_CONTROL_MAX_TIMERS_PER_PLUGIN: usize = 64;
 pub const PLUGIN_CONTROL_MIN_TIMER_DELAY: Duration = Duration::from_millis(10);
 pub const PLUGIN_CONTROL_MAX_TIMER_DELAY: Duration = Duration::from_secs(24 * 60 * 60);
+/// When a one-shot timer that could not run comes due again. Not in Go.
+pub const PLUGIN_CONTROL_TIMER_RETRY_DELAY: Duration = Duration::from_secs(5);
 pub const PLUGIN_CONTROL_EXECUTION_LOCK_TIMEOUT: Duration = Duration::from_secs(22);
 pub const PLUGIN_CONTROL_QUEUE_SIZE: usize = 64;
 pub const PLUGIN_CONTROL_WORKER_QUEUE_SIZE: usize = 64;

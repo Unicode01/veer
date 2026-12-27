@@ -4,7 +4,6 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -17,7 +16,7 @@ use super::pending;
 use super::{
     is_plugin_control_disabled_by_state, PluginControlEvent, PluginControlManager, PluginControlManagerState, PLUGIN_CONTROL_MAX_TIMERS_PER_PLUGIN,
     PLUGIN_CONTROL_MIN_TIMER_DELAY, PLUGIN_CONTROL_TIMER_KIND_INTERVAL, PLUGIN_CONTROL_TIMER_KIND_TIMEOUT, PLUGIN_CONTROL_TIMER_OPERATION_CLEAR,
-    PLUGIN_CONTROL_TIMER_OPERATION_SET, PLUGIN_CONTROL_TIMER_RUNTIME_STATUS_ERR, PLUGIN_CONTROL_TIMER_RUNTIME_STATUS_OK,
+    PLUGIN_CONTROL_TIMER_OPERATION_SET, PLUGIN_CONTROL_TIMER_RETRY_DELAY, PLUGIN_CONTROL_TIMER_RUNTIME_STATUS_ERR, PLUGIN_CONTROL_TIMER_RUNTIME_STATUS_OK,
     PLUGIN_CONTROL_TIMER_RUNTIME_TARGET,
 };
 use crate::gosync::{Condvar, Mutex};
@@ -61,11 +60,20 @@ pub struct PluginControlTimerOperation {
 
 // ---- time.AfterFunc ----
 
-struct TimerEntry {
-    stopped: AtomicBool,
-    fired: AtomicBool,
-    callback: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+/// How long until a timer whose thread could not start is tried again.
+const TIMER_THREAD_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+type TimerCallback = Box<dyn FnOnce() + Send>;
+
+/// Starts a thread of this name (a parameter for the tests).
+type StartThread = fn(&'static str, TimerCallback) -> std::io::Result<()>;
+
+fn start_thread(name: &'static str, run: TimerCallback) -> std::io::Result<()> {
+    std::thread::Builder::new().name(name.to_string()).spawn(run).map(drop)
 }
+
+/// What a timer runs; taken when it runs or is stopped.
+struct TimerEntry(Mutex<Option<TimerCallback>>);
 
 /// Go `*time.Timer` from `time.AfterFunc`.
 #[derive(Clone)]
@@ -74,19 +82,30 @@ pub struct TimerHandle(Arc<TimerEntry>);
 impl TimerHandle {
     /// Go `Stop`: whether the call stopped a pending timer.
     pub fn stop(&self) -> bool {
-        if self.0.fired.load(Ordering::SeqCst) {
-            return false;
-        }
-        let was_running = !self.0.stopped.swap(true, Ordering::SeqCst);
-        self.0.callback.lock().take();
-        was_running
+        let callback = self.0 .0.lock().take();
+        callback.is_some()
     }
 }
 
 struct TimerService {
-    heap: Mutex<BinaryHeap<(Reverse<Instant>, Reverse<u64>, TimerSlot)>>,
+    queue: Mutex<TimerQueue>,
     cond: Condvar,
-    seq: AtomicU64,
+    start_thread: StartThread,
+}
+
+#[derive(Default)]
+struct TimerQueue {
+    heap: BinaryHeap<(Reverse<Instant>, Reverse<u64>, TimerSlot)>,
+    seq: u64,
+    /// Whether the thread that waits for the timers runs.
+    running: bool,
+}
+
+impl TimerQueue {
+    fn push(&mut self, at: Instant, entry: Arc<TimerEntry>) {
+        self.seq += 1;
+        self.heap.push((Reverse(at), Reverse(self.seq), TimerSlot(entry)));
+    }
 }
 
 struct TimerSlot(Arc<TimerEntry>);
@@ -108,50 +127,75 @@ impl Ord for TimerSlot {
     }
 }
 
-fn timer_service() -> &'static TimerService {
-    static SERVICE: OnceLock<TimerService> = OnceLock::new();
-    SERVICE.get_or_init(|| {
-        let spawned = std::thread::Builder::new().name("plugin-timers".to_string()).spawn(timer_service_loop);
-        if let Err(err) = spawned {
-            log::printf!("plugin timer service could not start: {}", err);
-        }
-        TimerService { heap: Mutex::new(BinaryHeap::new()), cond: Condvar::default(), seq: AtomicU64::new(0) }
-    })
-}
+impl TimerService {
+    fn new(start_thread: StartThread) -> TimerService {
+        TimerService { queue: Mutex::default(), cond: Condvar::default(), start_thread }
+    }
 
-fn timer_service_loop() {
-    let service = timer_service();
-    let mut heap = service.heap.lock();
-    loop {
-        let now = Instant::now();
-        let next = heap.peek().map(|(Reverse(at), _, _)| *at);
-        match next {
-            Some(at) if at <= now => {
-                let (_, _, TimerSlot(entry)) = heap.pop().expect("peeked");
-                if entry.stopped.load(Ordering::SeqCst) {
-                    continue;
+    /// Starts the thread that waits for the timers, unless it runs. Without
+    /// it no timer comes due.
+    fn start(&'static self) -> std::io::Result<()> {
+        let mut queue = self.queue.lock();
+        if !queue.running {
+            (self.start_thread)("plugin-timers", Box::new(move || self.run()))?;
+            queue.running = true;
+        }
+        Ok(())
+    }
+
+    fn after_func(&self, delay: Duration, callback: impl FnOnce() + Send + 'static) -> TimerHandle {
+        let entry = Arc::new(TimerEntry(Mutex::new(Some(Box::new(callback)))));
+        self.queue.lock().push(Instant::now() + delay, entry.clone());
+        self.cond.notify_all();
+        TimerHandle(entry)
+    }
+
+    fn run(&self) {
+        let mut refused = false;
+        let mut queue = self.queue.lock();
+        loop {
+            let now = Instant::now();
+            let next = queue.heap.peek().map(|(Reverse(at), _, _)| *at);
+            match next {
+                Some(at) if at <= now => {
+                    let (_, _, TimerSlot(entry)) = queue.heap.pop().expect("peeked");
+                    if entry.0.lock().is_none() {
+                        continue;
+                    }
+                    // Go runs each AfterFunc callback on its own goroutine,
+                    // which always starts. A thread may not: the entry keeps
+                    // the callback until it runs, and comes due again.
+                    let due = entry.clone();
+                    let started = (self.start_thread)(
+                        "plugin-timer",
+                        Box::new(move || {
+                            let callback = due.0.lock().take();
+                            if let Some(callback) = callback {
+                                callback();
+                            }
+                        }),
+                    );
+                    match started {
+                        Ok(()) => refused = false,
+                        Err(err) => {
+                            if !refused {
+                                log::printf!("plugin timer could not start its thread and is tried again: {}", err);
+                            }
+                            refused = true;
+                            queue.push(now + TIMER_THREAD_RETRY_DELAY, entry);
+                        }
+                    }
                 }
-                entry.fired.store(true, Ordering::SeqCst);
-                let callback = entry.callback.lock().take();
-                if let Some(callback) = callback {
-                    // Go runs each AfterFunc callback on its own goroutine.
-                    let _ = std::thread::Builder::new().name("plugin-timer".to_string()).spawn(callback);
-                }
+                Some(at) => queue = self.cond.wait_until(queue, at).0,
+                None => queue = self.cond.wait_timeout(queue, Duration::from_secs(3600)).0,
             }
-            Some(at) => heap = service.cond.wait_until(heap, at).0,
-            None => heap = service.cond.wait_timeout(heap, Duration::from_secs(3600)).0,
         }
     }
 }
 
-/// Go `time.AfterFunc`.
-pub fn after_func(delay: Duration, callback: impl FnOnce() + Send + 'static) -> TimerHandle {
-    let entry = Arc::new(TimerEntry { stopped: AtomicBool::new(false), fired: AtomicBool::new(false), callback: Mutex::new(Some(Box::new(callback))) });
-    let service = timer_service();
-    let seq = service.seq.fetch_add(1, Ordering::Relaxed);
-    service.heap.lock().push((Reverse(Instant::now() + delay), Reverse(seq), TimerSlot(entry.clone())));
-    service.cond.notify_all();
-    TimerHandle(entry)
+fn timer_service() -> &'static TimerService {
+    static SERVICE: OnceLock<TimerService> = OnceLock::new();
+    SERVICE.get_or_init(|| TimerService::new(start_thread))
 }
 
 // ---- the manager's timers ----
@@ -179,6 +223,18 @@ pub fn clear_plugin_timer_locked(st: &mut PluginControlManagerState, key: &Plugi
             timer.stop();
         }
     }
+}
+
+/// The plugin of a timer that came due, None when the timer was cleared or set
+/// anew meanwhile.
+fn due_plugin_timer_locked<'a>(st: &'a mut PluginControlManagerState, key: &PluginControlTimerKey, generation: u64) -> Option<&'a LoadedPlugin> {
+    if st.closed || st.timers.get(key).is_none_or(|state| state.generation != generation) {
+        return None;
+    }
+    if !st.plugins.as_ref().is_some_and(|plugins| plugins.contains_key(&key.plugin_id)) {
+        clear_plugin_timer_locked(st, key);
+    }
+    st.plugins.as_ref()?.get(&key.plugin_id)
 }
 
 /// Go `validateTimerOperationsLocked`.
@@ -219,6 +275,11 @@ impl PluginControlManager {
             return Ok(());
         }
         validate_timer_operations_locked(&st, plugin.id(), ops)?;
+        // A timer nothing waits for would look pending and never run. The
+        // handler fails instead, and the next one that sets it tries again.
+        if ops.iter().any(|op| op.op == PLUGIN_CONTROL_TIMER_OPERATION_SET) {
+            timer_service().start().map_err(|err| anyhow!("plugin timers could not start: {err}"))?;
+        }
         for op in ops {
             let key = PluginControlTimerKey { plugin_id: plugin.id().to_string(), name: op.spec.name.clone() };
             match op.op {
@@ -250,21 +311,19 @@ impl PluginControlManager {
         // its one-shot timer had fired: a fire still under way then took the
         // new timer for its own, and a new interval was armed twice.
         st.timer_generation += 1;
+        let after = spec.delay;
         let state = PluginControlTimerState { spec, timer: None, generation: st.timer_generation };
-        self.arm_plugin_timer_locked(st, key, state);
+        self.arm_plugin_timer_locked(st, key, state, after);
     }
 
     /// Go `armPluginTimerLocked`.
-    fn arm_plugin_timer_locked(&self, st: &mut PluginControlManagerState, key: PluginControlTimerKey, mut state: PluginControlTimerState) {
-        if state.spec.delay.is_zero() {
-            state.spec.delay = PLUGIN_CONTROL_MIN_TIMER_DELAY;
-        }
-        state.spec.next_fire = GoTime::now().add(GoDuration::from_std(state.spec.delay));
-        state.spec.next_fire_at = Some(Instant::now() + state.spec.delay);
+    fn arm_plugin_timer_locked(&self, st: &mut PluginControlManagerState, key: PluginControlTimerKey, mut state: PluginControlTimerState, after: Duration) {
+        state.spec.next_fire = GoTime::now().add(GoDuration::from_std(after));
+        state.spec.next_fire_at = Some(Instant::now() + after);
         let generation = state.generation;
         let weak = self.weak();
         let fire_key = key.clone();
-        state.timer = Some(after_func(state.spec.delay, move || {
+        state.timer = Some(timer_service().after_func(after, move || {
             if let Some(rt) = weak.upgrade() {
                 rt.fire_plugin_timer(&fire_key, generation);
             }
@@ -277,19 +336,24 @@ impl PluginControlManager {
         let Ok(upgrade_lease) = self.acquire_plugin_control_upgrade_lease(&key.plugin_id, None, false) else { return };
         let _release = pending::LeaseGuard(upgrade_lease);
 
+        if due_plugin_timer_locked(&mut self.mu.lock(), key, generation).is_none() {
+            return;
+        }
+        // Go took the timer first: when the database could not answer, an
+        // interval had ended and a one-shot timer was gone.
+        if let Err(timer_err) = self.require_plugin_enabled_for_control(&key.plugin_id) {
+            if is_plugin_control_disabled_by_state(&timer_err) {
+                return;
+            }
+            log::printf!("plugin control timer {}/{} failed: {:#}", key.plugin_id, key.name, timer_err);
+            self.record_timer_error(key, &timer_err);
+            self.rearm_plugin_timer(key, generation);
+            return;
+        }
+
         let (plugin, spec) = {
             let mut st = self.mu.lock();
-            if st.closed {
-                return;
-            }
-            match st.timers.get(key) {
-                Some(state) if state.generation == generation => {}
-                _ => return,
-            }
-            let Some(plugin) = st.plugins.as_ref().and_then(|plugins| plugins.get(&key.plugin_id)).cloned() else {
-                clear_plugin_timer_locked(&mut st, key);
-                return;
-            };
+            let Some(plugin) = due_plugin_timer_locked(&mut st, key, generation).cloned() else { return };
             let state = st.timers.get_mut(key).expect("checked");
             let spec = state.spec.clone();
             state.timer = None;
@@ -298,15 +362,6 @@ impl PluginControlManager {
             }
             (plugin, spec)
         };
-
-        if let Err(timer_err) = self.require_plugin_enabled_for_control(plugin.id()) {
-            if is_plugin_control_disabled_by_state(&timer_err) {
-                return;
-            }
-            log::printf!("plugin control timer {}/{} failed: {:#}", key.plugin_id, key.name, timer_err);
-            self.record_timer_error(key, &timer_err);
-            return;
-        }
 
         let event = PluginControlEvent { timer: Some(spec), inherit_upgrade_gate: true, ..PluginControlEvent::kind("timer") };
         let mut timer_result = self.run_plugin_control(&plugin, event, true);
@@ -321,25 +376,20 @@ impl PluginControlManager {
             Ok(()) => self.clear_plugin_timer_runtime_error(key),
         }
 
+        self.rearm_plugin_timer(key, generation);
+    }
+
+    /// Arms a timer that came due again, unless it was cleared or set anew
+    /// meanwhile: an interval for its next period, a one-shot timer that did
+    /// not run for a moment later.
+    fn rearm_plugin_timer(&self, key: &PluginControlTimerKey, generation: u64) {
         let mut st = self.mu.lock();
-        if st.closed {
+        if due_plugin_timer_locked(&mut st, key, generation).is_none() {
             return;
         }
-        let state = match st.timers.remove(key) {
-            Some(state) if state.generation == generation && state.spec.kind == PLUGIN_CONTROL_TIMER_KIND_INTERVAL => state,
-            Some(state) => {
-                st.timers.insert(key.clone(), state);
-                return;
-            }
-            None => return,
-        };
-        if !st.plugins.as_ref().is_some_and(|plugins| plugins.contains_key(&key.plugin_id)) {
-            if let Some(timer) = &state.timer {
-                timer.stop();
-            }
-            return;
-        }
-        self.arm_plugin_timer_locked(&mut st, key.clone(), state);
+        let state = st.timers.remove(key).expect("checked");
+        let after = if state.spec.kind == PLUGIN_CONTROL_TIMER_KIND_INTERVAL { state.spec.delay } else { PLUGIN_CONTROL_TIMER_RETRY_DELAY };
+        self.arm_plugin_timer_locked(&mut st, key.clone(), state, after);
     }
 
     fn record_timer_error(&self, key: &PluginControlTimerKey, err: &anyhow::Error) {
@@ -521,4 +571,88 @@ pub fn plugin_control_worker_queue_snapshot_map(snapshot: &PluginControlWorkerQu
     map.insert("request_limit".to_string(), GoValue::Int(snapshot.request_limit));
     map.insert("byte_limit".to_string(), GoValue::Int(snapshot.byte_limit));
     GoValue::Object(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc::{self, RecvTimeoutError};
+
+    use super::*;
+
+    const SOON: Duration = Duration::from_secs(10);
+
+    fn service(start_thread: StartThread) -> &'static TimerService {
+        Box::leak(Box::new(TimerService::new(start_thread)))
+    }
+
+    /// A timer whose thread could not start runs a moment later, once.
+    #[test]
+    fn a_timer_whose_thread_does_not_start_runs_later() {
+        static STARTS: AtomicUsize = AtomicUsize::new(0);
+        let service = service(|name, run| {
+            if name == "plugin-timer" && STARTS.fetch_add(1, Ordering::SeqCst) < 2 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            start_thread(name, run)
+        });
+        service.start().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        let timer = service.after_func(Duration::from_millis(10), move || tx.send(()).unwrap());
+        rx.recv_timeout(SOON).expect("the timer was lost");
+        assert!(start.elapsed() >= 2 * TIMER_THREAD_RETRY_DELAY, "ran after {:?}", start.elapsed());
+        assert_eq!(rx.recv_timeout(SOON), Err(RecvTimeoutError::Disconnected), "the timer ran twice");
+        assert_eq!(STARTS.load(Ordering::SeqCst), 3);
+        assert!(!timer.stop(), "a timer that ran was stopped");
+    }
+
+    /// Stopped while it waits for its thread, it does not run any more.
+    #[test]
+    fn a_timer_that_waits_for_its_thread_can_be_stopped() {
+        static REFUSED: AtomicBool = AtomicBool::new(false);
+        static STOPPED: AtomicBool = AtomicBool::new(false);
+        let service = service(|name, run| {
+            if name == "plugin-timer" && !STOPPED.load(Ordering::SeqCst) {
+                REFUSED.store(true, Ordering::SeqCst);
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            start_thread(name, run)
+        });
+        service.start().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (other_tx, other_rx) = mpsc::channel();
+        let timer = service.after_func(Duration::from_millis(10), move || tx.send(()).unwrap());
+        while !REFUSED.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(timer.stop());
+        assert!(!timer.stop());
+        STOPPED.store(true, Ordering::SeqCst);
+        // Due after the retry of the first one.
+        service.after_func(TIMER_THREAD_RETRY_DELAY + Duration::from_millis(50), move || other_tx.send(()).unwrap());
+        other_rx.recv_timeout(SOON).expect("the other timer was lost");
+        assert_eq!(rx.recv_timeout(SOON), Err(RecvTimeoutError::Disconnected), "a stopped timer ran");
+    }
+
+    /// The thread that waits for the timers did not start: that is an error,
+    /// and the next call tries again. There is only one.
+    #[test]
+    fn the_thread_that_waits_is_tried_again() {
+        static STARTS: AtomicUsize = AtomicUsize::new(0);
+        let service = service(|name, run| {
+            if name == "plugin-timers" && STARTS.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            start_thread(name, run)
+        });
+        assert_eq!(service.start().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        service.start().unwrap();
+        service.start().unwrap();
+        assert_eq!(STARTS.load(Ordering::SeqCst), 2);
+        let (tx, rx) = mpsc::channel();
+        service.after_func(Duration::from_millis(10), move || tx.send(()).unwrap());
+        rx.recv_timeout(SOON).expect("the timer was lost");
+    }
 }

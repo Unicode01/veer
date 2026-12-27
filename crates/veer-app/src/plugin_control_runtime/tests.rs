@@ -968,6 +968,88 @@ fn a_late_fire_does_not_reach_the_next_timer_of_its_name() {
     assert!(js.kv("fired").is_some());
 }
 
+/// Whether the database can say that control_plugin is enabled. The write for
+/// another plugin ends the answer that is kept.
+fn set_plugin_state_readable(js: &JsPlugin, readable: bool) {
+    let enabled = if readable { "1" } else { "'unreadable'" };
+    veer_store::RuleStore::exec(&js.db.db, &format!("UPDATE plugin_states SET enabled = {enabled} WHERE plugin_id = 'control_plugin'"), &[]).unwrap();
+    veer_store::set_plugin_enabled(&js.db.db, "other_plugin", true).unwrap();
+}
+
+/// A timer that comes due while the database does not say whether its plugin
+/// is enabled is not used up: an interval waits for its next period, a
+/// one-shot timer only for a moment.
+#[test]
+fn a_timer_outlives_a_failed_look_at_the_plugin_state() {
+    let js = JsPlugin::new(
+        &control_plugin_manifest(r#"["kv", "timer"]"#),
+        r#"
+exports.onAction = function () {
+  timer.setInterval('interval', 60000, {});
+  timer.setTimeout('once', 60000, {});
+};
+exports.onTimer = function (ctx) { kv.set('fired_' + ctx.timer.name, {value: true}); };
+"#,
+    );
+    veer_store::set_plugin_enabled(&js.db.db, "control_plugin", true).unwrap();
+    js.apply().unwrap();
+    let key = |name: &str| PluginControlTimerKey { plugin_id: "control_plugin".into(), name: name.into() };
+    // Lets a timer come due, and says how long until it is due again, None
+    // when it was not armed again. The new one is stopped: only the test fires.
+    let fire = |name: &str| {
+        let (generation, before) = {
+            let st = js.rt.mu.lock();
+            (st.timers[&key(name)].generation, st.timers[&key(name)].spec.next_fire_at)
+        };
+        js.rt.fire_plugin_timer(&key(name), generation);
+        let st = js.rt.mu.lock();
+        let state = st.timers.get(&key(name)).filter(|state| state.spec.next_fire_at != before)?;
+        state.timer.as_ref()?.stop();
+        state.spec.next_fire_at.map(|at| at.saturating_duration_since(Instant::now()))
+    };
+    let status = |name: &str| veer_store::plugin_runtime_status_or_nil(&js.db.db, "control_plugin", PLUGIN_CONTROL_TIMER_RUNTIME_TARGET, name).unwrap().map(|status| status.status);
+
+    set_plugin_state_readable(&js, false);
+    let (interval, once) = (fire("interval").expect("the interval ended"), fire("once").expect("the one-shot timer was lost"));
+    assert!(interval > Duration::from_secs(30) && interval <= Duration::from_secs(60), "the interval waits {interval:?}");
+    assert!(once <= PLUGIN_CONTROL_TIMER_RETRY_DELAY, "the one-shot timer waits {once:?}");
+    for name in ["interval", "once"] {
+        assert!(js.kv(&format!("fired_{name}")).is_none(), "{name} ran");
+        assert_eq!(status(name).as_deref(), Some(PLUGIN_CONTROL_TIMER_RUNTIME_STATUS_ERR), "{name}");
+    }
+
+    set_plugin_state_readable(&js, true);
+    assert!(fire("interval").is_some(), "the interval ended");
+    assert!(fire("once").is_none(), "the one-shot timer waits again");
+    for name in ["interval", "once"] {
+        assert!(js.kv(&format!("fired_{name}")).is_some(), "{name} did not run");
+        assert_eq!(status(name).as_deref(), Some(PLUGIN_CONTROL_TIMER_RUNTIME_STATUS_OK), "{name}");
+    }
+}
+
+/// The same without a hand on the timers: the interval goes on by itself.
+#[test]
+fn an_interval_goes_on_after_a_failed_look_at_the_plugin_state() {
+    let js = JsPlugin::new(
+        &control_plugin_manifest(r#"["kv", "timer"]"#),
+        "exports.onAction = function () {\n  timer.setInterval('x', 20, {});\n};\nexports.onTimer = function () {\n  kv.set('fired', {value: true});\n};\n",
+    );
+    veer_store::set_plugin_enabled(&js.db.db, "control_plugin", true).unwrap();
+    js.apply().unwrap();
+    let status = || veer_store::plugin_runtime_status_or_nil(&js.db.db, "control_plugin", PLUGIN_CONTROL_TIMER_RUNTIME_TARGET, "x").unwrap();
+    let wait_for_status = |want: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while status().is_none_or(|status| status.status != want) {
+            assert!(Instant::now() < deadline, "timer status {want} not reached");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    set_plugin_state_readable(&js, false);
+    wait_for_status(PLUGIN_CONTROL_TIMER_RUNTIME_STATUS_ERR);
+    set_plugin_state_readable(&js, true);
+    wait_for_status(PLUGIN_CONTROL_TIMER_RUNTIME_STATUS_OK);
+}
+
 /// Go TestPluginGojaControlRejectsMissingTimerPermission.
 #[test]
 fn control_rejects_missing_timer_permission() {
