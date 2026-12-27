@@ -410,6 +410,7 @@ Rules for handlers:
 | `net.link.list` | `net.admin` | `[]` → array of `{name, ifindex, kind, up, oper_state, mac, mtu, addresses, master_name, master_ifindex, statistics}`. `addresses` is `null` when there are none. A pulled cable shows in `oper_state` (`down`, `lower-layer-down`), not in `up`; PPP, tunnels and dummies say `unknown` while they work |
 | `net.link.get` | `net.admin` | `[name]` → the same object; a missing interface is an **error** (`link not found`) |
 | `devices.list` | `devices.read` | `[]` → `{enabled, sampled_at_ms, devices: […]}`; see below |
+| `dataplane.latency.read` | `dataplane.flow_evict` or `dataplane.accounting_read` | `[]` → `{enabled, window_seconds, interfaces: [{interface, samples, late, median_us, p90_us}]}`: how long the TCP handshakes of the clients took in the last one to two minutes (`window_seconds`), by exit interface; only IPv4 through egress NAT that got an answer. `samples` opened within a second, `late` took longer; `median_us` and `p90_us` (microseconds) are missing while `samples` is 0. An exit without any is not in the list, be it idle or dead: this is no health check. Behind a TUN proxy it is the time of the core on this host. `enabled` is `false` and the list empty while config `tcp_latency` is off, which is the default |
 | `plugins.resources.list` | `plugin.resource` | `[plugin, resource]` → array. Needs `"resource_access": [{"plugin": "wan_core", "resource": "status", "methods": ["list"]}]` in `control`; an **error** when that plugin is missing or disabled |
 | `events.publish` | `event` | `["plugin.demo.changed", payload]`; only topics below the own id |
 
@@ -483,7 +484,8 @@ Do not use `worker.call`; it waits for the main instance, which is waiting for i
   "sources": ["table", "neighbour", "lease", "reservation"],
   "upload_bytes": 18234112, "upload_packets": 91200, "upload_dropped": 0, "upload_kbps": 0,
   "download_bytes": 902113280, "download_packets": 640100, "download_dropped": 312, "download_kbps": 10000,
-  "blocked": false, "first_seen": "2026-12-13T02:10:00Z", "last_seen": "2026-12-13T03:41:07Z", "removable": false
+  "blocked": false, "first_seen": "2026-12-13T02:10:00Z", "last_seen": "2026-12-13T03:41:07Z", "removable": false,
+  "tcp_latency": {"samples": 41, "late": 0, "median_us": 21400, "p90_us": 64000}
 }]}
 ```
 
@@ -492,6 +494,7 @@ Do not use `worker.call`; it waits for the main instance, which is waiting for i
 - Show `name` (given by the user), else `hostname` (what the device calls itself), else `mac`. The first two are `""` when there is none.
 - Test `enabled` before you use the rest, for it needs the device table (config `device_table`), which is **off by default**. Without the table `sampled_at_ms` is 0, and the counters, limits, `blocked`, `first_seen` and `last_seen` are 0, `false` and `""`, or what was stored when the table was last on. With it, a device without `table` in `sources` has 0 and `""` as well.
 - `upload_kbps` and `download_kbps` are the limits the user set, 0 for none, not the traffic. The bytes, packets and drops are totals of the Internet traffic: a rate is the difference of two lists divided by the difference of `sampled_at_ms` (Unix time in ms). The totals can fall back, for example when the user deletes the record (`removable` says whether that is possible now), so subtract with `checked_sub`.
+- `tcp_latency` has the times of the device's own TCP handshakes, as in `dataplane.latency.read`. It is there only while config `device_table` and `tcp_latency` are both on, for devices with `table` in `sources`; without a recent connection it is `{"samples": 0, "late": 0}`.
 - The LANs are the bridges on which Veer serves DHCPv4 and the `parent_interface` of egress NAT. Devices elsewhere are not in the list.
 
 **Plan resources.** Declare the resource with its fixed id, `"runtime_update": "manual"` and the methods of a resource only the plugin writes. Write **and delete** with `apply` true, or nothing happens until something else changes, and only what is different: `host.call("resources.set", json!(["forward_rule_plans", key, plan, true, true]))`, `host.call("resources.delete", json!(["forward_rule_plans", key, true]))`.

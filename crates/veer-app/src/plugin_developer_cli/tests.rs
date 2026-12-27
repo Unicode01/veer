@@ -190,6 +190,7 @@ fn guide_names_methods_of_the_contract() {
         .iter()
         .map(|capability| (capability.method.as_str(), capability.permissions.iter().chain(capability.any_permissions.iter()).map(String::as_str).collect()))
         .collect();
+    let either: std::collections::BTreeSet<&str> = contract.control.capabilities.iter().filter(|capability| !capability.any_permissions.is_empty()).map(|capability| capability.method.as_str()).collect();
     let permissions: std::collections::BTreeSet<&str> = methods.values().flatten().copied().collect();
     let families: std::collections::BTreeSet<&str> = methods.keys().filter_map(|method| method.split_once('.')).map(|(family, _)| family).collect();
     // Names with the prefix of a method family that are something else.
@@ -206,7 +207,8 @@ fn guide_names_methods_of_the_contract() {
         let cells: Vec<&str> = line.split(" | ").map(|cell| cell.trim_matches(['|', ' ', '`'])).collect();
         if let [method, permission, _, ..] = cells[..] {
             if let Some(wanted) = methods.get(method) {
-                assert_eq!(wanted.join(", "), permission, "the permission of {method} in docs/PLUGIN-AI.md");
+                let wanted = wanted.join(if either.contains(method) { " or " } else { ", " });
+                assert_eq!(wanted, permission.replace('`', ""), "the permission of {method} in docs/PLUGIN-AI.md");
                 rows += 1;
             }
         }

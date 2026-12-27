@@ -78,15 +78,16 @@ fn the_plugin_guide_shows_the_fields_of_a_device() {
     let guide = include_str!("../../../../docs/PLUGIN-AI.md").replace('\r', "");
     let block = guide.split_once("\n**Devices.** ").and_then(|(_, rest)| rest.split_once("```json\n")).and_then(|(_, rest)| rest.split_once("\n```\n")).expect("the block of devices.list").0;
     let shown: serde_json::Value = serde_json::from_str(block).expect("JSON");
-    // `connections` is counted only for the panel, `tcp_latency` is there
-    // only while the dataplane times the connections.
-    let device = DeviceView { lease: Some(DeviceLease::default()), reservation: Some(DeviceReservation::default()), ..Default::default() };
+    // `connections` is counted only for the panel.
+    let mut latency = crate::tcp_latency::TcpLatencyHistogram::default();
+    latency.buckets[0] = 1;
+    let device = DeviceView { lease: Some(DeviceLease::default()), reservation: Some(DeviceReservation::default()), tcp_latency: Some(latency), ..Default::default() };
     let real = DeviceList { devices: vec![device], ..Default::default() }.to_json();
     let keys = |value: &serde_json::Value| value.as_object().expect("an object").keys().cloned().collect::<std::collections::BTreeSet<_>>();
     assert!(keys(&shown).is_subset(&keys(&real)), "{shown}");
     let (shown, real) = (&shown["devices"][0], &real["devices"][0]);
     assert_eq!(keys(shown), keys(real));
-    for field in ["lease", "reservation"] {
+    for field in ["lease", "reservation", "tcp_latency"] {
         assert_eq!(keys(&shown[field]), keys(&real[field]), "{field}");
     }
     let sources = [crate::device_table::DEVICE_SOURCE_TABLE, crate::device_table::DEVICE_SOURCE_NEIGHBOUR, crate::device_table::DEVICE_SOURCE_LEASE, crate::device_table::DEVICE_SOURCE_RESERVATION];

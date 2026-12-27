@@ -233,6 +233,12 @@ mod tests {
         });
         assert_eq!((view["enabled"].clone(), view["window_seconds"].clone()), (json!(true), json!(100)));
         let items = view["interfaces"].as_array().unwrap();
+        // The fields docs/PLUGIN-AI.md gives plugins.
+        let row = include_str!("../../../docs/PLUGIN-AI.md").lines().find(|line| line.starts_with("| `dataplane.latency.read` |")).expect("the row in docs/PLUGIN-AI.md");
+        let shape = row.split("→ `").nth(1).and_then(|rest| rest.split('`').next()).unwrap();
+        let named: std::collections::BTreeSet<&str> = shape.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|name| !name.is_empty()).collect();
+        let real = view.as_object().unwrap().keys().chain(items[0].as_object().unwrap().keys()).map(String::as_str).collect();
+        assert_eq!(named, real);
         assert_eq!(items.iter().map(|item| (item["interface"].as_str().unwrap(), item["samples"].as_u64().unwrap(), item["late"].as_u64().unwrap())).collect::<Vec<_>>(), [("ppp0", 4, 0), ("wan1", 3, 1)]);
     }
 }
