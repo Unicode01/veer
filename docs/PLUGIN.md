@@ -8,6 +8,8 @@ Plugins are native code: the control plane is a shared library that implements a
 
 ## Quick start
 
+AI coding models start with [PLUGIN-AI.md](PLUGIN-AI.md): one short page with the choice of the mechanism, a skeleton, the rules and the checks. This document is the reference behind it.
+
 Veer supports three kinds of plugins, `control`, `pipeline` and `ui`: `control` is for control plane logic, `pipeline` loads an eBPF dataplane on top of the control plane, and `ui` registers WebUI pages with their resources or actions.
 
 A control plugin from creation to an installable package:
@@ -20,7 +22,7 @@ veer plugin test --source ./my_plugin --format text
 veer plugin pack --source ./my_plugin
 ```
 
-`<SDK>` is the root of the source repository, or `veer-plugin-sdk/` from the unpacked `veer-plugin-sdk.tar.gz`; `--sdk-crate` can be left out when running in the repository root. `build-plugin.sh` compiles the library for the targets listed in the manifest's `control.library` (`x86_64-linux-gnu`, `x86_64-linux-musl`, `aarch64-linux-gnu`, `aarch64-linux-musl`): glibc builds have glibc 2.17 as their lower limit, musl builds link musl dynamically, and both go through `cargo-zigbuild` (`pip install ziglang==0.15.2 cargo-zigbuild`, then `rustup target add` for the target). Without `cargo-zigbuild` only the host's own target can be built, with `cargo`; the wanted targets can also be listed at the end of the command.
+`<SDK>` is the root of the source repository, or `veer-plugin-sdk/` from the unpacked `veer-plugin-sdk.tar.gz`; `--sdk-crate` (and `--sdk-include` of a `pipeline` plugin) can be left out when running in `<SDK>`. `build-plugin.sh` compiles the library for the targets listed in the manifest's `control.library` (`x86_64-linux-gnu`, `x86_64-linux-musl`, `aarch64-linux-gnu`, `aarch64-linux-musl`): glibc builds have glibc 2.17 as their lower limit, musl builds link musl dynamically, and both go through `cargo-zigbuild` (`pip install ziglang==0.15.2 cargo-zigbuild`, then `rustup target add` for the target). Without `cargo-zigbuild` only the host's own target can be built, with `cargo`; the wanted targets can also be listed at the end of the command.
 
 UI plugins and dataplane plugins:
 
@@ -31,7 +33,7 @@ veer plugin build --source ./my_pipeline --architectures all
 veer plugin test --source ./my_pipeline --os linux --architecture amd64 --kernel 6.6.0 --format text
 ```
 
-`veer plugin build` compiles only the eBPF objects; add `--force` explicitly to rebuild over existing output. The JSON result of `plugin init` returns `next_commands`, made for the type of the plugin. `lint/test` print JSON suited to automation by default; during development use `--format text` to see the result of each check. Repositories of external plugins can use the CI template `sdk/plugin/templates/plugin-ci.yml` and `sdk/plugin/ci/verify.sh` of the SDK directly.
+The generated plugin works as it is: `control` and `ui` apply a list of records and answer a query, `ui` with a page for it; `pipeline` binds an XDP hook with a TC fallback to the interfaces of a settings record and reads its counters. `veer plugin build` compiles only the eBPF objects; add `--force` explicitly to rebuild over existing output. The JSON result of `plugin init` returns `next_commands`, made for the type of the plugin. `lint/test` print JSON suited to automation by default; during development use `--format text` to see the result of each check. Repositories of external plugins can use the CI template `sdk/plugin/templates/plugin-ci.yml` and `sdk/plugin/ci/verify.sh` of the SDK directly; `VEER_PLUGIN_CFLAGS` adds flags for clang, such as `-mcpu=v1` for kernels before 5.12.
 
 ## Basic structure
 
@@ -131,7 +133,7 @@ For logical nodes the more explicit entries are recommended:
 - `pipeline_nodes` (`pipeline.node({id, description})`): declares a node of the purely logical veer chain, without a Linux interface.
 - `handoffs` (`pipeline.handoff({id, type, description})`): declares an adapter to the system, usually a bridge, veth, tun or the management of local routes.
 - `pipeline_attach` (`pipeline.attach({direction, attach, priority, program, interfaces})`): declares which logical veer chain and which TC ingress/egress attach point an eBPF program belongs to; Veer arranges before and after the core and the tail call slots by the core priority. An entry can also declare with `policy` which fields of the policy record it writes (see "Policy record ABI v1"), and with `flow_cache: "new_flows"` that the hook only needs to see new connections (see "Hooks that only see new connections (`flow_cache`)").
-- `virtual_interfaces` and `hooks` (`plugin.virtualInterface()`, `hooks.attach()`) still work, but only as compatible, low-level entries.
+- `virtual_interfaces` and `hooks` (`plugin.virtualInterface()`, `hooks.attach()`) are the low-level entries: `hooks` is for XDP and Netfilter, and for TC hooks with `before`, `after` or `packet_metadata`, which `pipeline_attach` does not have.
 
 ### How host APIs are called
 
@@ -184,7 +186,7 @@ To keep state inside the instance across a plugin update, set `control.upgrade_s
 
 For the switch Veer pauses new calls to the plugin, drains the requests in flight, calls `onUpgradeSnapshot` in the old instance and then `onUpgradeRestore` in the candidate; only when everything succeeded is ownership of the instance switched atomically. On failure the candidate is dropped and the old instance goes on. Restore is not called when there is no state to hand over, as at the first start. `ctx.upgrade` contains `protocol_version`, `phase`, `scope`, `worker_name`, `from_version`, `to_version`, `state`, `timers` and `sockets`. Every snapshot must be a JSON value of at most 256 KiB. In the snapshot and restore phases only `log.*` is allowed; KV, resource, blob, timer, worker, network, registration and eBPF map APIs are all forbidden, so that a failed candidate leaves no side effects outside. Once restore is implemented, timers held by the host keep their generation and their time of firing, and socket handles are transferred when the candidate still declares the same `net.tcp`/`net.udp` permissions and `net_access`. An ordinary reconcile keeps the private maps of objects that have not changed; when the bytes of an object change, a map keeps its FD only when the old and the new version both declare the same `state_maps policy=preserve`, the `schema_version` is the same and the map spec is compatible. The snapshot of the instance and the state of dataplane maps are two separate contracts, and neither replaces the other.
 
-With the `worker` permission, `worker.call(name, handler, payload)` calls a handler synchronously and `worker.dispatch(name, handler, payload)` delivers one asynchronously. For native plugins `worker.call` runs in the main instance, while `worker.dispatch` runs in another instance of the plugin, so blocking work such as HTTP probes does not hold up the event queue of the main instance. A plugin can have at most 256 worker requests and 16 MiB of worker payload at a time, and calls beyond that fail at once; `worker.stats()` returns the current values, the peaks, the number of refusals and the limits.
+With the `worker` permission, `worker.dispatch(name, handler, payload)` delivers a call of a handler asynchronously. It runs in another instance of the plugin, so blocking work such as HTTP probes does not hold up the event queue of the main instance. Native plugins must not use the synchronous `worker.call(name, handler, payload)`: it is meant for the main instance, which is waiting for the call itself, so it ends in a timeout and the worker process is stopped. A plugin can have at most 256 worker requests and 16 MiB of worker payload at a time, and calls beyond that fail at once; `worker.stats()` returns the current values, the peaks, the number of refusals and the limits.
 
 ### Service threads (`veer_plugin::service`)
 
@@ -540,7 +542,7 @@ Durable events wake the subscription when they are published, when a delivery co
 
 A plugin can only see its own dead letters with `events.deadLetters()`, put a dead one back to pending with `events.retry(deliveryId)` or explicitly discard it with `events.discard(deliveryId)`; it cannot delete pending events that still wait for delivery. Administrators can filter, retry and discard (after a confirmation) the dead letters of all plugins on the plugin management page, or use the `/api/plugin-event-dead-letters` endpoints. A retry reuses the original `delivery_id`, payload and idempotency context and does not publish again or create a second event; handlers should still use `ctx.event.delivery_id` for idempotency downstream. All changes by administrators are written to the plugin audit log.
 
-The runtime checks both the topic namespace and the real source of a publication, so authorization cannot be bypassed by forging `plugin.<other plugin>.*`. The system events are `net.link`, `net.addr`, `net.neigh`, `net.route`, `net.rule`, `net.offload`, `process.state`, `resource.changed`, `plugin.lifecycle` and `readonly.changed` (see [Read-only mode](#read-only-mode)). Network events require `net.admin` and `net_access: link.read` for the interface; a multipath route is delivered only when all interfaces involved are authorized and resolved completely. `net.rule` is the addition or removal of policy rules (the payload has `operation`, `family`, `table`, `priority` and `action`, and also `iif`/`oif` when the rule has input or output interfaces), with the same authorization as writing rules: a rule with interfaces requires `rule.write` on them, and one without requires any `rule.write`. `net.offload` is a change of a device's offload features (`interface`, `ifindex`), whether it comes from ethtool, from an ioctl or from the host itself; it depends on the kernel's ethtool netlink (from Linux 5.6 on), and older kernels do not deliver it. Both correspond to the feature `control.net_policy_events.v1`. `process.state` is delivered to the plugin that started a managed process when the process enters a new state (`id`, `state`, `pid`, `starts`, `exit_code`, `started_at`); the states are `exited`, `backoff`, `running`, `stopped` and `failed`, and the feature is `control.process_events.v1`. Before subscribing, `plugin.host().available_features` tells whether the host provides them; older hosts refuse unknown system topics. When network events may have been lost (a new subscription after the netlink subscription was interrupted, an overflow of the buffer of the rule or offload listener, a network event dropped because the subscription queue was full, a network subscription that has just started and missed earlier changes), the host delivers `{"operation":"resync","reason":...}` on `net.link` (or on the concrete net topic that was subscribed to). It has no interface name and goes to all network subscriptions with `net.admin`; on receiving it, compare everything with the current state of the kernel instead of handling only one interface.
+The runtime checks both the topic namespace and the real source of a publication, so authorization cannot be bypassed by forging `plugin.<other plugin>.*`. The system events are `net.link`, `net.addr`, `net.neigh`, `net.route`, `net.rule`, `net.offload`, `process.state`, `resource.changed`, `plugin.lifecycle` and `readonly.changed` (see [Read-only mode](#read-only-mode)). Network events require `net.admin` and `net_access: link.read` for the interface; a multipath route is delivered only when all interfaces involved are authorized and resolved completely. `net.rule` is the addition or removal of policy rules (the payload has `operation`, `family`, `table`, `priority` and `action`, and also `iif`/`oif` when the rule has input or output interfaces), with the same authorization as writing rules: a rule with interfaces requires `rule.write` on them, and one without requires any `rule.write`. `net.offload` is a change of a device's offload features (`interface`, `ifindex`), whether it comes from ethtool, from an ioctl or from the host itself; it depends on the kernel's ethtool netlink (from Linux 5.6 on), and older kernels do not deliver it. Both correspond to the feature `control.net_policy_events.v1`. `process.state` is delivered to the plugin that started a managed process when the process enters a new state (`id`, `state`, `pid`, `starts`, `exit_code`, `started_at`); the states are `exited`, `backoff`, `running`, `stopped` and `failed`, and the feature is `control.process_events.v1`. Before subscribing, `plugin.host().available_features` tells whether the host provides them; older hosts refuse unknown system topics. When network events may have been lost (a new subscription after the netlink subscription was interrupted, an overflow of the buffer of the rule or offload listener, a network event dropped because the subscription queue was full, a network subscription that has just started and missed earlier changes), the host delivers `{"operation":"resync","reason":...}` on `net.link` (or on the concrete net topic that was subscribed to). It has no interface name. After an interrupted netlink subscription and an overflow of the rule or offload listener it is published on `net.link` only, so a plugin that follows another net topic should subscribe to `net.link` as well (or to `net` with `match: "prefix"`); on receiving it, compare everything with the current state of the kernel instead of handling only one interface.
 
 ## WebUI and plugin communication
 
@@ -798,7 +800,7 @@ TC `observe` plugins attached directly to interfaces with `hooks.attach()` are u
 - `pipeline.node()` / `plugin.virtualInterface()` only describe logical nodes or capabilities; they create no network interface and have no ifindex.
 - `pipeline.attach({ interfaces: [...] })` defines both where the dispatcher is attached and the allowlist on which the hook runs; even when other rules or plugins attach the dispatcher to the same group of interfaces, the hook does not run outside its declared range. It does not turn a vtap into a netdev.
 - By default an interface with a TC plugin hook on its ingress does not use the flow cache, and the hook sees every packet that comes in. A `pre_forward` hook that only decides about new connections can declare `flow_cache: "new_flows"` and then no longer turns the cache off, see "Hooks that only see new connections (`flow_cache`)" below.
-- Dynamic TC/XDP adapters can set `binding_required: true` and declare `dataplane.hook_bindings.v1` in `compatibility.features`. Then the `hook_bindings` resource has to be declared, and the hook is attached only with an enabled record for it that has a valid, non-empty `interfaces`; when the record is missing, disabled, damaged or cannot be read, the hook is not attached and does not fall back to global or to the static `interfaces`. Hooks without this flag keep their old meaning.
+- Dynamic TC/XDP adapters can set `binding_required: true` and declare `dataplane.hook_bindings.v1` in `compatibility.features`. Then the `hook_bindings` resource has to be declared, and the hook is attached only with an enabled record for it that has a valid, non-empty `interfaces`; when the record is missing, disabled, damaged or cannot be read, the hook is not attached and does not fall back to global or to the static `interfaces`. Bound interfaces that do not exist are skipped as long as another one is attached, and are attached a few seconds after they appear. When none of them exists, a write with `apply` fails, the record is stored all the same, and nothing is attached when one appears: the plugin has to follow `net.link` and write the binding again, as the `pipeline` scaffold of `veer plugin init` does. Hooks without this flag keep their old meaning.
 - A `hook_bindings` record can have `idle_maps: ["map_a", …]` (runtime feature `dataplane.idle_maps.v1`, SDK contract 40): it lists maps of the hook's object that no feature uses at the moment. The host creates them with 1 entry, so a large table (an LRU hash, for example, takes all its memory when it is created) takes no memory until the feature is turned on. It works only for hash, LRU hash, per-CPU hash and LPM trie; other types and maps shared by the host are ignored. When an object has several hooks, the record of every hook has to list the map. After a name is removed from the record, the host rebuilds the map with its original size in the same reconcile (starting empty) and keeps the other maps as usual; the other way round it is the same, and the contents are dropped when a name is added. So change the binding first and write the configuration that uses the map afterwards. Lookups of these maps in a program find nothing, and updates push each other out: list only maps that really no code path uses. Older hosts ignore this field; in a hot restart to an older host with maps of 1 entry, the older host finds that the sizes do not match and starts all maps of the object empty, and the plugin writes them again.
 - A `hook_bindings` record of a TC hook can have `output_interface: "eth0"` (runtime feature `dataplane.hook_output.v1`, SDK contract 43): the interface the hook sends the frames it takes to, such as the physical port under a tunnel or a PPPoE session. The host follows it when it decides whether device limits can wait in a queue (`docs/DEVICES.md` 3.6): for an ingress hook on one end of a veth pair, what the other end sends leaves by this interface; for an egress hook, what its own interface sends. It is a statement about the hook, not an instruction: it changes neither where packets go nor any permission.
 - `vtolocal` uses a single dummy to connect to the Linux network stack; the direct mode of `wan_core` uses a dummy, `segmented_veth` creates a local/pipeline veth pair, and `direct_gro` uses the single `veerwan` from the helper. All of these are explicit L3 or segmentation boundaries, not logical veer nodes.
@@ -824,10 +826,13 @@ The recommended way is to declare the intent in `pipeline_attach` of the manifes
     "program": "observer:tc_post",
     "mode": "observe",
     "context": ["tc_plugin_ctx_v4", "tc_plugin_ctx_v6"]
-  },
+  }
+],
+"hooks": [
   {
     "id": "firewall-after-decap",
-    "direction": "forward",
+    "engine": "tc",
+    "stage": "pre_forward",
     "priority": 200,
     "after": ["pppoe_client/pppoe-ingress"],
     "before": ["packet_observer/capture"],
@@ -836,6 +841,8 @@ The recommended way is to declare the intent in `pipeline_attach` of the manifes
   }
 ]
 ```
+
+`before`, `after` and `packet_metadata` exist only in `hooks`, which names the concrete stage with `stage`; an entry of `pipeline_attach` with one of them is refused at registration.
 
 The current TC pipeline covers:
 
@@ -875,9 +882,10 @@ Within one concrete stage, `before/after` can declare constraints by the fully q
 TC hooks on the same packet can exchange small structures of a fixed maximum size through `packet_metadata`, without changing the packet or adding a round trip to the control plane:
 
 ```json
-"pipeline_attach": [{
+"hooks": [{
   "id": "classify",
-  "direction": "forward",
+  "engine": "tc",
+  "stage": "pre_forward",
   "priority": 100,
   "program": "classifier:tc_classify",
   "packet_metadata": [{
@@ -1138,7 +1146,7 @@ A TC object that enters the `veer` pipeline must declare the shared prog-array m
 
 Only trusted eBPF objects should be loaded in production. The service checks path, size, sha256, program type and section, but cannot prove that a third-party program never changes or drops packets.
 
-When a stable or preview plugin registers an object or a UI entry, it must declare the sha256. With `variants`, the fallback and the artifact of every architecture must exist and each must declare its own correct SHA256; stage and lint check the path, size, hash, ELF, program section/type and state maps of every one, not only of the host's architecture. When an object or UI entry of the manifest leaves out `sha256`, the host computes the digest from the file that comes with the plugin and checks it again when loading; the artifacts of `variants` have a digest per architecture and have to be written out.
+When a stable or preview plugin registers an object or a UI entry, it must declare the sha256. With `variants`, the fallback and the artifact of every architecture must exist and each must declare its own correct SHA256; staging and `veer plugin test` check the path, size, hash, ELF, program section/type and state maps of every one, not only of the host's architecture. When an object or UI entry of the manifest leaves out `sha256`, the host computes the digest from the file that comes with the plugin and checks it again when loading; the artifacts of `variants` have a digest per architecture and have to be written out.
 
 To keep connection tables or tunnel state across versions of an object, a state contract for its private maps has to be declared in the object's entry (the arguments of `ebpf.loadObject()`):
 
@@ -1208,7 +1216,7 @@ int xdp_filter(struct xdp_md *xdp)
 	struct veer_packet pkt;
 	struct veer_l2_info l2;
 
-	if (!veer_packet_from_xdp(xdp, &pkt) || veer_parse_l2(&pkt, &l2) < 0)
+	if (!veer_packet_from_xdp(xdp, &pkt) || !veer_parse_l2(&pkt, &l2))
 		return VEER_XDP_PASS;
 	if (should_drop(&pkt, &l2))
 		return VEER_XDP_DROP;
@@ -1320,7 +1328,7 @@ The response body is read into memory as a whole, and a request fails when it ex
 
 `net.dns.lookup()` supports `A/AAAA/IP/TXT/MX/SRV/CNAME/PTR` and lets you choose a UDP/TCP resolver, interface, namespace, source address and timeout. The number and total size of DNS answers are limited by the host; for both HTTP and DNS the main process opens the socket, and a plugin worker never gets a network FD. The corresponding features are `control.http_client.v1` and `control.dns_client.v1`.
 
-Lengths are checked against the limit of each field (in bytes, after removing spaces at both ends): `url` of `net.http.request` is at most 4096 bytes, which covers percent-encoded Chinese, node names with emoji and subscription links; `name` of `net.dns.lookup` is at most 253 bytes, optionally with one more `.` at the end, and every label at most 63 bytes; `name` of `files.*` is at most 128 bytes. Beyond that the error is `<field> exceeds <limit> bytes`, and for a missing or empty field `<field> is required`. Identifier fields such as interface names, handles, ids and versions are at most 64 bytes. Hosts before v0.7.0 also limited `url`, the DNS `name` and the file `name` to 64 bytes and wrongly reported `url is required` beyond that.
+Lengths are checked against the limit of each field (in bytes, after removing spaces at both ends): `url` of `net.http.request` is at most 4096 bytes, which covers percent-encoded Chinese, node names with emoji and subscription links; `name` of `net.dns.lookup` is at most 253 bytes, optionally with one more `.` at the end, and every label at most 63 bytes; `name` of `files.*` is at most 128 bytes. Beyond that the error is `<field> exceeds <limit> bytes`, and for a missing or empty field `<field> is required`. Identifier fields such as handles, ids and versions are at most 64 bytes, interface names 15. Hosts before v0.7.0 also limited `url`, the DNS `name` and the file `name` to 64 bytes and wrongly reported `url is required` beyond that.
 
 ```json
 {

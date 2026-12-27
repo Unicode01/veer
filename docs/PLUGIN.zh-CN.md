@@ -8,6 +8,8 @@
 
 ## 快速开始
 
+AI 编程模型从 [PLUGIN-AI.md](PLUGIN-AI.md)（英文）开始：短短一页，讲机制怎么选、骨架、规则和检查。本文是它背后的参考手册。
+
 Veer 支持 `control`、`pipeline` 和 `ui` 三种插件类型：`control` 用于控制面逻辑，`pipeline` 在控制面的基础上加载 eBPF 数据面，`ui` 用于注册 WebUI 页面和相关资源或动作。
 
 控制面插件从创建到可安装包：
@@ -20,7 +22,7 @@ veer plugin test --source ./my_plugin --format text
 veer plugin pack --source ./my_plugin
 ```
 
-`<SDK>` 是源码仓库根目录，或解开的 `veer-plugin-sdk.tar.gz` 中的 `veer-plugin-sdk/`；在仓库根目录运行时可省略 `--sdk-crate`。`build-plugin.sh` 按 manifest `control.library` 列出的目标（`x86_64-linux-gnu`、`x86_64-linux-musl`、`aarch64-linux-gnu`、`aarch64-linux-musl`）编译库：glibc 构建以 glibc 2.17 为下限，musl 构建动态链接 musl，两者都通过 `cargo-zigbuild`（`pip install ziglang==0.15.2 cargo-zigbuild`，再 `rustup target add` 对应目标）。没有 `cargo-zigbuild` 时只能用 `cargo` 构建本机目标；也可以在命令末尾只列出需要的目标。
+`<SDK>` 是源码仓库根目录，或解开的 `veer-plugin-sdk.tar.gz` 中的 `veer-plugin-sdk/`；在 `<SDK>` 目录里运行时可省略 `--sdk-crate`（以及 `pipeline` 插件的 `--sdk-include`）。`build-plugin.sh` 按 manifest `control.library` 列出的目标（`x86_64-linux-gnu`、`x86_64-linux-musl`、`aarch64-linux-gnu`、`aarch64-linux-musl`）编译库：glibc 构建以 glibc 2.17 为下限，musl 构建动态链接 musl，两者都通过 `cargo-zigbuild`（`pip install ziglang==0.15.2 cargo-zigbuild`，再 `rustup target add` 对应目标）。没有 `cargo-zigbuild` 时只能用 `cargo` 构建本机目标；也可以在命令末尾只列出需要的目标。
 
 UI 插件与数据面插件：
 
@@ -31,7 +33,7 @@ veer plugin build --source ./my_pipeline --architectures all
 veer plugin test --source ./my_pipeline --os linux --architecture amd64 --kernel 6.6.0 --format text
 ```
 
-`veer plugin build` 只编译 eBPF object；后续重建已有输出时显式加 `--force`。`plugin init` 的 JSON 结果会返回按当前插件类型生成的 `next_commands`。`lint/test` 默认输出适合自动化处理的 JSON，开发时使用 `--format text` 查看逐项检查结果。外部插件仓库可直接使用 SDK 中的 CI 模板 `sdk/plugin/templates/plugin-ci.yml` 与 `sdk/plugin/ci/verify.sh`。
+生成的插件直接可用：`control` 和 `ui` 应用一组记录并回答一个查询，`ui` 另带对应的页面；`pipeline` 把带 TC fallback 的 XDP Hook 绑定到设置记录里的接口，并读取它的计数器。`veer plugin build` 只编译 eBPF object；后续重建已有输出时显式加 `--force`。`plugin init` 的 JSON 结果会返回按当前插件类型生成的 `next_commands`。`lint/test` 默认输出适合自动化处理的 JSON，开发时使用 `--format text` 查看逐项检查结果。外部插件仓库可直接使用 SDK 中的 CI 模板 `sdk/plugin/templates/plugin-ci.yml` 与 `sdk/plugin/ci/verify.sh`；`VEER_PLUGIN_CFLAGS` 可追加 clang 参数，例如面向 5.12 之前内核的 `-mcpu=v1`。
 
 ## 基本结构
 
@@ -131,7 +133,7 @@ Veer 在加载插件库或 eBPF 前检查宿主 runtime、控制 API ABI、TC pi
 - `pipeline_nodes`（`pipeline.node({id, description})`）：声明纯 veer 逻辑链节点，不创建 Linux 接口。
 - `handoffs`（`pipeline.handoff({id, type, description})`）：声明系统接入适配器，通常对应 bridge、veth、tun 或本机路由管理。
 - `pipeline_attach`（`pipeline.attach({direction, attach, priority, program, interfaces})`）：声明 eBPF 程序应进入哪条 veer 逻辑链和 TC ingress/egress 挂载点；Veer 根据 core priority 自动编排 core 前后和 tail-call slot。条目还可以用 `policy` 声明写哪些策略记录字段（见“策略记录 ABI v1”），用 `flow_cache: "new_flows"` 声明 Hook 只需要看新连接（见“只看新连接的 Hook（`flow_cache`）”）。
-- `virtual_interfaces` 与 `hooks`（`plugin.virtualInterface()`、`hooks.attach()`）仍可用，但只作为兼容/低层入口。
+- `virtual_interfaces` 与 `hooks`（`plugin.virtualInterface()`、`hooks.attach()`）是低层入口：`hooks` 用于 XDP 和 Netfilter，以及需要 `before`、`after` 或 `packet_metadata` 的 TC Hook，`pipeline_attach` 没有这几个字段。
 
 ### 宿主 API 的调用方式
 
@@ -184,7 +186,7 @@ Veer 用 inotify 监视插件源目录，目录有变化时最迟约 2 秒后在
 
 切换时 Veer 会暂停该插件的新调用，排空在途请求，在旧实例调用 `onUpgradeSnapshot`，再在候选实例调用 `onUpgradeRestore`；全部成功后才原子替换实例所有权。失败会丢弃候选并继续使用旧实例。首次启动没有可交接的状态时不调用 restore。`ctx.upgrade` 包含 `protocol_version`、`phase`、`scope`、`worker_name`、`from_version`、`to_version`、`state`、`timers` 和 `sockets`。每个 snapshot 必须是 JSON 值且不超过 256 KiB。snapshot/restore 阶段只允许 `log.*`；KV、resource、blob、timer、worker、network、注册 API 与 eBPF map API 均被禁止，避免候选失败后留下外部副作用。实现 restore 后，宿主持有的 timer 会保持原 generation 和触发时间，socket 句柄会在候选仍声明相同 `net.tcp`/`net.udp` 权限及 `net_access` 时转移。普通 reconcile 会继续持有未变化 object 的现有私有 map；object 字节变化时，只有旧、新版本都声明相同 `state_maps policy=preserve`、`schema_version` 相同且 map spec 兼容的 map 才会复用原 FD。实例 snapshot 与 dataplane map 状态是两套独立契约，不能互相替代。
 
-声明 `worker` 权限后，`worker.call(name, handler, payload)` 同步调用、`worker.dispatch(name, handler, payload)` 异步投递一个 handler。原生插件的 `worker.call` 在主实例中执行；`worker.dispatch` 在该插件的另一个实例中执行，所以 HTTP 探测这类阻塞工作不会挡住主实例的事件队列。每个插件最多同时保留 256 个 worker 请求和 16 MiB worker payload，超限调用会立即失败；`worker.stats()` 返回当前值、峰值、拒绝次数和上限。
+声明 `worker` 权限后，`worker.dispatch(name, handler, payload)` 异步投递一个 handler。它在该插件的另一个实例中执行，所以 HTTP 探测这类阻塞工作不会挡住主实例的事件队列。原生插件不要使用同步的 `worker.call(name, handler, payload)`：它要由主实例执行，而主实例正在等这次调用，结果只会超时，工作进程随之被停止。每个插件最多同时保留 256 个 worker 请求和 16 MiB worker payload，超限调用会立即失败；`worker.stats()` 返回当前值、峰值、拒绝次数和上限。
 
 ### 服务线程（`veer_plugin::service`）
 
@@ -540,7 +542,7 @@ for op in js::array(&host.call("operations.list", json!([{"resumable": true, "li
 
 插件只能通过 `events.deadLetters()` 查看自己的死信，通过 `events.retry(deliveryId)` 把 dead 状态恢复为 pending，或通过 `events.discard(deliveryId)` 明确丢弃；不能删除仍在等待投递的 pending 事件。管理员可在插件管理页统一筛选、重试和确认丢弃所有插件死信，也可使用 `/api/plugin-event-dead-letters` 系列接口。重试复用原 `delivery_id`、payload 和幂等上下文，不会重新发布或生成第二条事件；handler 仍应使用 `ctx.event.delivery_id` 实现下游幂等。所有管理员变更都会写入插件审计日志。
 
-运行时同时校验 topic 命名空间和真实发布来源，不能通过伪造 `plugin.<其他插件>.*` 绕过授权。系统事件包括 `net.link`、`net.addr`、`net.neigh`、`net.route`、`net.rule`、`net.offload`、`process.state`、`resource.changed`、`plugin.lifecycle` 和 `readonly.changed`（见[只读模式](#只读模式)）。网络事件要求 `net.admin` 以及对应接口的 `net_access: link.read`；多路径路由只有在全部相关接口均获授权且接口解析完整时才会投递。`net.rule` 是策略规则的增删（payload 含 `operation`、`family`、`table`、`priority`、`action`，规则带入出接口时另含 `iif`/`oif`），授权与写规则一致：带接口的规则要求对这些接口有 `rule.write`，不带接口的要求任一 `rule.write`。`net.offload` 是设备 offload 功能的变化（`interface`、`ifindex`），无论变化来自 ethtool、ioctl 还是宿主自己；它依赖内核的 ethtool netlink（Linux 5.6 起），更早的内核不会投递。两者对应 feature `control.net_policy_events.v1`。`process.state` 在插件托管进程进入新状态时投递给启动它的插件（`id`、`state`、`pid`、`starts`、`exit_code`、`started_at`），状态包括 `exited`、`backoff`、`running`、`stopped` 和 `failed`，对应 feature `control.process_events.v1`。订阅前可用 `plugin.host().available_features` 判断宿主是否提供；旧宿主会拒绝未知的系统 topic。网络事件可能丢失时（netlink 订阅中断后重新订阅、规则或 offload 监听的缓冲区溢出、订阅队列满了丢弃了网络事件、网络订阅刚启动而错过了此前的变化），宿主会在 `net.link`（订阅具体 net topic 时为该 topic）上投递 `{"operation":"resync","reason":...}`。它不带接口名，投递给所有具备 `net.admin` 的网络订阅；收到后应按内核当前状态全量核对，而不是只处理某个接口。
+运行时同时校验 topic 命名空间和真实发布来源，不能通过伪造 `plugin.<其他插件>.*` 绕过授权。系统事件包括 `net.link`、`net.addr`、`net.neigh`、`net.route`、`net.rule`、`net.offload`、`process.state`、`resource.changed`、`plugin.lifecycle` 和 `readonly.changed`（见[只读模式](#只读模式)）。网络事件要求 `net.admin` 以及对应接口的 `net_access: link.read`；多路径路由只有在全部相关接口均获授权且接口解析完整时才会投递。`net.rule` 是策略规则的增删（payload 含 `operation`、`family`、`table`、`priority`、`action`，规则带入出接口时另含 `iif`/`oif`），授权与写规则一致：带接口的规则要求对这些接口有 `rule.write`，不带接口的要求任一 `rule.write`。`net.offload` 是设备 offload 功能的变化（`interface`、`ifindex`），无论变化来自 ethtool、ioctl 还是宿主自己；它依赖内核的 ethtool netlink（Linux 5.6 起），更早的内核不会投递。两者对应 feature `control.net_policy_events.v1`。`process.state` 在插件托管进程进入新状态时投递给启动它的插件（`id`、`state`、`pid`、`starts`、`exit_code`、`started_at`），状态包括 `exited`、`backoff`、`running`、`stopped` 和 `failed`，对应 feature `control.process_events.v1`。订阅前可用 `plugin.host().available_features` 判断宿主是否提供；旧宿主会拒绝未知的系统 topic。网络事件可能丢失时（netlink 订阅中断后重新订阅、规则或 offload 监听的缓冲区溢出、订阅队列满了丢弃了网络事件、网络订阅刚启动而错过了此前的变化），宿主会在 `net.link`（订阅具体 net topic 时为该 topic）上投递 `{"operation":"resync","reason":...}`。它不带接口名。netlink 订阅中断后重新订阅、规则或 offload 监听的缓冲区溢出时，它只在 `net.link` 上发布，所以订阅其他 net topic 的插件应同时订阅 `net.link`（或以 `match: "prefix"` 订阅 `net`）；收到后应按内核当前状态全量核对，而不是只处理某个接口。
 
 ## WebUI 和插件通信
 
@@ -798,7 +800,7 @@ F.onLocaleChange(function () {
 - `pipeline.node()` / `plugin.virtualInterface()` 只描述逻辑节点或能力，不会创建系统网卡，也没有 ifindex。
 - `pipeline.attach({ interfaces: [...] })` 同时定义 dispatcher 挂载目标和该 Hook 的执行白名单；即使其他规则或插件也让 dispatcher 挂在同一组接口上，该 Hook 也不会在声明范围外执行。它不会把 vtap 落成 netdev。
 - 入口挂了 TC 插件 Hook 的接口默认不使用连接缓存，Hook 看到进来的每个包。只按新连接做决定的 `pre_forward` Hook 可以声明 `flow_cache: "new_flows"`，不再让缓存关闭，见下文“只看新连接的 Hook（`flow_cache`）”。
-- 动态 TC/XDP 适配器可设置 `binding_required: true`，并在 `compatibility.features` 声明 `dataplane.hook_bindings.v1`。此时必须声明 `hook_bindings` 资源并提供启用、含有效非空 `interfaces` 的对应 Hook 记录才能挂载；记录缺失、禁用、损坏或读取失败时不挂载，不回退到全局或静态 `interfaces`。未设置此标记的 Hook 保持原有语义。
+- 动态 TC/XDP 适配器可设置 `binding_required: true`，并在 `compatibility.features` 声明 `dataplane.hook_bindings.v1`。此时必须声明 `hook_bindings` 资源并提供启用、含有效非空 `interfaces` 的对应 Hook 记录才能挂载；记录缺失、禁用、损坏或读取失败时不挂载，不回退到全局或静态 `interfaces`。只要还有一个接口已挂载，绑定中不存在的接口就先跳过，出现几秒后自动挂上。绑定的接口全都不存在时，带 `apply` 的写入会失败，但记录仍会保存，之后接口出现也不会自动挂载：插件需要跟踪 `net.link` 并重新写入绑定，`veer plugin init` 的 `pipeline` 脚手架就是这样做的。未设置此标记的 Hook 保持原有语义。
 - `hook_bindings` 记录可以写 `idle_maps: ["map_a", …]`（运行时特性 `dataplane.idle_maps.v1`，SDK contract 40）：列出 Hook 所在 object 里眼下没有功能用到的 map。宿主按 1 项创建它们，大表（例如 LRU 哈希，建立时就占满内存）在功能打开之前不占内存。只对 hash、LRU hash、per-CPU hash 和 LPM trie 有效，其他类型和宿主共享的 map 忽略。同一个 object 有多个 Hook 时，每个 Hook 的记录都列出它才生效。名字从记录里去掉后，宿主在同一次 reconcile 里按原来的大小重建它（从空表开始），其余 map 照常保留；反过来也一样，列进去时丢弃内容。所以先改绑定、再写用到它的配置。程序里对这些 map 的查找会落空，更新会互相挤掉：只列真的没有代码路径会用的。旧宿主忽略这个字段；带着 1 项的 map 热重启到旧宿主时，旧宿主会因为大小不符而让这个 object 的全部 map 从空表开始，由插件重新写入。
 - TC Hook 的 `hook_bindings` 记录可以写 `output_interface: "eth0"`（运行时特性 `dataplane.hook_output.v1`，SDK contract 43）：Hook 把它接走的帧发往哪个接口，例如隧道或 PPPoE 会话下面的物理口。宿主判断终端限速能否排队时会顺着它看（`docs/DEVICES.md` 3.6）：挂在 veth 一端入方向的 Hook，指另一端发出的包从这个接口出去；挂在出方向的 Hook，指它所在接口发出的包。它只是对 Hook 的说明，不是指令：不改变包的去向，也不涉及任何权限。
 - `vtolocal` 使用单个 dummy 接入 Linux 协议栈；`wan_core` 的 direct 模式使用 dummy，`segmented_veth` 创建 local/pipeline veth 对，`direct_gro` 使用 helper 提供的单个 `veerwan`。它们都是显式 L3/分段边界，不是逻辑 veer 节点。
@@ -824,10 +826,13 @@ F.onLocaleChange(function () {
     "program": "observer:tc_post",
     "mode": "observe",
     "context": ["tc_plugin_ctx_v4", "tc_plugin_ctx_v6"]
-  },
+  }
+],
+"hooks": [
   {
     "id": "firewall-after-decap",
-    "direction": "forward",
+    "engine": "tc",
+    "stage": "pre_forward",
     "priority": 200,
     "after": ["pppoe_client/pppoe-ingress"],
     "before": ["packet_observer/capture"],
@@ -836,6 +841,8 @@ F.onLocaleChange(function () {
   }
 ]
 ```
+
+`before`、`after` 和 `packet_metadata` 只能写在 `hooks` 里，它用 `stage` 指明具体阶段；`pipeline_attach` 条目带上其中任何一个，注册时都会被拒绝。
 
 当前 TC pipeline 已覆盖：
 
@@ -875,9 +882,10 @@ PPPoE 路径出站使用 `local0 -> pipeline peer TC ingress -> PPPoE stage -> p
 同一包上的 TC Hook 可通过 `packet_metadata` 交换固定上限的小型结构，不必修改包或增加控制面往返：
 
 ```json
-"pipeline_attach": [{
+"hooks": [{
   "id": "classify",
-  "direction": "forward",
+  "engine": "tc",
+  "stage": "pre_forward",
   "priority": 100,
   "program": "classifier:tc_classify",
   "packet_metadata": [{
@@ -1138,7 +1146,7 @@ host.call("dataplane.flows.evict", json!([{"client_ip": "192.168.1.20", "egress_
 
 生产环境只应加载可信 eBPF object。服务会校验路径、大小、sha256、program type 和 section，但不能证明第三方程序一定不会改包或丢包。
 
-stable/preview 插件注册 object 或 UI 入口时必须声明 sha256。包含 `variants` 时，fallback 和每一个架构 artifact 都必须存在并分别声明正确 SHA256；stage/lint 会逐项检查路径、大小、hash、ELF、program section/type 和 state map，而不是只验证当前宿主架构。manifest 中的 object 或 UI 条目省略 `sha256` 时，宿主按插件随附的文件计算摘要并在加载时复核；`variants` 的每个架构产物摘要不同，需要逐项写明。
+stable/preview 插件注册 object 或 UI 入口时必须声明 sha256。包含 `variants` 时，fallback 和每一个架构 artifact 都必须存在并分别声明正确 SHA256；stage 和 `veer plugin test` 会逐项检查路径、大小、hash、ELF、program section/type 和 state map，而不是只验证当前宿主架构。manifest 中的 object 或 UI 条目省略 `sha256` 时，宿主按插件随附的文件计算摘要并在加载时复核；`variants` 的每个架构产物摘要不同，需要逐项写明。
 
 需要跨 object 版本保留连接表或隧道状态时，必须在 object 条目（`ebpf.loadObject()` 的参数）中声明私有 map 状态契约：
 
@@ -1208,7 +1216,7 @@ int xdp_filter(struct xdp_md *xdp)
 	struct veer_packet pkt;
 	struct veer_l2_info l2;
 
-	if (!veer_packet_from_xdp(xdp, &pkt) || veer_parse_l2(&pkt, &l2) < 0)
+	if (!veer_packet_from_xdp(xdp, &pkt) || !veer_parse_l2(&pkt, &l2))
 		return VEER_XDP_PASS;
 	if (should_drop(&pkt, &l2))
 		return VEER_XDP_DROP;
@@ -1320,7 +1328,7 @@ Netfilter 插件在 manifest 的 `hooks`（`hooks.attach()` 的参数）中声�
 
 `net.dns.lookup()` 支持 `A/AAAA/IP/TXT/MX/SRV/CNAME/PTR`，可选择 UDP/TCP resolver、接口、namespace、源地址和超时。DNS 返回数量和总大小受宿主限制；HTTP/DNS 都由主进程建立 socket，插件 worker 不会获得网络 FD。对应 feature 为 `control.http_client.v1` 和 `control.dns_client.v1`。
 
-长度按字段自己的上限检查（去掉首尾空白后的字节数）：`net.http.request` 的 `url` 最长 4096 字节，带百分号编码的中文、Emoji 节点名和订阅链接都在这个范围里；`net.dns.lookup` 的 `name` 最长 253 字节，可以再带一个结尾的 `.`，每个标签最长 63 字节；`files.*` 的 `name` 最长 128 字节。超过时报 `<字段> exceeds <上限> bytes`，缺少或为空时报 `<字段> is required`。接口名、句柄、id、版本这类标识字段最长 64 字节。v0.7.0 之前的宿主把 `url`、DNS `name` 和文件 `name` 也限制在 64 字节，超出时误报 `url is required`。
+长度按字段自己的上限检查（去掉首尾空白后的字节数）：`net.http.request` 的 `url` 最长 4096 字节，带百分号编码的中文、Emoji 节点名和订阅链接都在这个范围里；`net.dns.lookup` 的 `name` 最长 253 字节，可以再带一个结尾的 `.`，每个标签最长 63 字节；`files.*` 的 `name` 最长 128 字节。超过时报 `<字段> exceeds <上限> bytes`，缺少或为空时报 `<字段> is required`。句柄、id、版本这类标识字段最长 64 字节，接口名最长 15 字节。v0.7.0 之前的宿主把 `url`、DNS `name` 和文件 `name` 也限制在 64 字节，超出时误报 `url is required`。
 
 ```json
 {
