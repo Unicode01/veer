@@ -3545,6 +3545,151 @@ test('Multi-WAN status polls update rows in place and back off when the status f
   browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 502/.test(entry)));
 });
 
+// The host stores a record before the plugin hears of it, so the page lets the
+// plugin check a change first: what it refuses is never stored.
+test('Multi-WAN stores nothing the plugin would refuse', async ({ page }, testInfo) => {
+  const text = (a, b) => localeOf(testInfo) === 'zh-CN' ? a : b;
+  const wans = ['wan1', 'wan2'].map((key, i) => ({ key, enabled: true, data: { enabled: true, interface: 'eth' + (i + 1), slot: i + 1, weight: 10, tier: 1, ipv6_mode: 'off', probe_mode: 'link', probe_targets: [] } }));
+  const rules = [{ key: 'bank', enabled: true, data: { enabled: true, priority: 100, match_type: 'source_cidr', match_value: '192.168.1.0/24', action: 'pool', pool_wans: ['wan1'] } }];
+  const status = { enabled: true, events: [], warnings: [], missing_interfaces: [],
+    wans: wans.map((w, i) => ({ key: w.key, name: w.key, interface: w.data.interface, egress_id: 63001 + i, tier: 1, weight: 10, share_percent: 50, ring_slots: 128, role: 'active', probe_mode: 'link', probe_targets: [], health: {}, egress_target: {} })) };
+  const checks = [], writes = [];
+  const refuse = (error) => ({ status: 500, json: { error } });
+  const { frame, header } = await openPlugin(page, testInfo, 'multiwan', ({ method, kind, name, body }) => {
+    if (kind === 'resources' && method === 'GET') return { records: { wans, rules, settings: [{ key: 'default', enabled: true, data: { enabled: true, lan_interfaces: ['br-lan'] } }] }[name] || [] };
+    if (kind === 'actions' && name === 'status') return { result: status };
+    if (kind === 'actions' && name === 'check_record') {
+      checks.push(body.payload);
+      const data = body.payload.data;
+      if (data === null) return refuse('multiwan_unknown_wan: Pool rule references unknown WAN member: wan1');
+      if (data.slot === 1) return refuse('multiwan_slot_conflict: WAN slot 1 is already assigned to another member');
+      return data.source_ip ? refuse('invalid_request: source_ip must be an IPv4 address') : { result: { ok: true } };
+    }
+    writes.push({ method, kind, name });
+    return {};
+  }, localeOf(testInfo));
+  const toast = page.locator('#toastStack');
+  const field = (scope, zh, en) => scope.getByLabel(text(zh, en), { exact: true });
+  const lan = field(frame, '受管 LAN 接口', 'Steered LAN Interfaces');
+  const saveSettings = header.getByRole('button', { name: text('保存设置', 'Save Settings'), exact: true });
+  await lan.fill('br-lan, lo');
+  await saveSettings.click();
+  await expect(toast).toContainText(text('LAN 接口 lo 的名称无效', 'The LAN interface name lo is not valid'));
+  expect(checks).toEqual([]);
+
+  const wanRows = frame.locator('tbody').nth(0).locator('tr');
+  await wanRows.nth(1).getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
+  const editor = frame.locator('.mwan-editor').nth(0);
+  const save = editor.getByRole('button', { name: text('保存', 'Save'), exact: true });
+  await field(editor, '出口槽位', 'Egress Slot').fill('1');
+  await save.click();
+  await expect(toast).toContainText(text('出口槽位 1 已被 WAN 成员 wan1 使用', 'Egress slot 1 is taken by the WAN member wan1'));
+  await field(editor, '出口槽位', 'Egress Slot').fill('2');
+  await field(editor, 'SNAT 源 IPv4', 'SNAT Source IPv4').fill('999.1.1.1');
+  await save.click();
+  await expect(toast).toContainText('source_ip must be an IPv4 address');
+  await expect(editor).toBeVisible();
+  expect(checks).toMatchObject([{ resource: 'wans', key: 'wan2', data: { slot: 1 } }, { resource: 'wans', key: 'wan2', data: { slot: 2, source_ip: '999.1.1.1' } }]);
+
+  await wanRows.nth(0).getByRole('button', { name: text('删除', 'Delete'), exact: true }).click();
+  await page.locator('#confirmSubmitBtn').click();
+  await expect(toast).toContainText(text('策略路由规则 bank 仍在使用这个 WAN', 'The policy routing rule bank still uses this WAN'));
+  expect(checks[2]).toEqual({ resource: 'wans', key: 'wan1', data: null });
+  expect(writes).toEqual([]);
+
+  // What passes the check is stored after it.
+  await field(editor, 'SNAT 源 IPv4', 'SNAT Source IPv4').fill('');
+  await save.click();
+  await expect.poll(() => writes).toEqual([{ method: 'PUT', kind: 'resources', name: 'wans' }]);
+  expect(checks).toHaveLength(4);
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 500/.test(entry)));
+});
+
+// What was typed over the defaults of a page that could not be read is no
+// change of the stored settings: saved later, it would take their place.
+test('Multi-WAN shows the stored settings once they can be read', async ({ page }, testInfo) => {
+  const text = (a, b) => localeOf(testInfo) === 'zh-CN' ? a : b;
+  const calls = [];
+  let failing = true;
+  const { frame, header } = await openPlugin(page, testInfo, 'multiwan', ({ method, kind, name }) => {
+    if (failing) return { status: 503, json: { error: 'Veer is restarting' } };
+    if (kind === 'resources' && method === 'GET') return { records: name === 'settings' ? [{ key: 'default', enabled: true, data: { enabled: true, lan_interfaces: ['br-lan'], sticky_mode: 'five_tuple' } }] : [] };
+    if (kind === 'actions' && name === 'status') return { result: { enabled: true, wans: [], events: [], warnings: [], missing_interfaces: [] } };
+    calls.push(name);
+    return { result: { ok: true } };
+  }, localeOf(testInfo));
+  const lan = frame.getByLabel(text('受管 LAN 接口', 'Steered LAN Interfaces'), { exact: true });
+  await lan.fill('br-typed');
+  await header.getByRole('button', { name: text('保存设置', 'Save Settings'), exact: true }).click();
+  await expect(page.locator('#toastStack')).toContainText(text('不能保存', 'Nothing can be saved'));
+  failing = false;
+  await header.getByRole('button', { name: text('刷新', 'Refresh'), exact: true }).click();
+  await expect(lan).toHaveValue('br-lan');
+  // From then on, what is typed stays.
+  await lan.fill('br-lan, br-guest');
+  await header.getByRole('button', { name: text('刷新', 'Refresh'), exact: true }).click();
+  await expect(header.getByRole('button', { name: text('刷新', 'Refresh'), exact: true })).toBeEnabled();
+  await expect(lan).toHaveValue('br-lan, br-guest');
+  expect(calls).toEqual([]);
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 503/.test(entry)));
+});
+
+// Settings of an earlier version that the plugin refuses fail its status too.
+// The page still reads the records, and the settings can be put right there.
+test('Multi-WAN settings the plugin refuses can be put right', async ({ page }, testInfo) => {
+  const text = (a, b) => localeOf(testInfo) === 'zh-CN' ? a : b;
+  let stored = { enabled: true, lan_interfaces: ['br-lan', 'lo'], sticky_mode: 'five_tuple' };
+  const { frame, header } = await openPlugin(page, testInfo, 'multiwan', ({ method, kind, name, body }) => {
+    if (kind === 'actions' && name === 'status') {
+      if (stored.lan_interfaces.includes('lo')) return { status: 500, json: { error: 'invalid_request: Invalid interface name: lo' } };
+      return { result: { enabled: true, wans: [], events: [], warnings: [], missing_interfaces: [] } };
+    }
+    if (kind === 'actions') return { result: { ok: true } };
+    if (method !== 'GET') stored = body.data;
+    return { records: name === 'settings' ? [{ key: 'default', enabled: true, data: stored }] : [] };
+  }, localeOf(testInfo));
+  const lan = frame.getByLabel(text('受管 LAN 接口', 'Steered LAN Interfaces'), { exact: true });
+  await expect(lan).toHaveValue('br-lan, lo');
+  await expect(page.locator('#toastStack')).toContainText('lo');
+  await lan.fill('br-lan');
+  await header.getByRole('button', { name: text('保存设置', 'Save Settings'), exact: true }).click();
+  await expect.poll(() => stored).toMatchObject({ lan_interfaces: ['br-lan'], sticky_mode: 'five_tuple' });
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 500/.test(entry)));
+});
+
+// The status leaves out a WAN the plugin does not accept, and names none while
+// it fails. The records are listed all the same, to be changed or deleted.
+test('Multi-WAN lists the records its status does not name', async ({ page }, testInfo) => {
+  const text = (a, b) => localeOf(testInfo) === 'zh-CN' ? a : b;
+  let answers = false;
+  let wans = [
+    { key: 'wan1', enabled: true, data: { name: 'Fiber', interface: 'eth0', slot: 1, tier: 1, weight: 3, enabled: true } },
+    { key: 'wan2', enabled: true, data: { name: 'Cable', interface: 'eth1', slot: 1, tier: 2, weight: 1, enabled: true } },
+  ];
+  const { frame, header } = await openPlugin(page, testInfo, 'multiwan', ({ method, kind, name }) => {
+    if (kind === 'actions' && name === 'status') {
+      if (!answers) return { status: 500, json: { error: 'internal: no answer' } };
+      return { result: { enabled: true, active: true, wans: [{ key: 'wan1', name: 'Fiber', interface: 'eth0', egress_id: 65101, tier: 1, weight: 3, share_percent: 100, ring_slots: 256, role: 'active', probe_mode: 'ping', probe_targets: [], health: {}, egress_target: {} }], events: [], warnings: [], missing_interfaces: [] } };
+    }
+    if (kind === 'actions') return { result: { ok: true } };
+    if (method === 'DELETE') wans = wans.filter((rec) => rec.key !== 'wan2');
+    return { records: name === 'wans' ? wans : [] };
+  }, localeOf(testInfo));
+  const row = (name) => frame.getByRole('row').filter({ hasText: name });
+  await expect(row('Fiber (wan1)')).toContainText(text('状态未知', 'Unknown'));
+  await expect(row('Cable (wan2)')).toContainText(text('状态未知', 'Unknown'));
+  answers = true;
+  await header.getByRole('button', { name: text('刷新', 'Refresh'), exact: true }).click();
+  await expect(row('Fiber (wan1)')).toContainText('100%');
+  await expect(row('Cable (wan2)')).toContainText(text('未生效', 'Not in use'));
+  await expect(row('Cable (wan2)').getByRole('button')).toHaveText([text('编辑', 'Edit'), text('删除', 'Delete')]);
+  await row('Cable (wan2)').getByRole('button', { name: text('删除', 'Delete'), exact: true }).click();
+  await page.locator('#confirmSubmitBtn').click();
+  await expect(row('Cable (wan2)')).toHaveCount(0);
+  await expect(row('Fiber (wan1)')).toHaveCount(1);
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 500/.test(entry)));
+});
+
 // The two columns of the default upstream end at the same height, and each
 // editor ends in one row: its checkbox on the left, its buttons on the right.
 // VEER_E2E_SHOTS=1 keeps pictures of the forms in both themes.

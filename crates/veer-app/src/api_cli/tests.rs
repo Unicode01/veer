@@ -389,6 +389,25 @@ fn scripted(answers: &[(u16, &'static str)]) -> Scripted {
 }
 
 #[test]
+fn show_stats_prints_every_page() {
+    let t = scripted(&[
+        (200, r#"{"page":1,"total":3,"items":[{"rule_id":1},{"rule_id":2}]}"#),
+        (200, r#"{"page":2,"total":3,"items":[{"rule_id":3}]}"#),
+    ]);
+    let shown: Value = serde_json::from_str(&run_on(&t, &["show", "stats", "rules"]).unwrap()).unwrap();
+    assert_eq!(shown["items"], json!([{"rule_id": 1}, {"rule_id": 2}, {"rule_id": 3}]));
+    let paths: Vec<String> = t.calls.lock().unwrap().iter().map(|call| call.1.clone()).collect();
+    assert_eq!(paths, ["/api/rules/stats?page_size=5000", "/api/rules/stats?page_size=5000&page=2"]);
+    // An entry gone between two pages: the first page comes again. And a list
+    // without pages.
+    let t = scripted(&[(200, r#"{"page":1,"total":2,"items":[{"range_id":1}]}"#), (200, r#"{"page":1,"total":1,"items":[{"range_id":1}]}"#)]);
+    let shown: Value = serde_json::from_str(&run_on(&t, &["show", "stats", "ranges"]).unwrap()).unwrap();
+    assert_eq!(shown["items"], json!([{"range_id": 1}]));
+    let t = scripted(&[(200, r#"[{"site_id":1}]"#)]);
+    assert!(run_on(&t, &["show", "stats", "sites"]).is_ok() && t.calls.lock().unwrap()[0].1 == "/api/sites/stats");
+}
+
+#[test]
 fn plugin_commands_call_the_plugin_routes() {
     let t = scripted(&[(200, r#"{"plugins":[{"id":"wan_core","name":"WAN Core","version":"1.8.1","enabled":true,"status":"active"},{"id":"firewall","name":"Firewall","version":"1.0.0","enabled":false,"status":"disabled"}]}"#)]);
     let list = run_on(&t, &["plugin", "list"]).unwrap();

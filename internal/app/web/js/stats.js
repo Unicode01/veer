@@ -1860,28 +1860,24 @@
   function kernelRuntimeReconcileNode(engine) {
     if (!engine) return app.emptyCellNode('stat-muted');
 
-    const modeText = kernelRuntimeModeLabel(engine.last_reconcile_mode);
     const rows = kernelRuntimeEngineDetailRows(engine).filter((row) => row.group === 'reconcile');
-    if (!rows.length && !engine.last_reconcile_mode) return app.emptyCellNode('stat-muted');
-    const badge = app.createNode('span', {
-      className: 'badge ' + (engine.last_reconcile_error ? 'badge-error' : 'badge-disabled') + (rows.length ? ' kernel-runtime-reconcile-badge' : ''),
-      text: modeText || app.t('common.dash'),
-      attrs: rows.length ? {
-        tabindex: '0',
-        role: 'button',
+    if (!rows.length) return app.emptyCellNode('stat-muted');
+    const button = app.createNode('button', {
+      className: 'badge ' + (engine.last_reconcile_error ? 'badge-error' : 'badge-disabled') + ' kernel-runtime-reconcile-badge',
+      text: kernelRuntimeModeLabel(engine.last_reconcile_mode) || app.t('common.dash'),
+      attrs: {
+        type: 'button',
         'aria-describedby': 'kernelRuntimeFloatingTooltip',
         'aria-expanded': 'false'
-      } : null
+      }
     });
 
-    if (rows.length) {
-      bindKernelRuntimeTooltip(badge, () => [
-        app.popoverHeader({ title: app.t('kernel.engine.reconcile'), meta: kernelEngineLabel(engine.name) }),
-        app.popoverRows(rows)
-      ]);
-    }
+    bindKernelRuntimeTooltip(button, () => [
+      app.popoverHeader({ title: app.t('kernel.engine.reconcile'), meta: kernelEngineLabel(engine.name) }),
+      app.popoverRows(rows)
+    ]);
 
-    return badge;
+    return button;
   }
 
   function kernelRuntimeDegradedSummaryText(engines) {

@@ -11,7 +11,9 @@
 //! ([`run_plugin_event_subscription`]) waiting on a condition variable over
 //! the bounded queue (capacity `queue_size`), a wake flag (Go's buffered(1)
 //! wake channel) and the retry deadline. Publishers never block: a full
-//! queue drops (volatile) or defers to the store (durable), as in Go. A
+//! queue drops (volatile) or defers to the store (durable), as in Go; only
+//! `resource.changed` keeps the last change of every record beyond it
+//! ([`PluginControlEventSubscriptionRuntime::try_send`]). A
 //! delivery runs the handler through the plugin's VM and waits for it on
 //! the subscription's thread, never on the publisher's, so a handler that
 //! publishes does not wait for itself. The thread holds the manager weakly
@@ -90,6 +92,9 @@ pub const PLUGIN_EVENT_TOPIC_PLUGIN_LIFECYCLE: &str = "plugin.lifecycle";
 /// (`{"read_only": bool, "paused_until": unix seconds or 0}`), for every
 /// plugin.
 pub const PLUGIN_EVENT_TOPIC_READ_ONLY_CHANGED: &str = "readonly.changed";
+/// Not in Go: how many records with a change to tell a volatile subscription
+/// holds beyond its `queue_size`.
+pub const PLUGIN_EVENT_RESOURCE_OVERFLOW_MAX: usize = 1024;
 /// Go `pluginEventMaxBatch`: how many queued events one native message carries.
 pub const PLUGIN_EVENT_MAX_BATCH: usize = 64;
 
@@ -109,6 +114,30 @@ pub struct PluginControlBusEvent {
     pub delivery_attempt: i64,
     pub delivery_max_attempts: i64,
     pub durable: bool,
+    /// Not in Go: the record a `resource.changed` event is about, empty for
+    /// every other topic.
+    pub record_key: String,
+}
+
+impl PluginControlBusEvent {
+    /// Whether both tell of changes of one record by one source. A plugin may
+    /// pass over changes of its own, so those stand for no one else's.
+    fn same_record(&self, other: &PluginControlBusEvent) -> bool {
+        self.record_key == other.record_key
+            && self.topic == other.topic
+            && self.resource_id == other.resource_id
+            && self.target_plugin == other.target_plugin
+            && self.source_plugin == other.source_plugin
+    }
+}
+
+/// What became of an event offered to a subscription's queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendOutcome {
+    Queued,
+    /// Queued in place of an earlier change of the same record.
+    Replaced,
+    Full,
 }
 
 /// Go `pluginControlEventPublication`.
@@ -212,16 +241,28 @@ impl PluginControlEventSubscriptionRuntime {
         self.capacity
     }
 
-    /// Go's non-blocking `sub.queue <- event`.
-    fn try_send(&self, event: PluginControlBusEvent) -> bool {
+    /// Go's non-blocking `sub.queue <- event`. When the queue is full, a
+    /// `resource.changed` event is still taken: in place of an earlier change
+    /// of its record, or beyond `queue_size`. A plugin that writes more records
+    /// than its queue holds would otherwise lose the changes of others.
+    fn try_send(&self, event: PluginControlBusEvent) -> SendOutcome {
         let mut queue = self.queue.lock();
+        let mut outcome = SendOutcome::Queued;
         if queue.events.len() >= self.capacity {
-            return false;
+            if event.record_key.is_empty() || event.durable {
+                return SendOutcome::Full;
+            }
+            if let Some(earlier) = queue.events.iter().position(|queued| queued.same_record(&event)) {
+                queue.events.remove(earlier);
+                outcome = SendOutcome::Replaced;
+            } else if queue.events.len() >= self.capacity + PLUGIN_EVENT_RESOURCE_OVERFLOW_MAX {
+                return SendOutcome::Full;
+            }
         }
         queue.events.push_back(event);
         drop(queue);
         self.cond.notify_all();
-        true
+        outcome
     }
 
     /// Go's non-blocking receive `<-sub.queue`.
@@ -254,7 +295,7 @@ impl PluginControlEventSubscriptionRuntime {
     /// delivery in the store.
     fn enqueue_claimed_durable_event(&self, event: PluginControlBusEvent) -> bool {
         let delivery_id = event.delivery_id.clone();
-        if !self.is_stopped() && self.try_send(event) {
+        if !self.is_stopped() && self.try_send(event) != SendOutcome::Full {
             self.enqueued.fetch_add(1, Ordering::SeqCst);
             return true;
         }
@@ -940,6 +981,22 @@ pub fn plugin_event_net_access_allowed(plugin: &LoadedPlugin, payload: &[u8]) ->
     allowed > 0
 }
 
+veer_gocompat::go_json_struct! {
+    /// The field of a resource.changed payload that names the record.
+    #[derive(Debug, Clone, Default)]
+    struct PluginEventRecordPayload ["struct { Key string \"json:\\\"key\\\"\" }"] {
+        key: String => "key",
+    }
+}
+
+fn plugin_event_record_key(payload: &[u8]) -> String {
+    let mut value = PluginEventRecordPayload::default();
+    match json::unmarshal(payload, &mut value) {
+        Ok(()) => value.key,
+        Err(_) => String::new(),
+    }
+}
+
 /// Go `validatePluginEventContractUpgrade`: a subscription's payload schema
 /// may only change with a new schema_version.
 pub fn validate_plugin_event_contract_upgrade(previous: &LoadedPlugin, candidate: &LoadedPlugin) -> Result<()> {
@@ -993,6 +1050,8 @@ pub fn plugin_control_bus_event_from_store(item: &store::PluginEventDelivery) ->
         delivery_attempt: item.attempts + 1,
         delivery_max_attempts: item.max_attempts,
         durable: true,
+        // Only a full volatile queue asks for it.
+        record_key: String::new(),
     }
 }
 
@@ -1174,7 +1233,7 @@ impl PluginControlManager {
         if sub.spec.delivery == PLUGIN_EVENT_DELIVERY_DURABLE {
             return;
         }
-        if sub.try_send(event) {
+        if sub.try_send(event) != SendOutcome::Full {
             sub.enqueued.fetch_add(1, Ordering::SeqCst);
         } else {
             sub.lost.store(true, Ordering::SeqCst);
@@ -1399,6 +1458,7 @@ impl PluginControlManager {
         if publication.schema_version < 1 || publication.schema_version > PLUGIN_SCHEMA_MAX_VERSION {
             return result;
         }
+        let record_key = if publication.topic == PLUGIN_EVENT_TOPIC_RESOURCE_CHANGED { plugin_event_record_key(&publication.payload) } else { String::new() };
         let event = PluginControlBusEvent {
             topic: publication.topic,
             sequence: self.next_plugin_event_sequence(),
@@ -1407,6 +1467,7 @@ impl PluginControlManager {
             target_plugin: publication.target_plugin,
             resource_id: publication.resource_id,
             schema_version: publication.schema_version,
+            record_key,
             payload: publication.payload,
             ..Default::default()
         };
@@ -1464,14 +1525,19 @@ impl PluginControlManager {
             if sub.is_stopped() {
                 continue;
             }
-            if sub.try_send(event.clone()) {
-                sub.enqueued.fetch_add(1, Ordering::SeqCst);
-                result.enqueued += 1;
-            } else {
-                sub.dropped.fetch_add(1, Ordering::SeqCst);
-                result.dropped += 1;
-                if plugin_event_topic_requires_net_admin(&event.topic) {
-                    sub.lost.store(true, Ordering::SeqCst);
+            match sub.try_send(event.clone()) {
+                SendOutcome::Queued => {
+                    sub.enqueued.fetch_add(1, Ordering::SeqCst);
+                    result.enqueued += 1;
+                }
+                // The event it stands for is already counted.
+                SendOutcome::Replaced => result.enqueued += 1,
+                SendOutcome::Full => {
+                    sub.dropped.fetch_add(1, Ordering::SeqCst);
+                    result.dropped += 1;
+                    if plugin_event_topic_requires_net_admin(&event.topic) {
+                        sub.lost.store(true, Ordering::SeqCst);
+                    }
                 }
             }
         }

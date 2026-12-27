@@ -55,7 +55,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/Unicode01/veer/refs/heads/ma
 - 回退规则：`VEER_VERSION=latest` 时，若还没有 release 或下载失败，回退为从源码构建 `VEER_REF`（默认 `main`）。指定了版本却下载失败、或校验不通过时，直接报错，不会回退。
 - `VEER_REF`：显式设置时直接从源码构建该 ref，流程同旧版：安装构建依赖、拉取源码、执行 `release.sh`。中国大陆网络环境下会自动优先使用可用的 rustup、crates.io 与 zig 镜像。
 - `VEER_INSTALL_MODE`：固定为 `release` 或 `source`，可关闭上述自动选择。
-- `VEER_INSTALL_RUST`：源码构建编译插件 worker 与插件需要 Rust 1.88+、对应架构的 rustup 目标、cargo-zigbuild 与 zig。缺少时默认 `ask`：在终端列出缺少的部分、下载量与磁盘占用并询问，确认后临时安装到工作目录（中国大陆网络使用 rsproxy.cn 镜像），部署结束后随工作目录删除，不改动系统中已有的 Rust；`1` 不询问直接安装，`0` 不安装；没有终端时 `ask` 按 `0` 处理。不安装时构建出的 veer 不能运行插件，本机已安装并启用插件或设置了 `VEER_INSTALL_PLUGINS=1` 时会在构建前停止。
+- `VEER_INSTALL_RUST`：源码构建编译插件 worker 与插件需要 Rust 1.88+、对应架构的 rustup 目标、cargo-zigbuild 与 zig。缺少时默认 `ask`：在终端列出缺少的部分、下载量与磁盘占用并询问，确认后临时安装到工作目录（中国大陆网络使用 rsproxy.cn 镜像），部署结束后随工作目录删除，不改动系统中已有的 Rust；`1` 不询问直接安装，没有终端时 `ask` 也直接安装。设为 `0` 或在终端回答否时，脚本在构建前停止：Veer 本身由 Rust 编写，没有这些工具无法构建。release 安装（`VEER_INSTALL_MODE=release`）不需要它们。
 
 默认只安装 Veer 核心；设置 `VEER_INSTALL_PLUGINS=1` 才会安装 bundled stable 插件。支持 `apt`、`dnf/yum`、`apk` 以及 systemd/OpenRC。release 二进制带[可选内核扩展](KERNEL.zh-CN.md)支持，不带 `.ko`；需要时以 `VEER_BUILD_KERNEL_MODULE=1 VEER_INSTALL_KERNEL_MODULE=1` 部署，bootstrap 会用下载的二进制为当前内核构建模块。
 
@@ -80,7 +80,9 @@ ssh root@server 'cd /tmp && chmod +x deploy.sh && ./deploy.sh'
 
 需要插件时额外上传 `veer-plugins.tar.gz`，并以 `VEER_INSTALL_PLUGINS=1 ./deploy.sh` 部署。安装插件文件与启用插件相互独立。插件与宿主随同一个 release 发布：每次升级，已安装、且插件包里有的插件都会更新为插件包中的版本（已安装版本比插件包新的保留）；没装过的插件不会新装，插件包里没有的插件（lab 与第三方插件）保持原样。
 
-升级前 `deploy.sh` 用新二进制检查已安装插件（`veer plugin preflight`，只读）：新版本只运行原生插件库，插件包里没有的旧版 JavaScript 插件、缺少本机平台库的插件，或新二进制不带插件 worker（没有 Rust 的源码构建），都会让部署在替换任何文件前停止并列出原因。确认可以放弃这些插件时，设置 `VEER_ALLOW_INCOMPATIBLE_PLUGINS=1` 继续部署。
+升级前 `deploy.sh` 用新二进制检查已安装插件（`veer plugin preflight`，只读）：新版本只运行原生插件库，插件包里没有的旧版 JavaScript 插件、缺少本机平台库的插件，或新二进制不带插件 worker（自行构建时没有带上），都会让部署在替换任何文件前停止并列出原因。确认可以放弃这些插件时，设置 `VEER_ALLOW_INCOMPATIBLE_PLUGINS=1` 继续部署。
+
+主机使用 UFW 时，新安装会放行 TCP `80` 和 `443`；面板不是只监听本机时，还会放行面板端口。升级不改动已有的 UFW 规则，只有这次运行改了面板端口，或让原来只监听本机的面板可以从外部访问时，才放行面板端口。
 
 空间或内存紧张的设备可以自己编译一个裁剪过的 veer：去掉面板、网络 API、插件宿主、SQLite、用户态转发、站点、XDP 或托管网络，把需要的插件直接编进主程序，见[编译裁剪](EDITIONS.zh-CN.md)。
 
@@ -255,7 +257,7 @@ Authorization: Bearer <api_key>
 
 完整示例见 [config.example.json](../config.example.json)。使用指南不再复制整份 JSON，避免示例配置和实际默认值漂移。
 
-改完配置可以先检查再重启：`veer config check`（或 `--config FILE`）按 daemon 的方式读取配置，不改动文件，也不影响正在运行的服务。daemon 无法用它启动时报错退出；能启动但有不起作用的内容时逐条列出：拼错的配置项（会提示最接近的名字）、不存在的引擎名、超出范围而被替换的数值。daemon 启动时也会把这些写进日志（`config: …`）。以前版本留下、现在已无作用的配置项（如 `plugins_isolation`）只在检查命令里列出，可以删除；重新部署时脚本会自动去掉它。
+改完配置可以先检查再重启：`veer config check`（或 `--config FILE`）按 daemon 的方式读取配置，不改动文件，也不影响正在运行的服务。daemon 无法用它启动时报错退出，包括为面板指定的证书不存在或与私钥不匹配（相对路径先在二进制所在目录里找，再在配置文件旁边找；指定了 `--install-dir` 时只在该目录里找）；能启动但有不起作用的内容时逐条列出：拼错的配置项（会提示最接近的名字）、不存在的引擎名、超出范围而被替换的数值。daemon 启动时也会把这些写进日志（`config: …`）。以前版本留下、现在已无作用的配置项（如 `plugins_isolation`）只在检查命令里列出，可以删除；重新部署时脚本会自动去掉它。
 
 关键字段：
 
@@ -290,6 +292,7 @@ Authorization: Bearer <api_key>
   - 端口按对端共享：对称型 Egress NAT 和非透明（Full NAT）端口转发像 Linux nf_nat 一样按五元组占用 NAT 端口，同一个端口同时服务去往不同对端的映射（Egress NAT 的对端是目的地址和端口，端口转发的对端是后端）。端口池大小因此是每个 NAT 地址、每种协议下“到同一个对端”优先使用的端口数，默认配置下是 12768 个，不是所有映射合计的上限
   - 到同一个对端的端口池用完后，这两种 NAT 的 IPv4 TCP 和 UDP 连接像 Linux nf_nat 一样改用端口池以外的端口：先沿用客户端自己的源端口，条件是它不低于 1024、宿主上也没有会收到这个对端发往该端口的报文的 socket（连接、监听或绑定了该端口的 UDP socket）；不行（比如源端口本身就在端口池里、已被占用）就在端口池上方或下方不低于 1024 的端口里（取端口多的一侧，默认是 32768–65535），从这条连接的哈希选定的位置起顺序找 16 个（XDP 引擎 8 个），用第一个空闲且宿主 socket 没占用的；都不行才丢弃这条连接。所以到同一对端的并发连接不再止于端口池大小，单条端口转发规则（只有一个后端）也是如此。代价是这些端口多半落在宿主的临时端口范围里：映射存在期间，宿主自己恰好用同一个端口连同一个对端的连接，或者绑定在出口网卡上（`SO_BINDTODEVICE`，查找时看不到）的 socket，回包会被这条映射收走。这只在端口池用完时才会发生；Full Cone 不这样做
   - Full Cone 映射对所有对端开放，仍然独占端口：有共享映射的端口不会分给 Full Cone。端口上最后一条共享映射结束后，维护任务先把端口标为回收中，下一轮仍无映射才删除记录，之后端口才能分给 Full Cone。发往其他对端的连接也可能在用同一个 Full Cone 映射，所以它不随建立它的那条 TCP 连接一起结束：经过它的连接关闭过之后，最后一个包过去约 60 秒才删除（只有客户端关闭时至少 4 分钟），否则按平常的空闲时间。因此按默认端口池，一个 Full Cone 出口能长期承受的新建 TCP 连接约为每秒 200 条；不够时请调大端口池
+  - 共享映射随它的 TCP 连接结束：两端都关闭，或者服务器拒绝连接时，立刻删除。对已建立的连接，只有 Egress NAT 客户端发来的重置包会立刻结束它。其他重置包的来源都可能是外网伪造的，而 Veer 不检查序列号（两端自己会检查）：收到这样的重置包后，它所声称的发送方再发一个包，连接就照常继续；在那之前，连接静默约 60 秒就会删除。真正被重置的连接在这段时间里仍占用端口、计入活跃连接，端口转发（包括透明转发和 IPv6）和 Egress NAT 都是如此。按默认端口池，这够到同一个后端每秒约 200 条以重置结束的连接；更多时端口池会用完，处理方式见上文
   - `kernel_nat_ports_map_limit` 同时决定端口记录表和共享映射表的容量，共享映射每条连接占一项；运行时视图的 `nat_map_entries` 统计映射数（独占端口加共享映射），见 API 文档
   - 降级到不认识共享端口的旧版本（热重启回旧版本）时，旧版本的孤儿清理会删掉共享端口的记录，之后可能把仍有共享映射的端口分给 Full Cone；在这些共享连接结束前，Full Cone 映射若访问同一对端，回包可能被交给共享连接。已建立的连接本身不受影响
 - `kernel_ipv6_maps`：内核 IPv6 规则、flow 和 NAT map（`rules_v6`、`flows_v6`、`nat_ports_v6`、`nat_peers_v6`）是否从启动起就按容量建好，默认 `false`（按需）。关闭时，TC、XDP 引擎各自在没有 IPv6 规则期间把这几张 map 建成 1 项的占位 map，省下内存，周期维护也只走 IPv4 map；第一条 IPv6 规则到来时引擎重建一次，按正常容量建好 IPv6 map，不重启 daemon，已建立的 IPv4 连接照常保留（过程见 [KERNEL.md](KERNEL.zh-CN.md#ipv6-map-按需建立)）。设为 `true` 时 IPv6 map 始终按容量建好（旧行为）。启动时读取

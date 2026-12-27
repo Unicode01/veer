@@ -768,8 +768,13 @@ struct tc_plugin_metric_value {
  * before ports were shared.
  */
 #define FORWARD_FLOW_FLAG_NAT_PEER 0x200
-/* The reply's SYN-ACK has passed and the client has not answered it. */
+/*
+ * A SYN-ACK, a reset or the SYN of a new connection has passed, and the end
+ * that has to go on after it has not done so yet (tcp_flow_answered).
+ */
 #define FORWARD_FLOW_FLAG_HALF_OPEN 0x400
+/* With HALF_OPEN: a reset of the server's has passed (tcp_flow_answered). */
+#define FORWARD_FLOW_FLAG_REPLY_RESET 0x800
 #define FORWARD_RULE_FLAG_FULL_NAT 0x1
 #define FORWARD_RULE_FLAG_BRIDGE_L2 0x2
 #define FORWARD_RULE_FLAG_EGRESS_NAT 0x8
@@ -4942,6 +4947,8 @@ static __always_inline int handle_transparent_forward(struct __sk_buff *skb, con
 	__u8 update_flow = 0;
 	__u8 new_session = 0;
 	__u8 count_udp_now = 0;
+	__u8 replace_flow = 0;
+	__u8 other_connection = 0;
 	int close_complete = 0;
 	__u64 close_session_id = 0;
 	__u32 close_rule_id = 0;
@@ -4974,7 +4981,23 @@ static __always_inline int handle_transparent_forward(struct __sk_buff *skb, con
 		if (!existing_flow)
 			flow_key->ifindex = flow_out_ifindex;
 	}
+	/*
+	 * Another connection of this client to the backend, by another address or
+	 * port of the host. The backend takes both for the same one, so only one
+	 * of them can have the flow: the old one while it is in use, then the new
+	 * one. A SYN for a flow in use passes on, and the backend answers it.
+	 */
 	if (existing_flow && !transparent_flow_matches_rule_v4(existing, rule, ctx, skb)) {
+		if (ctx->proto == IPPROTO_TCP) {
+			if (!is_initial_tcp_syn(ctx))
+				return TC_ACT_SHOT;
+			replace_flow = (__u8)tcp_flow_yields(existing->flags, existing->last_seen_ns, bpf_ktime_get_ns());
+			other_connection = !replace_flow;
+		} else {
+			replace_flow = 1;
+		}
+	}
+	if (replace_flow) {
 		__u64 stale_session_id = existing->session_id;
 		__u32 stale_rule_id = existing->rule_id;
 		__u16 stale_flags = existing->flags;
@@ -5045,7 +5068,14 @@ static __always_inline int handle_transparent_forward(struct __sk_buff *skb, con
 		}
 	} else {
 		now = bpf_ktime_get_ns();
-		if (tcp_packet_is_rst(ctx->proto, ctx->tcp_flags)) {
+		if ((other_connection || tcp_packet_is_rst(ctx->proto, ctx->tcp_flags)) && (existing->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) != 0) {
+			*flow_value = *existing;
+			update_flow = (__u8)mark_tcp_flow_reset_v4(flow_value, flow_value, FORWARD_FLOW_FLAG_FRONT_CLOSING, now);
+		} else if (tcp_flow_reopened(existing->flags, ctx->tcp_flags)) {
+			*flow_value = *existing;
+			reopen_tcp_flow_v4(flow_value, now);
+			update_flow = 1;
+		} else if (tcp_packet_is_rst(ctx->proto, ctx->tcp_flags)) {
 			close_key = *flow_key;
 			close_session_id = existing->session_id;
 			close_rule_id = existing->rule_id;
@@ -5062,10 +5092,10 @@ static __always_inline int handle_transparent_forward(struct __sk_buff *skb, con
 			close_flags = existing->flags;
 			close_complete = 1;
 		} else if (existing->last_seen_ns == 0 || now < existing->last_seen_ns || (now - existing->last_seen_ns) >= FORWARD_TCP_FLOW_REFRESH_NS ||
-			tcp_flow_answered(existing->flags, ctx->tcp_flags)) {
+			tcp_flow_answered(existing->flags, ctx->tcp_flags, FORWARD_FLOW_FLAG_FRONT_CLOSING)) {
 			*flow_value = *existing;
-			if ((ctx->tcp_flags & FORWARD_TCP_FLAG_ACK) != 0)
-				flow_value->flags &= ~FORWARD_FLOW_FLAG_HALF_OPEN;
+			if (tcp_flow_answered(existing->flags, ctx->tcp_flags, FORWARD_FLOW_FLAG_FRONT_CLOSING))
+				flow_value->flags &= ~FORWARD_FLOW_FLAGS_HALF_OPEN;
 			flow_value->last_seen_ns = now;
 			update_flow = 1;
 		}
@@ -5088,7 +5118,8 @@ static __always_inline int handle_transparent_forward(struct __sk_buff *skb, con
 		bump_rule_datagram_nat(rule->rule_id, ctx->proto);
 	if (FORWARD_RULE_TRAFFIC_ENABLED(rule))
 		add_rule_traffic_bytes(rule->rule_id, FORWARD_GET_PAYLOAD_LEN(ctx), 0);
-	update_reply_l2_cache_v4(skb, flow_key, nat_cfg_flags);
+	if (!other_connection)
+		update_reply_l2_cache_v4(skb, flow_key, nat_cfg_flags);
 
 	if (rewrite_l4_dnat(skb, ctx, rule->backend_addr, rule->backend_port) < 0)
 		return TC_ACT_SHOT;
@@ -5279,7 +5310,7 @@ static __always_inline int handle_fullnat_forward_existing(struct __sk_buff *skb
 			update_reply = 1;
 		}
 	} else {
-		int close_action = update_tcp_flow_pair_close_v4(front_value, reply_value, ctx->proto, ctx->tcp_flags, FORWARD_FLOW_FLAG_FRONT_CLOSING, now);
+		int close_action = update_port_forward_close_v4(front_value, reply_value, ctx->proto, ctx->tcp_flags, now);
 
 		if (close_action == FORWARD_TCP_CLOSE_UPDATE) {
 			update_front = 1;
@@ -6644,7 +6675,10 @@ static __always_inline int handle_transparent_reply(struct __sk_buff *skb, const
 	} else {
 		now = bpf_ktime_get_ns();
 		if (tcp_packet_is_rst(ctx->proto, ctx->tcp_flags)) {
-			close_complete = 1;
+			if ((flow_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) != 0)
+				update_flow = mark_tcp_flow_reset_v4(flow_value, flow_value, FORWARD_FLOW_FLAG_REPLY_CLOSING, now);
+			else
+				close_complete = 1;
 		} else if ((flow_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0) {
 			flow_value->flags |= tcp_reply_seen_flags(ctx->tcp_flags);
 			flow_value->flags |= FORWARD_FLOW_FLAG_COUNTED;
@@ -6653,7 +6687,10 @@ static __always_inline int handle_transparent_reply(struct __sk_buff *skb, const
 			update_flow = 1;
 		} else if (!tcp_packet_has_fin(ctx->proto, ctx->tcp_flags) &&
 			!tcp_flow_close_complete(flow_value->flags, ctx->proto, ctx->tcp_flags) &&
-			(flow_value->last_seen_ns == 0 || now < flow_value->last_seen_ns || (now - flow_value->last_seen_ns) >= FORWARD_TCP_FLOW_REFRESH_NS)) {
+			(flow_value->last_seen_ns == 0 || now < flow_value->last_seen_ns || (now - flow_value->last_seen_ns) >= FORWARD_TCP_FLOW_REFRESH_NS ||
+			 tcp_flow_answered(flow_value->flags, ctx->tcp_flags, FORWARD_FLOW_FLAG_REPLY_CLOSING))) {
+			if (tcp_flow_answered(flow_value->flags, ctx->tcp_flags, FORWARD_FLOW_FLAG_REPLY_CLOSING))
+				flow_value->flags &= ~FORWARD_FLOW_FLAGS_HALF_OPEN;
 			flow_value->last_seen_ns = now;
 			update_flow = 1;
 		} else if (!tcp_packet_changes_state(ctx) && (now - flow_value->last_seen_ns) >= FORWARD_TC_FAST_PATH_WINDOW_NS) {
@@ -6950,9 +6987,9 @@ static __always_inline int handle_fullnat_reply(struct __sk_buff *skb, const str
 			update_reply = 1;
 		}
 	} else if (tcp_packet_is_rst(ctx->proto, ctx->tcp_flags)) {
-		/* From the Internet, and with full cone from anybody there. */
-		if (is_egress_nat_flow(reply_value) && (reply_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) != 0) {
-			if (mark_tcp_flow_reset_v4(front_value, reply_value, now)) {
+		/* From the Internet, and with full cone from anybody there; a backend may be there as well. */
+		if ((reply_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) != 0) {
+			if (mark_tcp_flow_reset_v4(front_value, reply_value, FORWARD_FLOW_FLAG_REPLY_CLOSING, now)) {
 				update_front = 1;
 				update_reply = 1;
 			}
@@ -6962,7 +6999,7 @@ static __always_inline int handle_fullnat_reply(struct __sk_buff *skb, const str
 	} else {
 		int close_action;
 
-		if ((reply_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0) {
+		if ((reply_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0 && tcp_reply_answers(front_value->flags | reply_value->flags, ctx->tcp_flags)) {
 			if (FORWARD_TCP_LATENCY_ON)
 				note_tcp_latency_v4(ctx, reply_key, reply_value);
 			reply_value->flags |= tcp_reply_seen_flags(ctx->tcp_flags);
@@ -6971,7 +7008,7 @@ static __always_inline int handle_fullnat_reply(struct __sk_buff *skb, const str
 			update_reply = 1;
 			count_tcp_now = 1;
 		}
-		if ((front_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0) {
+		if ((front_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0 && (reply_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) != 0) {
 			front_value->flags |= tcp_reply_seen_flags(ctx->tcp_flags);
 			front_value->last_seen_ns = now;
 			update_front = 1;
@@ -7201,7 +7238,7 @@ static __always_inline int handle_fullnat_forward_v6(struct __sk_buff *skb, cons
 			update_reply = 1;
 		}
 	} else {
-		int close_action = update_tcp_flow_pair_close_v6(front_value, reply_value, ctx->proto, ctx->tcp_flags, FORWARD_FLOW_FLAG_FRONT_CLOSING, now);
+		int close_action = update_port_forward_close_v6(front_value, reply_value, ctx->proto, ctx->tcp_flags, now);
 
 		if (close_action == FORWARD_TCP_CLOSE_UPDATE) {
 			update_front = 1;
@@ -7342,18 +7379,25 @@ static __always_inline int handle_fullnat_reply_v6(struct __sk_buff *skb, const 
 			update_reply = 1;
 		}
 	} else if (tcp_packet_is_rst(ctx->proto, ctx->tcp_flags)) {
-		close_complete = 1;
+		if ((reply_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) != 0) {
+			if (mark_tcp_flow_reset_v6(front_value, reply_value, FORWARD_FLOW_FLAG_REPLY_CLOSING, now)) {
+				update_front = 1;
+				update_reply = 1;
+			}
+		} else {
+			close_complete = 1;
+		}
 	} else {
 		int close_action;
 
-		if ((reply_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0) {
+		if ((reply_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0 && tcp_reply_answers(front_value->flags | reply_value->flags, ctx->tcp_flags)) {
 			reply_value->flags |= tcp_reply_seen_flags(ctx->tcp_flags);
 			reply_value->flags |= FORWARD_FLOW_FLAG_COUNTED;
 			reply_value->last_seen_ns = now;
 			update_reply = 1;
 			count_tcp_now = 1;
 		}
-		if ((front_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0) {
+		if ((front_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) == 0 && (reply_value->flags & FORWARD_FLOW_FLAG_REPLY_SEEN) != 0) {
 			front_value->flags |= tcp_reply_seen_flags(ctx->tcp_flags);
 			front_value->last_seen_ns = now;
 			update_front = 1;

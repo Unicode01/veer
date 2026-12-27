@@ -1474,9 +1474,9 @@ fn plugin_forward_rule_plan_appears_in_effective_rule_apis() {
     assert_eq!(rules.len(), 1, "{}", w.body_string());
     let r = &rules[0];
     assert!(r.rule_id == rule_id && r.rule__remark == "generated-web" && r.rule__tag == "plugin" && r.rule__protocol == "udp" && r.status == "running", "{r:?}");
-    let meta = load_effective_rule_meta_by_ids(&db.db, &[rule_id], Some(&cfg)).unwrap();
+    let meta = load_effective_rule_meta_by_ids(&db.db, &[rule_id], Some(&p)).unwrap();
     assert_eq!(meta[&rule_id].remark, "generated-web");
-    let protocols = load_effective_rule_protocol_by_ids(&db.db, &[rule_id], Some(&cfg)).unwrap();
+    let protocols = load_effective_rule_protocol_by_ids(&db.db, &[rule_id], Some(&p)).unwrap();
     assert_eq!(protocols[&rule_id], "udp");
 
     let p = Arc::new(ProcessManager { db: Some(db.db.clone()), cfg: Some(Arc::new(cfg)), ..ProcessManager::bare() });
@@ -1487,4 +1487,35 @@ fn plugin_forward_rule_plan_appears_in_effective_rule_apis() {
     assert_eq!(stats.items.len(), 1);
     assert_eq!((stats.items[0].rule_stats_report__rule_id, stats.items[0].remark.as_str()), (rule_id, "generated-web"));
     let _ = (GoSlice::<i64>::nil(), BTreeSet::<i64>::new());
+}
+
+/// The panel asks for the rules, NATs and workers every 5 s: with a plan of
+/// a plugin these lookups go through the cached catalog, not over every
+/// file of every plugin.
+#[cfg_attr(not(any(feature = "userspace-forward", target_os = "linux")), ignore = "needs the host's interfaces or userspace forwarding")]
+#[test]
+fn plan_lookups_read_no_plugin_files() {
+    use crate::plugin_control_runtime::PluginControlRuntime;
+    let dir = crate::db::test_support::TempDir::new();
+    write_forward_rule_plan_plugin_for_test(&dir.0, "forward_orchestrator");
+    let db = open_test_db();
+    let plan = r#"{"enabled":true,"in_ip":"0.0.0.0","in_port":18080,"out_ip":"198.51.100.10","out_port":80,"protocol":"udp"}"#;
+    insert_plugin_forward_rule_plan_for_test(&db.db, "forward_orchestrator", "web", plan, true);
+    let p = forward_plan_pm(&db.db, plugin_cfg(&dir.0, None, RULE_ENGINE_KERNEL), Default::default());
+    p.initialize_plugin_catalog_snapshot();
+    // Before the plugins have registered, their manifests say what they have.
+    let control = crate::plugin_control_runtime::new_plugin_control_manager(Some(db.db.clone()), p.cfg.clone(), Default::default()).unwrap();
+    let _ = control.reconcile(&p.plugin_catalog_with_control_surface(p.cfg.as_deref()));
+    assert!(p.plugin_control_runtime.set(control.clone()).is_ok());
+    let applied = p.state.lock().plugin_catalog.plugin_catalog_applied_dir.clone();
+    assert!(!applied.is_empty());
+    let ports = || crate::api::rules::load_effective_forward_rules(&db.db, Some(&p)).unwrap().iter().map(|rule| rule.in_port).collect::<Vec<_>>();
+    assert_eq!(ports(), [18080]);
+    // Never edited in place; without its files a read from disk shows.
+    std::fs::remove_dir_all(std::path::Path::new(&applied).join("forward_orchestrator")).unwrap();
+    assert_eq!(ports(), [18080], "the lookup read the plugin files again");
+    p.invalidate_plugin_catalog_cache();
+    assert!(ports().is_empty());
+    let _ = control.close_runtime();
+    p.cleanup_plugin_catalog_snapshot();
 }

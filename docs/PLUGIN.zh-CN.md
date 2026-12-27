@@ -491,7 +491,7 @@ for op in js::array(&host.call("operations.list", json!([{"resumable": true, "li
 
 ## 事件与插件协作
 
-订阅写在 manifest 的 `control.register.subscriptions` 中（`events.subscribe()` 的参数），事件异步投递给插件实例：同一订阅积压的事件按批交给 handler，`ctx.events` 最多 64 个，`ctx.event` 是其中最后一个。每个订阅有独立有界队列；队列满时发布方不会阻塞，容量丢弃进入 `dropped`。`events.publish()` 只能发布 `plugin.<本插件 ID>.*`，返回 `{matched,enqueued,persisted,deferred,dropped,rejected}`，其中 `rejected` 表示版本或 Schema 不兼容且事件未进入队列，`enqueued` 和 `persisted` 都不表示 handler 已执行完成。
+订阅写在 manifest 的 `control.register.subscriptions` 中（`events.subscribe()` 的参数），事件异步投递给插件实例：同一订阅积压的事件按批交给 handler，`ctx.events` 最多 64 个，`ctx.event` 是其中最后一个。每个订阅有独立有界队列；队列满时发布方不会阻塞，容量丢弃进入 `dropped`。volatile 订阅的 `resource.changed` 例外：队列满时仍然接收，同一来源对同一条记录的较早事件由新事件代替，其他记录可以超出 `queue_size` 排队，最多再加 1024 条记录，所以自己改动很多记录的插件不会漏掉别人的改动。因此队列满时，一条记录的多次变化只会通知最后一次；记录现在的内容以读取记录为准。`events.publish()` 只能发布 `plugin.<本插件 ID>.*`，返回 `{matched,enqueued,persisted,deferred,dropped,rejected}`，其中 `rejected` 表示版本或 Schema 不兼容且事件未进入队列，`enqueued` 和 `persisted` 都不表示 handler 已执行完成。
 
 订阅其他插件的自定义事件必须同时声明 `event`、`plugin.event` 和最小 topic 前缀白名单：
 
@@ -1685,7 +1685,7 @@ PPPoE tunnel 自愈按接口名重新解析 ifindex，并核对 veth 配对、�
 
 插件与宿主一起发布，不保留旧版本：每次部署，`deploy.sh` 都把已安装、且插件包里有的插件（按目录名）替换为插件包中的版本，不论旧版能否运行；只有已安装版本比插件包新时保留。没装过的插件不会新装，插件包里没有的 lab 与第三方插件不动。替换前，`deploy.sh` 先用新二进制运行 `veer plugin preflight`（只读，检查 `plugins_dir` 下的每个插件目录，不区分是否已在数据库中停用）：
 - 插件包里没有、新版本又无法运行的插件：旧版 JavaScript 插件（`control.main`），或没有本机平台库（`control.library` 缺少本机三元组）的插件，会让部署在替换任何文件前停止；
-- 新二进制不带插件 worker（没有 Rust 工具链的源码构建）：部署停止。`bootstrap.sh` 的源码模式缺少 Rust 工具链时先询问是否临时安装（`VEER_INSTALL_RUST`），本机已安装并启用插件而不安装时，构建前就会停止；
+- 新二进制不带插件 worker（自行构建时没有带上）：部署停止。`bootstrap.sh` 的源码模式缺少 Rust 工具链时先询问是否临时安装（没有终端时直接安装，见 `VEER_INSTALL_RUST`），不安装时，构建前就会停止；
 - 插件包替换后再检查一次，仍无法运行时恢复原有插件与配置并停止；
 - 目录加载错误只警告，不阻止部署。
 

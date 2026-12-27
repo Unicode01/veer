@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use anyhow::Result;
 use veer_gocompat::json::GoValue;
 use veer_store::Db;
 
@@ -20,8 +21,9 @@ use crate::api::{string_map, write_json};
 use crate::api_validation::summarize_rule_issues;
 use crate::config::go_trim_space;
 use crate::dataplane::{normalize_rule_engine_preference, RULE_ENGINE_FALLBACK, RULE_ENGINE_KERNEL};
+use crate::db::SqlRuleStore;
 use crate::gohttp::{Request, ResponseWriter};
-use crate::model::{Config, EgressNAT, EgressNATStatus, PortRange, PortRangeStatus, Rule, RuleStatus, RuleValidationIssue, ValidationErrorResponse};
+use crate::model::{Config, EgressNAT, EgressNATStatus, PluginCatalog, PortRange, PortRangeStatus, Rule, RuleStatus, RuleValidationIssue, ValidationErrorResponse};
 use crate::plugin_hot_reload::plugin_catalog_config_for_process;
 use crate::procmgr::ProcessManager;
 use crate::procmgr_status::{egress_nat_status_of, range_status_of, rule_status_of};
@@ -88,6 +90,17 @@ pub fn redistribute(pm: Pm<'_>) {
 pub fn process_manager_config(pm: Pm<'_>) -> Option<Config> {
     let pm = pm?;
     plugin_catalog_config_for_process(Some(pm), pm.cfg.as_deref())
+}
+
+/// The catalog the plugins run with, for reading their plans (records of
+/// `resource_id`) without hashing every plugin file again; none without
+/// such a record, or without a manager.
+pub fn running_catalog_for_plans(pm: Pm<'_>, db: &dyn SqlRuleStore, resource_id: &str) -> Result<Option<PluginCatalog>> {
+    let Some(pm) = pm.filter(|pm| pm.cfg.as_deref().is_some_and(Config::plugins_enabled)) else { return Ok(None) };
+    if veer_store::get_plugin_records_by_resource(db, resource_id)?.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(pm.plugin_catalog_with_control_surface(pm.cfg.as_deref())))
 }
 
 /// Go `pm.buildRuleStatus` (without a manager: no plan).

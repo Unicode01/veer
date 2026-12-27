@@ -170,6 +170,51 @@ async fn chunked_body_absolute_uri_and_unknown_host() {
     assert_eq!(res.header("x-content-type-options"), Some("nosniff"));
 }
 
+/// IIS and lighttpd answer 411 to a POST without a length, also to an
+/// empty one.
+#[tokio::test]
+async fn an_empty_body_keeps_its_length() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend = listener.local_addr().unwrap().to_string();
+    // Not hyper: the head has to be read as it was sent.
+    tokio::spawn(async move {
+        while let Ok((conn, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut br = BufReader::new(conn);
+                loop {
+                    let mut head = String::new();
+                    while !head.ends_with("\r\n\r\n") {
+                        if br.read_line(&mut head).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                    }
+                    let length: Vec<&str> = head.lines().filter(|line| ["content-length", "transfer-encoding"].iter().any(|name| line.to_ascii_lowercase().starts_with(name))).collect();
+                    let answer = format!("{} {}", head.split(' ').next().unwrap(), length.join(",").to_ascii_lowercase());
+                    if head.to_ascii_lowercase().contains("length: 3") {
+                        br.read_exact(&mut [0; 3]).await.unwrap();
+                    }
+                    br.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{answer}", answer.len()).as_bytes()).await.unwrap();
+                }
+            });
+        }
+    });
+    let (addr, _) = start_proxy(vec![("a.test", route(&backend, None))]).await;
+    let (r, mut w) = TcpStream::connect(&addr).await.unwrap().into_split();
+    let mut br = BufReader::new(r);
+    for (request, want) in [
+        ("POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 0\r\n\r\n", "POST content-length: 0"),
+        ("PUT / HTTP/1.1\r\nHost: a.test\r\n\r\n", "PUT content-length: 0"),
+        ("PATCH / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 0\r\n\r\n", "PATCH content-length: 0"),
+        ("POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 3\r\n\r\nabc", "POST content-length: 3"),
+        ("GET / HTTP/1.1\r\nHost: a.test\r\n\r\n", "GET "),
+        ("DELETE / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 0\r\n\r\n", "DELETE "),
+    ] {
+        w.write_all(request.as_bytes()).await.unwrap();
+        let res = read_response(&mut br).await;
+        assert_eq!(String::from_utf8(res.body).unwrap(), want, "{request}");
+    }
+}
+
 #[tokio::test]
 async fn bad_requests_are_rejected_like_go() {
     let (addr, _) = start_proxy(vec![]).await;

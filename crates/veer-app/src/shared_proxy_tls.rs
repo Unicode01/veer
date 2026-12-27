@@ -53,8 +53,10 @@ impl<R: AsyncRead + Unpin> PeekReader<R> {
         &self.buf
     }
 
-    /// The stream and the bytes buffered from it.
-    pub fn into_parts(self) -> (R, Vec<u8>) {
+    /// The stream and the bytes buffered from it, without the rest of the
+    /// buffer: a connection keeps them until it ends.
+    pub fn into_parts(mut self) -> (R, Vec<u8>) {
+        self.buf.shrink_to_fit();
         (self.inner, self.buf)
     }
 }
@@ -124,6 +126,7 @@ mod tests {
             let record = peek_shared_proxy_client_hello(&mut br).await.unwrap_or_else(|err| panic!("split {split}: {err:#}"));
             assert_eq!(extract_sni(&record), b"fragmented.example.test", "split {split}");
             let (rest, buffered) = br.into_parts();
+            assert!(buffered.capacity() < 2 * wire.len(), "a connection keeps {} bytes for a ClientHello of {}", buffered.capacity(), wire.len());
             let mut all = buffered;
             all.extend_from_slice(rest);
             assert_eq!(all, wire, "split {split}: TLS bytes consumed or changed");

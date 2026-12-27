@@ -298,9 +298,12 @@ fn check_test_spec(flow_value_size: u32) -> CollectionSpec {
 /// Go `newHotRestartCheckTestMaps`: the maps a TC runtime without IPv6 or
 /// a draining migration preserves, smaller than the object asks for.
 fn check_test_maps(flow_value_size: u32) -> BTreeMap<String, Map> {
+    create_check_test_maps(&check_test_spec(flow_value_size))
+}
+
+fn create_check_test_maps(spec: &CollectionSpec) -> BTreeMap<String, Map> {
     let _ = veer_ebpf::features::remove_memlock();
-    check_test_spec(flow_value_size)
-        .maps
+    spec.maps
         .iter()
         .map(|(name, spec)| {
             let mut spec = spec.clone();
@@ -449,6 +452,30 @@ fn root_hot_restart_engine_check_live_same_layout_is_hot() {
     let stats = report_map(&report, KERNEL_STATS_MAP_NAME);
     assert!(stats.compatible && stats.from.is_empty(), "capacity does not decide: {stats:?}");
     assert_eq!(report.maps.len(), 3);
+}
+
+// Not in Go: from Linux 6.6 on the daemon's flow and NAT maps allocate per
+// entry, and the object's do not say so. The successor adopts them all the
+// same, either way round.
+#[test]
+#[ignore = "needs root"]
+fn root_hot_restart_engine_check_live_maps_that_allocate_per_entry_are_hot() {
+    let per_entry = |mut spec: CollectionSpec| {
+        for name in [KERNEL_FLOWS_MAP_NAME, KERNEL_NAT_PORTS_MAP_NAME] {
+            spec.maps.get_mut(name).unwrap().flags |= hotrestart::ALLOCATION_FLAGS;
+        }
+        spec
+    };
+    for (daemon, object) in [(per_entry(check_test_spec(104)), check_test_spec(104)), (check_test_spec(104), per_entry(check_test_spec(104)))] {
+        let report = run_live_check(object, &create_check_test_maps(&daemon), kernel_tc_hot_restart_compat_token(false));
+        assert_eq!((report.verdict.as_str(), report.maps.len()), (HOT_RESTART_VERDICT_HOT, 3), "{report:?}");
+        assert!(report.maps.iter().all(|m| m.compatible && !m.copied && m.reason.is_empty()), "{report:?}");
+    }
+    // Any other flag still counts.
+    let mut other = check_test_spec(104);
+    other.maps.get_mut(KERNEL_FLOWS_MAP_NAME).unwrap().flags = 1 << 7; // BPF_F_RDONLY_PROG
+    let report = run_live_check(check_test_spec(104), &create_check_test_maps(&other), kernel_tc_hot_restart_compat_token(false));
+    assert_eq!(report.verdict, HOT_RESTART_VERDICT_COLD, "{report:?}");
 }
 
 // TestHotRestartEngineCheckLiveListedValueGrowthIsCopied.

@@ -12,7 +12,7 @@ Key design guarantees:
 - **Automatic `wan_core` `pd_prefix` tracking for NPTv6**: resolves `wan.adapter` (`control.typed_services.v1`) and subscribes to `resource.changed` on `wan_core/status` and `lan_core/status`. Whenever an ISP delegates or rotates a DHCPv6-PD prefix (`pd_prefix`), `multiwan` writes the explicit `prefix` and `lan_prefix` into `egress_target_plans` (never passing `"auto"`, matching SDK v34).
 - **Minimal-churn weighted stickiness**: compiles healthy active-tier WANs into a 256-slot ring (`mwan_rings`) using exact Hamilton/largest-remainder quotas and minimal-disruption incremental slot updates so healthy WAN clients do not shift egress when a sibling WAN fails or recovers.
 - **Host-governed health probing (`net.icmp.ping` v28 / TCP / HTTP / link)**: all probes run asynchronously via `worker.dispatch` (`onProbeRun`) in a lightweight `"shared"` worker — zero custom raw sockets and zero `libc` dependency. `net.icmp.ping` runs locally in the Linux worker under host `net_access` (`operations: ["icmp"]`) enforcement.
-- **Read-only mode (`control.read_only.v1`)**: query actions (`status`, `interfaces`, `events`) remain fully functional while all resource mutations and write actions (`apply`, `probe_now`, `force_state`, `evict_flows`, `reset_health`) are rejected when read-only mode is active.
+- **Read-only mode (`control.read_only.v1`)**: query actions (`status`, `interfaces`, `events`, `check_record`) remain fully functional while all resource mutations and write actions (`apply`, `probe_now`, `force_state`, `evict_flows`, `reset_health`) are rejected when read-only mode is active.
 
 ---
 

@@ -470,7 +470,9 @@
 .kernel-runtime-table :is(.stat-pill, .badge)::before, #workersTable .badge::before { content: ''; width: 6px; height: 6px; flex: none; border-radius: var(--r-pill); background: currentColor; }
 .kernel-runtime-table td:first-child .badge { color: var(--ink); font-weight: 600; }
 .kernel-runtime-table td:first-child .badge::before, .kernel-runtime-table .kernel-runtime-reconcile-badge::before { content: none; }
-.kernel-runtime-table .kernel-runtime-reconcile-badge { border-radius: var(--r-sm); text-decoration: underline dotted; text-decoration-color: var(--off); text-underline-offset: 4px; }
+.kernel-runtime-table .kernel-runtime-reconcile-badge { border-radius: var(--r-sm); text-decoration-line: underline; text-decoration-style: dotted; text-decoration-color: var(--off); text-underline-offset: 4px; }
+.kernel-runtime-table .kernel-runtime-reconcile-badge:is(:hover, [aria-expanded='true']) { text-decoration-color: currentColor; }
+.kernel-runtime-table .kernel-runtime-reconcile-badge:not(.badge-error):is(:hover, [aria-expanded='true']) { color: var(--ink); }
 #kernelRuntimeTable :is(th, td):is(:nth-child(5), :nth-child(6)) { text-align: right; }
 #kernelRuntimeTable td:is(:nth-child(5), :nth-child(6)) { font: 400 var(--fs-sm)/20px var(--font-ui); font-variant-numeric: tabular-nums; }
 

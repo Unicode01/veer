@@ -232,6 +232,16 @@ pub fn resolve_panel_tls_path(base_dir: &str, path: &str) -> String {
     veer_gocompat::filepath::join(&[base_dir, path])
 }
 
+/// Whether the certificate files the config names load, if it names any:
+/// without them HTTPS cannot start. With none named, Veer makes its own.
+pub fn check_named_certificate(cfg: &Config, base_dir: &str) -> Result<()> {
+    if cfg.web_tls_cert_file.is_empty() {
+        return Ok(());
+    }
+    let path = |file: &str| resolve_panel_tls_path(base_dir, file);
+    load_x509_key_pair(&path(&cfg.web_tls_cert_file), &path(&cfg.web_tls_key_file)).map(|_| ())
+}
+
 /// Go `tls.LoadX509KeyPair`.
 pub fn load_x509_key_pair(cert_file: &str, key_file: &str) -> Result<KeyPair> {
     load_pair_files(cert_file, key_file).map_err(|(_, err)| err)

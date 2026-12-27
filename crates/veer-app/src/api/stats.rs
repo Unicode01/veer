@@ -12,7 +12,7 @@ use veer_store::Db;
 
 use super::egress_nats::{load_effective_egress_nat_meta_by_ids, load_effective_egress_nat_protocol_by_ids};
 use super::rules::{load_effective_rule_meta_by_ids, load_effective_rule_protocol_by_ids, parse_optional_bool_query};
-use super::support::{process_manager_config, require_db, trimmed, write_error, write_internal_error, Pm};
+use super::support::{require_db, trimmed, write_error, write_internal_error, Pm};
 use super::write_json;
 use crate::dataplane_policy::{egress_target_id_for_rule_id, EgressTarget};
 use crate::db::{db_get_range_meta_by_ids, db_get_range_protocol_map_by_ids};
@@ -311,12 +311,11 @@ pub fn handle_list_rule_stats(w: &mut ResponseWriter, r: &mut Request, db: Optio
         return write_json(w, 200, &paginate_rule_stats_items(&[], &query));
     }
     let Some(db) = require_db(w, db) else { return };
-    let cfg = process_manager_config(pm);
     let mut result: Vec<RuleStatsListItem> = stats_map.values().map(rule_stats_list_item).collect();
     let stats_ids: Vec<i64> = stats_map.keys().copied().collect();
     let needs_all_meta = query.sort_key == "remark";
     if needs_all_meta {
-        let meta = match load_effective_rule_meta_by_ids(db, &stats_ids, cfg.as_ref()) {
+        let meta = match load_effective_rule_meta_by_ids(db, &stats_ids, pm) {
             Ok(meta) => meta,
             Err(err) => return write_internal_error(w, &err),
         };
@@ -324,7 +323,7 @@ pub fn handle_list_rule_stats(w: &mut ResponseWriter, r: &mut Request, db: Optio
             item.remark = meta.get(&item.rule_stats_report__rule_id).map(|rule| rule.remark.clone()).unwrap_or_default();
         }
     } else if query.sort_key == "current_conns" {
-        let protocols = match load_effective_rule_protocol_by_ids(db, &stats_ids, cfg.as_ref()) {
+        let protocols = match load_effective_rule_protocol_by_ids(db, &stats_ids, pm) {
             Ok(protocols) => protocols,
             Err(err) => return write_internal_error(w, &err),
         };
@@ -339,7 +338,7 @@ pub fn handle_list_rule_stats(w: &mut ResponseWriter, r: &mut Request, db: Optio
     let mut resp = paginate_rule_stats_items(&result, &query);
     if !needs_all_meta && !resp.items.is_empty() {
         let ids: Vec<i64> = resp.items.iter().map(|item| item.rule_stats_report__rule_id).collect();
-        let meta = match load_effective_rule_meta_by_ids(db, &ids, cfg.as_ref()) {
+        let meta = match load_effective_rule_meta_by_ids(db, &ids, pm) {
             Ok(meta) => meta,
             Err(err) => return write_internal_error(w, &err),
         };
@@ -414,18 +413,17 @@ pub fn handle_list_egress_nat_stats(w: &mut ResponseWriter, r: &mut Request, db:
         return write_json(w, 200, &paginate_egress_nat_stats_items(&[], &query));
     }
     let Some(db) = require_db(w, db) else { return };
-    let cfg = process_manager_config(pm);
     let mut result: Vec<EgressNATStatsListItem> = stats_map.values().map(egress_nat_stats_list_item).collect();
     let stats_ids: Vec<i64> = stats_map.keys().copied().collect();
     let needs_all_meta = egress_nat_stats_sort_needs_all_meta(&query.sort_key);
     if needs_all_meta {
-        let meta = match load_effective_egress_nat_meta_by_ids(db, &stats_ids, cfg.as_ref()) {
+        let meta = match load_effective_egress_nat_meta_by_ids(db, &stats_ids, pm) {
             Ok(meta) => meta,
             Err(err) => return write_internal_error(w, &err),
         };
         populate_egress_nat_stats_items_meta(&mut result, &meta, &targets);
     } else if query.sort_key == "current_conns" {
-        let protocols = match load_effective_egress_nat_protocol_by_ids(db, &stats_ids, cfg.as_ref()) {
+        let protocols = match load_effective_egress_nat_protocol_by_ids(db, &stats_ids, pm) {
             Ok(protocols) => protocols,
             Err(err) => return write_internal_error(w, &err),
         };
@@ -441,7 +439,7 @@ pub fn handle_list_egress_nat_stats(w: &mut ResponseWriter, r: &mut Request, db:
     let mut resp = paginate_egress_nat_stats_items(&result, &query);
     if !needs_all_meta && !resp.items.is_empty() {
         let ids: Vec<i64> = resp.items.iter().map(|item| item.egress_nat_stats_report__egress_natid).collect();
-        let meta = match load_effective_egress_nat_meta_by_ids(db, &ids, cfg.as_ref()) {
+        let meta = match load_effective_egress_nat_meta_by_ids(db, &ids, pm) {
             Ok(meta) => meta,
             Err(err) => return write_internal_error(w, &err),
         };
@@ -472,9 +470,8 @@ pub fn handle_list_current_conns(w: &mut ResponseWriter, _r: &mut Request, db: O
         None => Default::default(),
     };
     let Some(db) = require_db(w, db) else { return };
-    let cfg = process_manager_config(pm);
     let rule_ids: Vec<i64> = rule_stats.keys().copied().collect();
-    let rule_protocols = match load_effective_rule_protocol_by_ids(db, &rule_ids, cfg.as_ref()) {
+    let rule_protocols = match load_effective_rule_protocol_by_ids(db, &rule_ids, pm) {
         Ok(protocols) => protocols,
         Err(err) => return write_internal_error(w, &err),
     };
@@ -484,7 +481,7 @@ pub fn handle_list_current_conns(w: &mut ResponseWriter, _r: &mut Request, db: O
         Err(err) => return write_internal_error(w, &err),
     };
     let egress_nat_ids: Vec<i64> = egress_nat_stats.keys().copied().collect();
-    let egress_nat_protocols = match load_effective_egress_nat_protocol_by_ids(db, &egress_nat_ids, cfg.as_ref()) {
+    let egress_nat_protocols = match load_effective_egress_nat_protocol_by_ids(db, &egress_nat_ids, pm) {
         Ok(protocols) => protocols,
         Err(err) => return write_internal_error(w, &err),
     };

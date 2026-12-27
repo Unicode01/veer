@@ -16,7 +16,7 @@ use veer_gocompat::time::GoTime;
 use veer_store::Db;
 
 use super::egress_nats::load_effective_enabled_egress_nat_items;
-use super::support::{build_egress_nat_status, build_range_status, build_rule_status, process_manager_config, require_db, write_error, write_internal_error, Pm};
+use super::support::{build_egress_nat_status, build_range_status, build_rule_status, require_db, write_error, write_internal_error, Pm};
 use super::write_json;
 use crate::api_request::{decode_json_request_body, API_JSON_BODY_MAX_BYTES};
 use crate::api_validation::load_api_interface_infos;
@@ -365,7 +365,7 @@ pub fn handle_list_workers(w: &mut ResponseWriter, r: &mut Request, db: Option<&
         workers.push(view);
     }
 
-    let all_egress_nats = match load_effective_enabled_egress_nat_items(db, process_manager_config(pm).as_ref()) {
+    let all_egress_nats = match load_effective_enabled_egress_nat_items(db, pm) {
         Ok(items) => items,
         Err(err) => return write_internal_error(w, &err),
     };

@@ -7,6 +7,7 @@
 //! worker and lan_core's library: `VEER_TEST_PLUGINS_DIR`, see
 //! plugin_integration_test_support.rs).
 
+use std::sync::Arc;
 
 use crate::api::egress_nats::{load_effective_egress_nat_meta_by_ids, load_effective_egress_nat_protocol_by_ids, load_effective_enabled_egress_nat_items};
 use crate::db::db_add_egress_nat;
@@ -15,6 +16,7 @@ use crate::model::{Config, EgressNAT};
 use crate::plugin_control_runtime::test_support::{open_test_db, plugins_enabled_test_config, TempDir};
 use crate::plugin_egress_nat_plan::PLUGIN_EGRESS_NAT_PLANS_RESOURCE_ID;
 use crate::plugin_integration_test_support::copy_bundled_plugin;
+use crate::procmgr::ProcessManager;
 
 /// Go `insertPluginEgressNATPlanForTest`.
 fn insert_plugin_egress_nat_plan_for_test(db: &veer_store::Db, plugin_id: &str, key: &str, data_json: &str, enabled: bool) {
@@ -35,6 +37,10 @@ fn lan_core_config(dir: &TempDir, plugins_enabled: Option<bool>) -> Config {
         plugins_enabled_setting: plugins_enabled.map(Box::new),
         ..Default::default()
     })
+}
+
+fn manager(db: &veer_store::Db, cfg: &Config) -> Arc<ProcessManager> {
+    Arc::new(ProcessManager { db: Some(db.clone()), cfg: Some(Arc::new(cfg.clone())), ..ProcessManager::bare() })
 }
 
 /// Go TestPluginEgressNATPlanAppearsInEffectiveEgressNATItems: lan_core's
@@ -63,7 +69,7 @@ fn plugin_egress_nat_plan_appears_in_effective_egress_nat_items() {
         true,
     );
 
-    let items = load_effective_enabled_egress_nat_items(&db.db, Some(&cfg)).unwrap_or_else(|err| panic!("loadEffectiveEnabledEgressNATItems() error = {err:#}"));
+    let items = load_effective_enabled_egress_nat_items(&db.db, Some(&manager(&db.db, &cfg))).unwrap_or_else(|err| panic!("loadEffectiveEnabledEgressNATItems() error = {err:#}"));
     assert_eq!(items.len(), 1, "effective egress nats = {items:?}, want one plugin plan");
     let item = items[0].clone();
     assert!(item.id < 0, "plugin egress nat id = {}, want synthetic negative id", item.id);
@@ -91,13 +97,13 @@ fn plugin_egress_nat_plan_appears_in_effective_egress_nat_items() {
     )
     .unwrap_or_else(|err| panic!("dbAddEgressNAT() error = {err:#}"));
 
-    let meta = load_effective_egress_nat_meta_by_ids(&db.db, &[explicit_id, item.id], Some(&cfg)).unwrap_or_else(|err| panic!("loadEffectiveEgressNATMetaByIDs() error = {err:#}"));
+    let meta = load_effective_egress_nat_meta_by_ids(&db.db, &[explicit_id, item.id], Some(&manager(&db.db, &cfg))).unwrap_or_else(|err| panic!("loadEffectiveEgressNATMetaByIDs() error = {err:#}"));
     let got = meta.get(&explicit_id).cloned().unwrap_or_default();
     assert!(got.parent_interface == "brlan1" && got.out_interface == "veerwan0", "effective meta[{explicit_id}] = {got:?}, want explicit egress nat metadata");
     let got = meta.get(&item.id).cloned().unwrap_or_default();
     assert!(got.parent_interface == "brlan0" && got.out_interface == "veerwan0", "effective meta[{}] = {got:?}, want plugin egress nat metadata", item.id);
     let protocols =
-        load_effective_egress_nat_protocol_by_ids(&db.db, &[explicit_id, item.id], Some(&cfg)).unwrap_or_else(|err| panic!("loadEffectiveEgressNATProtocolByIDs() error = {err:#}"));
+        load_effective_egress_nat_protocol_by_ids(&db.db, &[explicit_id, item.id], Some(&manager(&db.db, &cfg))).unwrap_or_else(|err| panic!("loadEffectiveEgressNATProtocolByIDs() error = {err:#}"));
     assert_eq!(protocols.get(&explicit_id).map(String::as_str), Some("udp"), "effective protocol[{explicit_id}]");
     assert_eq!(protocols.get(&item.id).map(String::as_str), Some("tcp+udp"), "effective protocol[{}]", item.id);
 }
@@ -124,12 +130,12 @@ fn plugin_egress_nat_plan_requires_active_plugin_and_no_overlap() {
         true,
     );
 
-    let items = load_effective_enabled_egress_nat_items(&db.db, Some(&lan_core_config(&plugins_dir, Some(false))))
+    let items = load_effective_enabled_egress_nat_items(&db.db, Some(&manager(&db.db, &lan_core_config(&plugins_dir, Some(false)))))
         .unwrap_or_else(|err| panic!("loadEffectiveEnabledEgressNATItems(disabled plugins) error = {err:#}"));
     assert!(items.is_empty(), "effective egress nats with plugins disabled = {items:?}, want none");
 
     veer_store::set_plugin_enabled(&db.db, "lan_core", false).unwrap_or_else(|err| panic!("SetPluginEnabled(lan_core false) error = {err:#}"));
-    let items = load_effective_enabled_egress_nat_items(&db.db, Some(&lan_core_config(&plugins_dir, Some(true))))
+    let items = load_effective_enabled_egress_nat_items(&db.db, Some(&manager(&db.db, &lan_core_config(&plugins_dir, Some(true)))))
         .unwrap_or_else(|err| panic!("loadEffectiveEnabledEgressNATItems(disabled plugin state) error = {err:#}"));
     assert!(items.is_empty(), "effective egress nats with plugin state disabled = {items:?}, want none");
     veer_store::set_plugin_enabled(&db.db, "lan_core", true).unwrap_or_else(|err| panic!("SetPluginEnabled(lan_core true) error = {err:#}"));
@@ -143,7 +149,7 @@ fn plugin_egress_nat_plan_requires_active_plugin_and_no_overlap() {
         ..Default::default()
     };
     let id = db_add_egress_nat(&db.db, &explicit).unwrap_or_else(|err| panic!("dbAddEgressNAT() error = {err:#}"));
-    let items = load_effective_enabled_egress_nat_items(&db.db, Some(&cfg)).unwrap_or_else(|err| panic!("loadEffectiveEnabledEgressNATItems(overlap) error = {err:#}"));
+    let items = load_effective_enabled_egress_nat_items(&db.db, Some(&manager(&db.db, &cfg))).unwrap_or_else(|err| panic!("loadEffectiveEnabledEgressNATItems(overlap) error = {err:#}"));
     assert!(items.len() == 1 && items[0].id == id, "effective egress nats with overlap = {items:?}, want explicit nat {id} only");
 }
 
@@ -231,7 +237,7 @@ fn bundled_lan_core_apply_network_creates_bridge_and_egress_plan() {
     for want in [r#""owner_plugin":"lan_core""#, r#""source":"lan_core""#, r#""parent_interface":"brlan0""#, r#""out_interface":"veerwan0""#, r#""protocol":"tcp+udp+icmp""#, r#""enabled":true"#] {
         assert!(plan_record.data_json.contains(want), "lan_core egress_nat_plans/default = {}, missing {want}", plan_record.data_json);
     }
-    let effective = load_effective_enabled_egress_nat_items(&db.db, Some(&cfg)).unwrap_or_else(|err| panic!("loadEffectiveEnabledEgressNATItems() error = {err:#}"));
+    let effective = load_effective_enabled_egress_nat_items(&db.db, Some(&manager(&db.db, &cfg))).unwrap_or_else(|err| panic!("loadEffectiveEnabledEgressNATItems() error = {err:#}"));
     assert!(
         effective.len() == 1 && effective[0].id < 0 && effective[0].parent_interface == "brlan0" && effective[0].out_interface == "veerwan0",
         "effective egress nats after lan_core apply = {effective:?}, want one synthetic brlan0 -> veerwan0 item"

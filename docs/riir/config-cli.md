@@ -468,8 +468,8 @@ install dir) and print to **stderr**
   `  %-8s  <id> <version>[: reason]` (status `BLOCKED` uppercased), and
   `verdict:  ok - every installed plugin can run on this version` or
   `verdict:  blocked - N installed plugin(s) cannot run on this version`.
-- **Parsed by** `deploy.sh:1136-1324`: a copy of the new binary is installed as
-  `${INSTALL_DIR}/.veer-plugin-check.$$` (mode 700) and run as
+- **Parsed by** `check_installed_plugins` in `deploy.sh`: the new binary, which
+  waits beside the old one as `${INSTALL_DIR}/veer.next.$$`, is run as
   `plugin preflight --json --install-dir ${INSTALL_DIR} --config ${INSTALL_DIR}/config.json`
   with **stdout and stderr merged** (`2>&1`) into one string that Python
   `json.loads`. Any stray stderr output (a log line from catalog loading, the
@@ -700,7 +700,7 @@ re-create the control socket (`ipcsec/ipc_security_linux.go:30`).
 
 Files owned by deploy.sh (the daemon does not read them, except the marker):
 `veer` (0755), `forward -> veer` symlink, `veer.rollback`, `config.json.rollback` (0600),
-`.plugins.rollback/`, `.plugins.next.<pid>/`, `.veer-plugin-check.<pid>`,
+`.plugins.rollback/`, `.plugins.next.<pid>/`, `veer.next.<pid>`, `.firewall-pending`,
 `kernel/<rel>/veer_kfuncs.ko.rollback`, `veer-runtime-prepare`, `veer-openrc-launch`,
 `/usr/local/bin/veer -> ${INSTALL_DIR}/veer` (`deploy.sh:133-162,383,438-458,527-537,932-956,1957,2032-2045`).
 Host files touched by the daemon (other docs): `/etc/network/interfaces`

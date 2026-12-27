@@ -3449,10 +3449,11 @@
 
   app.createTagBadgeNode = function createTagBadgeNode(table, tag, active) {
     if (!tag) return app.emptyCellNode();
-    return app.createNode('span', {
+    return app.createNode('button', {
       className: 'tag-badge' + (active ? ' tag-active' : ''),
       text: tag,
       title: tag,
+      attrs: { type: 'button', 'aria-pressed': String(!!active) },
       dataset: {
         table: table,
         tag: tag

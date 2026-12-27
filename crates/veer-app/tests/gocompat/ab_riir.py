@@ -125,10 +125,12 @@ again, each time in release mode from a file:// mirror. Each step is checked
 with snapshots, the daemon log, the bootstrap/deploy output, the streams and
 the API key: one key throughout, the former plugin administrator token
 refused where it is retired. Going back to a release before v0.8.0 is a cold
-restart (AB_REL_COLD_BACK=0 for one that is not): the pre-check has to say
-so, and the streams start again after it. Last, what happens to somebody who
-does not rename the key: a rollback, the refused upgrade after it, and one
-with the second key deleted (rel_unprepared).
+restart: the pre-check has to say so, and the streams start again after it.
+Last, what happens to somebody who does not rename the key: a rollback, the
+refused upgrade after it, and one with the second key deleted
+(rel_unprepared). AB_REL_COLD_BACK=0 is for an old release from v0.8.0 on: it
+knows the key by its name, takes the tables over, and there is no such last
+part.
 
 5e, `apidump VERSION TAG` (docs/riir/phase5.md §9), on a fresh copy of the
 prepared install: VERSION starts and converges as in a run, $AB_DUMP_SETTLE
@@ -2602,7 +2604,9 @@ def rel_checks(step, cold):
     verdict = "cold" if cold else "hot"
     checks = {"bootstrap exit 0": boot.get("rc") == 0,
               "deploy: hot updated and ready": bool(boot.get("hot_updated")),
-              "hot-restart check: %s" % verdict: boot.get("check_verdict") == verdict,
+              # v0.8.0's own check calls every hot restart from Linux 6.6 on a cold one.
+              "hot-restart check: %s" % verdict: boot.get("check_verdict") == verdict
+              or (REL_OLD == "v0.8.0" and "rollback" in step["label"] and boot.get("check_verdict") == "cold"),
               "plugins active": "plugins_error" not in step,
               "converged": step.get("converged_s") is not None}
     traffic = step.get("traffic") or {}
@@ -2710,7 +2714,8 @@ def rehearsal():
         snaps["rust"] = rel_step("2-upgrade-rust", AB + "/bootstrap.sh",
                                  rel_env(VEER_RELEASE_BASE_URL="file://%s/rel-rust" % AB), topo, service,
                                  snaps["v042"], report)
-        rel_former_key_names()
+        if REL_COLD_BACK:
+            rel_former_key_names()
         snaps["back"] = rel_step("3-rollback-v042", AB + "/bootstrap.sh",
                                  rel_env(VEER_VERSION=REL_OLD, VEER_RELEASE_BASE_URL="file://%s/rel-v042" % AB),
                                  topo, service, snaps["rust"], report, cold=stop if REL_COLD_BACK else None)
@@ -2723,7 +2728,8 @@ def rehearsal():
         report["diff_candidates"] = state_diff(snaps["rust"], snaps["again"])
         log("candidate -> candidate after the second round: diff", len(report["diff_candidates"]),
             report["diff_candidates"][:20])
-        rel_unprepared(topo, service, report, stop)
+        if REL_COLD_BACK:
+            rel_unprepared(topo, service, report, stop)
     except Exception as err:  # noqa: BLE001 - recorded, then the run fails
         report["errors"].append("%s: %s" % (type(err).__name__, err))
         log("rehearsal FAILED:", err)

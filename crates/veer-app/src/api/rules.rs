@@ -12,7 +12,7 @@ use veer_gocompat::strings::to_lower;
 use veer_store::{is_no_rows, Db};
 
 use super::support::{
-    build_rule_status, process_manager_config, query_id, redistribute, require_db, trimmed, write_deleted, write_enabled_state, write_error, write_internal_error,
+    build_rule_status, process_manager_config, query_id, redistribute, require_db, running_catalog_for_plans, trimmed, write_deleted, write_enabled_state, write_error, write_internal_error,
     write_invalid_request_body, write_validation_issue_response, Pm,
 };
 use super::{write_json, RuleFilter};
@@ -25,8 +25,8 @@ use crate::db::{
     db_update_rule, SqlRuleStore,
 };
 use crate::gohttp::{Request, ResponseWriter};
-use crate::model::{Config, Rule, RuleBatchRequest, RuleBatchResponse, RuleSetEnabledRequest, RuleStatus, RuleValidateResponse};
-use crate::plugin_forward_rule_plan::{load_plugin_forward_rules_with_catalog, max_rule_id};
+use crate::model::{Rule, RuleBatchRequest, RuleBatchResponse, RuleSetEnabledRequest, RuleStatus, RuleValidateResponse};
+use crate::plugin_forward_rule_plan::{load_plugin_forward_rules_with_catalog, max_rule_id, PLUGIN_FORWARD_RULE_PLANS_RESOURCE_ID};
 use crate::procmgr::ProcessManager;
 use crate::runtime_support::transparent_routing_last_error;
 
@@ -37,7 +37,7 @@ pub fn handle_list_rules(w: &mut ResponseWriter, r: &mut Request, db: Option<&Db
         Err(message) => return write_error(w, 400, &message),
     };
     let Some(db) = require_db(w, db) else { return };
-    let rules = match load_effective_forward_rules(db, process_manager_config(pm).as_ref()) {
+    let rules = match load_effective_forward_rules(db, pm) {
         Ok(rules) => rules,
         Err(err) => return write_internal_error(w, &err),
     };
@@ -61,19 +61,21 @@ pub fn handle_list_rules(w: &mut ResponseWriter, r: &mut Request, db: Option<&Db
 
 /// Go `loadEffectiveForwardRules`: the stored rules and the plugins'
 /// forward rule plans compiled against them.
-pub fn load_effective_forward_rules(db: &dyn SqlRuleStore, cfg: Option<&Config>) -> Result<Vec<Rule>> {
+pub fn load_effective_forward_rules(db: &dyn SqlRuleStore, pm: Pm<'_>) -> Result<Vec<Rule>> {
     let mut rules = db_get_rules(db)?;
     let sites = db_get_sites(db)?;
     let ranges = db_get_ranges(db)?;
     let mut next_synthetic_rule_id = max_rule_id(&rules) + 1;
-    let (plugin_rules, _) = load_plugin_forward_rules_with_catalog(db, cfg, None, &rules, &sites, &ranges, &mut next_synthetic_rule_id)?;
+    let cfg = process_manager_config(pm);
+    let catalog = running_catalog_for_plans(pm, db, PLUGIN_FORWARD_RULE_PLANS_RESOURCE_ID)?;
+    let (plugin_rules, _) = load_plugin_forward_rules_with_catalog(db, cfg.as_ref(), catalog.as_ref(), &rules, &sites, &ranges, &mut next_synthetic_rule_id)?;
     rules.extend(plugin_rules);
     Ok(rules)
 }
 
 /// Go `loadEffectiveRuleMetaByIDs`: the stored rules' metadata, then the
 /// effective rules for IDs the store does not have (plugin rules).
-pub fn load_effective_rule_meta_by_ids(db: &dyn SqlRuleStore, ids: &[i64], cfg: Option<&Config>) -> Result<BTreeMap<i64, Rule>> {
+pub fn load_effective_rule_meta_by_ids(db: &dyn SqlRuleStore, ids: &[i64], pm: Pm<'_>) -> Result<BTreeMap<i64, Rule>> {
     if ids.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -82,7 +84,7 @@ pub fn load_effective_rule_meta_by_ids(db: &dyn SqlRuleStore, ids: &[i64], cfg: 
         return Ok(result);
     }
     let requested: BTreeSet<i64> = ids.iter().copied().collect();
-    for rule in load_effective_forward_rules(db, cfg)? {
+    for rule in load_effective_forward_rules(db, pm)? {
         if requested.contains(&rule.id) {
             result.insert(rule.id, rule);
         }
@@ -91,7 +93,7 @@ pub fn load_effective_rule_meta_by_ids(db: &dyn SqlRuleStore, ids: &[i64], cfg: 
 }
 
 /// Go `loadEffectiveRuleProtocolByIDs`.
-pub fn load_effective_rule_protocol_by_ids(db: &dyn SqlRuleStore, ids: &[i64], cfg: Option<&Config>) -> Result<BTreeMap<i64, String>> {
+pub fn load_effective_rule_protocol_by_ids(db: &dyn SqlRuleStore, ids: &[i64], pm: Pm<'_>) -> Result<BTreeMap<i64, String>> {
     if ids.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -100,7 +102,7 @@ pub fn load_effective_rule_protocol_by_ids(db: &dyn SqlRuleStore, ids: &[i64], c
         return Ok(result);
     }
     let requested: BTreeSet<i64> = ids.iter().copied().collect();
-    for rule in load_effective_forward_rules(db, cfg)? {
+    for rule in load_effective_forward_rules(db, pm)? {
         if requested.contains(&rule.id) {
             result.insert(rule.id, rule.protocol);
         }
