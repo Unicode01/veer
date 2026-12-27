@@ -200,9 +200,9 @@ esac
 cleanup_on_exit() {
     rm -f -- "${BINARY_STAGED_PATH}"
     # Of no use while config.json (still or again) has the address it holds.
-    local pending=""
+    local pending="" address=""
     if [[ -s "${FIREWALL_PENDING_PATH}" ]] && read -r pending < "${FIREWALL_PENDING_PATH}" &&
-        [[ "$(panel_address 2>/dev/null)" == "${pending}" ]]; then
+        address="$(panel_address 2>/dev/null)" && [[ "${address}" == "${pending}" ]]; then
         rm -f -- "${FIREWALL_PENDING_PATH}"
     fi
     if [[ "${PRESERVE_HOT_RESTART_MARKERS_ON_EXIT}" == "1" ]]; then
@@ -1351,7 +1351,13 @@ print("PLUGIN_CHECK_UPGRADE=" + shlex.quote(" ".join(upgrade)))
 print("PLUGIN_CHECK_KEEP=" + shlex.quote(" ".join(keep)))
 print(f"PLUGIN_CHECK_BLOCKED={blocked}")
 PY
-)" || fail "无法解析插件兼容性检查结果，未替换二进制、配置与插件"
+)" || {
+        if [[ "${phase}" == "after" ]]; then
+            warn "插件兼容性检查的结果无法解析"
+            return 1
+        fi
+        fail "无法解析插件兼容性检查结果，未替换二进制、配置与插件"
+    }
     eval "${assignments}"
 
     if (( PLUGIN_CHECK_BLOCKED > 0 )); then

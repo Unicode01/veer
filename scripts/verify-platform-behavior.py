@@ -293,6 +293,8 @@ install_bundled_plugins
             "check that fails stops": dict(raw="boom", status="2", rc=1, says="插件兼容性检查未完成，未替换"),
             "a check that fails after the bundle is the caller's to undo": dict(
                 raw="boom", status="2", phase="after", rc=1, says="插件兼容性检查未完成: boom"),
+            "nor can one be used whose result makes no sense": dict(
+                raw="boom", phase="after", rc=1, says="插件兼容性检查的结果无法解析"),
             "no config means a fresh install": dict(raw="unused", config=False, rc=0, upgrade="", called=False),
         }
         for name, case in cases.items():
