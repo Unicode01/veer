@@ -14,7 +14,7 @@
 //! docs/riir/CONVENTIONS.md section 6, one at a time (`--test-threads=1`).
 
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
 use veer_ebpf::hotrestart::names;
@@ -151,10 +151,11 @@ fn bulk_download_from(t: &EgressNATIntegrationTopology, addr: IpAddr, bytes: usi
                             Err(_) => break,
                         }
                     }
-                    return;
+                    let _ = conn.shutdown(Shutdown::Write);
+                    return Some(conn);
                 }
                 Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
-                Err(_) => return,
+                Err(_) => return None,
             }
         }
     });
@@ -172,7 +173,12 @@ fn bulk_download_from(t: &EgressNATIntegrationTopology, addr: IpAddr, bytes: usi
         }
         got
     });
-    let _ = server.join();
+    // A download given up half way leaves segments nobody acknowledged. After
+    // an ordinary close the backend sends one of them again, up to seconds
+    // later, into what the test counts by then: reset the connection.
+    if let Ok(Some(conn)) = server.join() {
+        socket2::SockRef::from(&conn).set_linger(Some(Duration::ZERO)).unwrap();
+    }
     got
 }
 
@@ -830,6 +836,12 @@ fn root_device_table_counts_blocks_and_limits_ipv6() {
     ping(WAN_V6);
     assert_eq!(device_counters(&table, mac), before, "traffic within the LANs and with this host does not count");
     must_run_dataplane_perf_cmd(&["ip", "-6", "addr", "add", "2001:db8:d::1/64", "dev", &t.uplink_host_if, "nodad"]);
+    // The kernel adds the address's route a moment later. The daemon hears
+    // of that route; here the refresh has to wait for it.
+    crate::plugin_control_runtime::test_support::wait_until("the route of the new address", Duration::from_secs(5), || {
+        let routes = std::process::Command::new("ip").args(["-6", "route", "show", "table", "local", "2001:db8:d::1"]).output().expect("ip route");
+        !routes.stdout.is_empty()
+    });
     rt.0.refresh_device_nets_v6();
     ping("2001:db8:d::1");
     assert_eq!(device_counters(&table, mac), before, "nor does that with an address this host got later");
