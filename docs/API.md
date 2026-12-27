@@ -2203,8 +2203,8 @@ The device table records the devices on the LAN by MAC address, and counts, limi
 {
   "enabled": true,
   "capacity": 4095,
-  "sampled_at_ms": 1765596067123,
-  "connections_sampled_at_ms": 1765596065010,
+  "sampled_at_ms": 1797133267123,
+  "connections_sampled_at_ms": 1797133265010,
   "devices": [
     {
       "mac": "aa:bb:cc:dd:ee:ff",

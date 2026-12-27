@@ -899,6 +899,25 @@ fn control_rejects_too_many_timers() {
     assert_eq!(js.rt.plugin_timer_list("control_plugin"), GoValue::Array(Vec::new()), "no partial timer apply on limit error");
 }
 
+/// What `timer.list` gives a plugin, as docs/PLUGIN-AI.md says it: these
+/// fields, and a change of the running handler only after it.
+#[test]
+fn timer_list_shows_what_was_set_before_the_handler() {
+    let js = JsPlugin::new(
+        &control_plugin_manifest(r#"["kv", "timer"]"#),
+        "exports.onAction = function () {\n  timer.setInterval('check', 60000, {n: 1});\n  kv.set('listed', {timers: timer.list()});\n};\n",
+    );
+    let listed = |js: &JsPlugin| -> serde_json::Value { serde_json::from_str(&js.kv("listed").expect("the list")).expect("JSON") };
+    js.apply().unwrap();
+    assert_eq!(listed(&js)["timers"], serde_json::json!([]), "the handler that sets it");
+    js.apply().unwrap();
+    let mut timer = listed(&js)["timers"][0].take();
+    let next_fire = timer["next_fire"].take();
+    assert!(next_fire.as_str().is_some_and(|at| at.starts_with("20") && at.ends_with('Z')), "next_fire = {next_fire}");
+    assert_eq!(timer, serde_json::json!({"name": "check", "kind": "interval", "delay_ms": 60000, "next_fire": null}));
+    assert!(include_str!("../../../../docs/PLUGIN-AI.md").contains("array of `{name, kind, delay_ms, next_fire}`"), "timer.list in docs/PLUGIN-AI.md");
+}
+
 /// Go TestPluginGojaControlRejectsMissingTimerPermission.
 #[test]
 fn control_rejects_missing_timer_permission() {

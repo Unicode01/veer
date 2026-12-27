@@ -348,14 +348,18 @@ mod tests {
 
 ## 3. Manifest and handlers
 
-`plugin.json` is checked strictly: an unknown field is an error. Everything the plugin registers stands in `control.register` (`resources`, `actions`, `subscriptions`, `ui`, `ebpf_objects`, `hooks`, `pipeline_attach`, …), nothing of it at the top level.
+`plugin.json` is checked strictly: an unknown field is an error. Everything the plugin registers stands in `control.register`, nothing of it at the top level.
 
-- **Permissions**: `resources`, `actions`, `services` and `capabilities` in `register` need `plugin.register`; `ui` needs `ui`; `subscriptions` need `event`, those to `net.*` topics also `net.admin` with `link.read` in `net_access`; `ebpf_objects` need `ebpf.load`; `hooks` and `pipeline_attach` need `hook.attach`. Every host call needs its own (section 4).
+- **Fields**, and there are no others:
+  - top level: `api_version`, `id`, `name`, `version`, `description` (a sentence for the user, shown in the panel), `kind` (`control`, `ui`, `pipeline`), `stability` (start with `lab`; `preview` and `stable` run the same, but the checks ask more of them; `deprecated` does not run), `compatibility`, `control`; when needed `dependencies` (`[{"id": "wan_core", "version": ">=1.4.0 <2.0.0", "optional": true}]`; an optional one is only started first when it is there, and never keeps this plugin from running) and `conflicts` (the same without `optional`)
+  - `control`: `library`, `worker`, `permissions`, `register`; when needed `net_access`, `resource_access`, `action_access`, `event_access`, `namespace_access`, `files`, `upgrade_state`
+  - `control.register`: `ui` and the arrays `resources`, `actions`, `subscriptions`, `services`, `capabilities`, `ebpf_objects`, `hooks`, `pipeline_attach`, `pipeline_nodes`, `ring_subscriptions`, `handoffs`, `virtual_interfaces`
+- **Permissions**: `resources`, `actions`, `services`, `capabilities`, `pipeline_nodes`, `handoffs` and `virtual_interfaces` in `register` need `plugin.register`; `ui` needs `ui`; `subscriptions` need `event`, those to `net.*` topics also `net.admin` with `link.read` in `net_access`; `ebpf_objects` need `ebpf.load`, `ring_subscriptions` also `ebpf.map_read`; `hooks` and `pipeline_attach` need `hook.attach`. Every host call needs its own (section 4).
 - **Names** of resources, actions, records, timers and kv entries: `^[a-z0-9][a-z0-9_.-]{0,63}$`. Plugin id: the same without the dot.
 - **`methods`** of a resource is what the page, the API and other plugins may do; **`control_methods`** what the plugin itself may do, by default the same. A resource only the plugin writes: `"methods": ["list", "get"]`, `"control_methods": ["list", "get", "create", "update", "delete"]`.
 - **`runtime_update`** decides whether a handler runs. The default `none` runs none.
   - resource: `runtime_apply` → `onResourceApply`; `manual` → none; `plugin_reconcile` for `hook_bindings`.
-  - action: `runtime_query` → `onAction`, and its value goes back to the caller. It also runs in read-only mode, so it must change nothing. `runtime_apply` → `onAction` for what changes something; only its error goes back.
+  - action: `runtime_query` → `onAction`, and its value goes back to the caller. It also runs in read-only mode, and the host does not stop it from writing. That is up to the plugin: after a query everything outside the memory of the instance is as before. It changes no record, kv entry, secret, file, timer, eBPF map or network setting, starts no job (`worker.dispatch`), and sends no request that changes something elsewhere. It may read, also over the network, and keep what it read in memory: a cache, the last counters for a rate, the result of a check. It may log. Only the `verify_action` of a file area, which is a step of an upload, may set a timer. `runtime_apply` → `onAction` for what changes something; only its error goes back.
 - **`schema`** of a resource is a JSON Schema and is checked before the record is stored: put every rule there that it can express, for a refused record is never stored. Once a router has loaded the plugin, every change of the schema needs a higher `schema_version`, also during development. If the old records no longer fit, handle `onResourceMigrate`: it returns `{"records": [{key, data, enabled}]}`, made from `ctx.records`.
 - **Secrets** (tokens, passwords) belong in `secret_fields` of the resource. The plugin reads plain text; the page gets `"__redacted__"`. An update without the field keeps the stored value, also one the plugin writes itself (the fake host does not do that): `""` deletes it. Do not make such a field `required` in the schema.
 
@@ -397,13 +401,15 @@ Rules for handlers:
 | `secret.set` | `secret` | `[key, value]` |
 | `timer.setTimeout` | `timer` | `[name, milliseconds, payload]`, 10 ms to 24 h, at most 64 timers; the same name replaces it |
 | `timer.setInterval` | `timer` | as above; the next run is counted from the end of the last |
+| `timer.clear` | `timer` | `[name]`; no error when it is not set |
+| `timer.list` | `timer` | `[]` → array of `{name, kind, delay_ms, next_fire}`; see below |
 | `worker.dispatch` | `worker` | `[worker, handler, payload]`; see below |
 | `net.http.request` | `net.http` | `[{…}]`; see below |
 | `net.dns.lookup` | `net.dns` | `[{"interface", "name", "type": "a", "timeout_ms": 3000}]` → `{records: ["192.0.2.1"]}`. No such name is an **error** |
 | `net.icmp.ping` | `net.icmp` | `[{"interface", "remote_ip", "count": 3, "timeout_ms": 1000}]` → `{sent, received, rtt_avg_us}`. No answer is not an error: test `received > 0`, for `sent` is 0 without a route |
 | `net.link.list` | `net.admin` | `[]` → array of `{name, ifindex, kind, up, oper_state, mac, mtu, addresses, master_name, master_ifindex, statistics}`. `addresses` is `null` when there are none. A pulled cable shows in `oper_state` (`down`, `lower-layer-down`), not in `up`; PPP, tunnels and dummies say `unknown` while they work |
 | `net.link.get` | `net.admin` | `[name]` → the same object; a missing interface is an **error** (`link not found`) |
-| `devices.list` | `devices.read` | `[]` → `{devices: [{mac, name, …}]}` |
+| `devices.list` | `devices.read` | `[]` → `{enabled, sampled_at_ms, devices: […]}`; see below |
 | `plugins.resources.list` | `plugin.resource` | `[plugin, resource]` → array. Needs `"resource_access": [{"plugin": "wan_core", "resource": "status", "methods": ["list"]}]` in `control`; an **error** when that plugin is missing or disabled |
 | `events.publish` | `event` | `["plugin.demo.changed", payload]`; only topics below the own id |
 
@@ -450,6 +456,8 @@ fn default_uplink(host: &Host) -> Result<Option<String>> {
 }
 ```
 
+**Timers.** For a fixed interval `host.timer_pending(name)` is all `onReconcile` needs. When the interval is a setting, compare `delay_ms` in `host.timer_list()` and set the timer only when it differs. In that list `kind` is `interval` or `timeout` and `next_fire` a UTC time as text (`"2026-12-27T09:30:00.5Z"`); the payload is not in it. What a handler sets or clears takes effect when the handler has returned, and only then does the list show it (the fake host shows it at once); a timer that came due meanwhile still runs once. While its own `onTimer` runs, an interval is still in the list and a one-shot timer is not. The timers stay when the instance crashes. An update of the plugin (without `upgrade_state`) and a restart of Veer clear them.
+
 **Slow work.** `worker.dispatch` runs a handler in another instance of the plugin, with its own memory, one instance per worker name (at most 16 names; use a fixed few, such as `probe0` to `probe3`). It returns at once, and the handler's return value is lost: hand the result back with a one-shot timer, whose `onTimer` always runs in the main instance. A timer name holds one result, so give every job its own. A job has 22 s from the dispatch on, waiting included, and is then dropped without a word: give a worker its next job only when the last one has reported or was given up.
 
 ```rust
@@ -463,6 +471,28 @@ host.timer_set_timeout(&format!("done.{key}"), 10, &json!({"site": key, "ok": ok
 Do not use `worker.call`; it waits for the main instance, which is waiting for it.
 
 **Events.** `"subscriptions": [{"id": "links", "topic": "net.link", "handler": "onNetEvent"}, {"id": "addresses", "topic": "net.addr", "handler": "onNetEvent"}]`. The payload of `net.link` has `operation` (`update`, `delete`), `name`, `admin_up`, `oper_state`; of `net.addr` `interface` and `address`. `operation: "resync"` means events were lost: read everything again. Events come in bursts, so set one short timer and do the work there. Do not subscribe to all of `net`: it wakes the plugin at every neighbour change of the LAN. `resource.changed` names a changed record (`plugin_id`, `resource_id`, `key`, `operation`), also one the plugin wrote itself, without its data.
+
+**Devices.** `devices.list` has every device the router knows on its LANs, sorted by MAC address, offline ones too:
+
+```json
+{"enabled": true, "sampled_at_ms": 1797133267123, "devices": [{
+  "mac": "aa:bb:cc:dd:ee:ff", "name": "Office printer", "hostname": "printer",
+  "online": true, "interface": "br-lan", "port": "lan2", "addresses": ["192.168.1.50", "fe80::a8bb:ccff:fedd:eeff"],
+  "lease": {"interface": "br-lan", "address": "192.168.1.50", "expires_at": "2026-12-14T03:41:07Z"},
+  "reservation": {"interface": "br-lan", "address": "192.168.1.50", "remark": "Printer"},
+  "sources": ["table", "neighbour", "lease", "reservation"],
+  "upload_bytes": 18234112, "upload_packets": 91200, "upload_dropped": 0, "upload_kbps": 0,
+  "download_bytes": 902113280, "download_packets": 640100, "download_dropped": 312, "download_kbps": 10000,
+  "blocked": false, "first_seen": "2026-12-13T02:10:00Z", "last_seen": "2026-12-13T03:41:07Z", "removable": false
+}]}
+```
+
+- `online` is the only field for the state, and it follows late. A device that has left stays `true` for up to two minutes when the list is read every 30 s, for up to three when it is read once a minute. After a longer pause the first list only makes the kernel ask the devices; a list read ten seconds later has the answer, except for a device that left within the last minute. After a reboot of the router a device is `false` until the two have talked to each other. There is no event.
+- `addresses` are those of this moment, IPv4 first, without a prefix length (`net.link.list` has one). An offline device has `[]`, and `""` as `interface` and `port`; its IPv4 address may still be in `lease` or `reservation`. Both are left out when there is none. `port` is the port of the bridge the device is behind; an online device has `""` too when the LAN is not a bridge or the bridge has not learned it.
+- Show `name` (given by the user), else `hostname` (what the device calls itself), else `mac`. The first two are `""` when there is none.
+- Test `enabled` before you use the rest, for it needs the device table (config `device_table`), which is **off by default**. Without the table `sampled_at_ms` is 0, and the counters, limits, `blocked`, `first_seen` and `last_seen` are 0, `false` and `""`, or what was stored when the table was last on. With it, a device without `table` in `sources` has 0 and `""` as well.
+- `upload_kbps` and `download_kbps` are the limits the user set, 0 for none, not the traffic. The bytes, packets and drops are totals of the Internet traffic: a rate is the difference of two lists divided by the difference of `sampled_at_ms` (Unix time in ms). The totals can fall back, for example when the user deletes the record (`removable` says whether that is possible now), so subtract with `checked_sub`.
+- The LANs are the bridges on which Veer serves DHCPv4 and the `parent_interface` of egress NAT. Devices elsewhere are not in the list.
 
 **Plan resources.** Declare the resource with its fixed id, `"runtime_update": "manual"` and the methods of a resource only the plugin writes. Write **and delete** with `apply` true, or nothing happens until something else changes, and only what is different: `host.call("resources.set", json!(["forward_rule_plans", key, plan, true, true]))`, `host.call("resources.delete", json!(["forward_rule_plans", key, true]))`.
 

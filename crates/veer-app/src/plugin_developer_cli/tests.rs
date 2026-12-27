@@ -214,6 +214,28 @@ fn guide_names_methods_of_the_contract() {
     assert!(rows >= 15, "the table of host calls was not found: {rows} rows");
 }
 
+/// The names in backticks of `text`.
+fn names_in(text: &str) -> std::collections::BTreeSet<&str> {
+    text.split('`').skip(1).step_by(2).collect()
+}
+
+/// The guide lists every field of a manifest: the host refuses all others.
+#[test]
+fn guide_lists_the_fields_of_the_manifest() {
+    let guide = GUIDE.replace('\r', "");
+    let line = |start: &str| guide.lines().find_map(|line| line.strip_prefix(start)).unwrap_or_else(|| panic!("docs/PLUGIN-AI.md has no line {start:?}"));
+    let top = names_in(line("  - top level: "));
+    for field in crate::plugin_manifest::PLUGIN_MANIFEST_STATIC_FIELDS {
+        assert!(top.contains(field), "docs/PLUGIN-AI.md does not list the manifest field {field}");
+    }
+    // What only a plugin without a library had, and what the host fills in.
+    let not_for_plugins = ["main", "sha256", "resolved_sha256"];
+    let control = crate::model::PluginControl::JSON_FIELDS.iter().copied().filter(|field| !not_for_plugins.contains(field)).collect();
+    assert_eq!(names_in(line("  - `control`: ")), control, "the fields of control in docs/PLUGIN-AI.md");
+    let register = crate::model::PluginNativeRegistration::JSON_FIELDS.iter().copied().collect();
+    assert_eq!(names_in(line("  - `control.register`: ")), register, "the fields of control.register in docs/PLUGIN-AI.md");
+}
+
 /// Go TestPluginContractCLIExportsAndChecksCanonicalContract.
 #[test]
 fn contract_exports_and_checks_canonical_contract() {

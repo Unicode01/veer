@@ -331,7 +331,7 @@ host.call("blob.verify", json!([{"key": "peer-cache"}]))?;
 - `manual`：只落库或标记 pending，不自动重算。
 - `plugin_reconcile`：宿主重算该插件的数据面（object、Hook、ring 订阅）。
 - `runtime_apply`：触发资源级运行时应用，进入插件的 `onResourceApply` handler 或宿主 runtime update。
-- 动作可使用 `runtime_query`：执行 `onAction` handler 并把 JSON 返回值放进 HTTP 响应的 `result`，不写 action runtime status、不触发 core 重分发，适合流量、链路和设备状态快照。返回值最大 64 KiB。
+- 动作可使用 `runtime_query`：执行 `onAction` handler 并把 JSON 返回值放进 HTTP 响应的 `result`，不写 action runtime status、不触发 core 重分发，适合流量、链路和设备状态快照。返回值最大 64 KiB。宿主在只读模式下也照常执行，而且不检查它做了什么，所以要由插件保证：查询不改动实例内存以外的任何东西，包括记录、kv、密钥、文件、定时器、eBPF map、网络配置和别的系统。把读到的内容留在内存里（缓存、算速率用的上次计数、检查结果）是允许的。只有文件区的 `verify_action` 例外：它是宿主在上传或删除时调用的一步，可以设一个定时器，等文件就位后再去读。
 
 #### 只读模式
 
@@ -1413,7 +1413,7 @@ let deleted = host.call("net.qdisc.delete", json!([{"interface": "eth0"}]))?;
 let list = host.call("devices.list", json!([]))?;
 ```
 
-- 返回与 `GET /api/devices` 相同的对象（`enabled`、`capacity`、`sampled_at_ms`、`devices`、`cleanup`），字段见 [API.md](API.zh-CN.md) 第 11.1 节（终端的 `removable`、`name` 和列表的 `cleanup` 是后来加的字段，旧宿主上没有）：合并终端表、LAN 接口邻居表、DHCPv4 租约和保留地址后的全部终端，终端表关闭时也一样。不带连接数（`connections`）：数连接要扫数据面流表，只给面板按需用。
+- 返回与 `GET /api/devices` 相同的对象（`enabled`、`capacity`、`sampled_at_ms`、`devices`、`cleanup`），字段见 [API.md](API.zh-CN.md) 第 11.1 节；SDK 包里没有这个文件，字段写在 [PLUGIN-AI.md](PLUGIN-AI.md#4-host-calls)（英文）的“Devices”一段（终端的 `removable`、`name` 和列表的 `cleanup` 是后来加的字段，旧宿主上没有）：合并终端表、LAN 接口邻居表、DHCPv4 租约和保留地址后的全部终端，终端表关闭时也一样。不带连接数（`connections`）：数连接要扫数据面流表，只给面板按需用。
 - 需要 `devices.read` 权限。清单里有 LAN 上每台设备的 MAC、地址和名称，这个权限不随其他权限附带。
 - 没有对应的事件，要跟踪变化的插件按需调用。调用会让内核确认 LAN 接口上过期的邻居，整个进程 30 秒最多一次，与 API 一起算。
 - 不需要额外的 feature；SDK 契约版本 26 起提供。

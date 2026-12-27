@@ -71,6 +71,28 @@ fn devices_list_answers_the_api_object() {
     assert_eq!(list[0].get("sources").and_then(|v| v.as_array()).map(Vec::len), Some(1));
 }
 
+/// The device docs/PLUGIN-AI.md shows has the fields plugins get.
+#[test]
+fn the_plugin_guide_shows_the_fields_of_a_device() {
+    use crate::device_table::{DeviceLease, DeviceList, DeviceReservation, DeviceView};
+    let guide = include_str!("../../../../docs/PLUGIN-AI.md").replace('\r', "");
+    let block = guide.split_once("\n**Devices.** ").and_then(|(_, rest)| rest.split_once("```json\n")).and_then(|(_, rest)| rest.split_once("\n```\n")).expect("the block of devices.list").0;
+    let shown: serde_json::Value = serde_json::from_str(block).expect("JSON");
+    // `connections` is counted only for the panel, `tcp_latency` is there
+    // only while the dataplane times the connections.
+    let device = DeviceView { lease: Some(DeviceLease::default()), reservation: Some(DeviceReservation::default()), ..Default::default() };
+    let real = DeviceList { devices: vec![device], ..Default::default() }.to_json();
+    let keys = |value: &serde_json::Value| value.as_object().expect("an object").keys().cloned().collect::<std::collections::BTreeSet<_>>();
+    assert!(keys(&shown).is_subset(&keys(&real)), "{shown}");
+    let (shown, real) = (&shown["devices"][0], &real["devices"][0]);
+    assert_eq!(keys(shown), keys(real));
+    for field in ["lease", "reservation"] {
+        assert_eq!(keys(&shown[field]), keys(&real[field]), "{field}");
+    }
+    let sources = [crate::device_table::DEVICE_SOURCE_TABLE, crate::device_table::DEVICE_SOURCE_NEIGHBOUR, crate::device_table::DEVICE_SOURCE_LEASE, crate::device_table::DEVICE_SOURCE_RESERVATION];
+    assert_eq!(shown["sources"], serde_json::json!(sources));
+}
+
 #[test]
 fn devices_list_without_a_controller_throws() {
     let rt = new_plugin_control_manager(None, Some(Arc::new(plugins_enabled_test_config(Config::default()))), PluginControlControllers::default()).unwrap();
