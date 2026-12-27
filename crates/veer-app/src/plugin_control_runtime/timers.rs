@@ -47,6 +47,8 @@ pub struct PluginControlTimerSpec {
 pub struct PluginControlTimerState {
     pub spec: PluginControlTimerSpec,
     pub timer: Option<TimerHandle>,
+    /// Tells a timer from the ones that had its name before: no two timers
+    /// of the manager have the same. A repeated interval keeps its own.
     pub generation: u64,
 }
 
@@ -243,12 +245,12 @@ impl PluginControlManager {
         if spec.payload.is_empty() {
             spec.payload = b"{}".to_vec();
         }
-        let mut state = st.timers.remove(&key).unwrap_or_default();
-        if let Some(timer) = &state.timer {
-            timer.stop();
-        }
-        state.spec = spec;
-        state.generation += 1;
+        clear_plugin_timer_locked(st, &key);
+        // Go counted per name and began again once the name was cleared or
+        // its one-shot timer had fired: a fire still under way then took the
+        // new timer for its own, and a new interval was armed twice.
+        st.timer_generation += 1;
+        let state = PluginControlTimerState { spec, timer: None, generation: st.timer_generation };
         self.arm_plugin_timer_locked(st, key, state);
     }
 

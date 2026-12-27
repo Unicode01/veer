@@ -482,6 +482,8 @@ pub struct PluginControlManagerState {
     /// registers its versions one by one, `plugins` is ahead. Not in Go.
     pub surface_plugins: BTreeMap<String, LoadedPlugin>,
     pub timers: HashMap<PluginControlTimerKey, timers::PluginControlTimerState>,
+    /// The generation of the timer set last.
+    pub timer_generation: u64,
     pub control_vms: Option<HashMap<String, Arc<PluginControlVM>>>,
     pub plugin_workers: Option<HashMap<PluginControlWorkerKey, Arc<PluginControlVM>>>,
     pub sync_calls: Option<HashMap<String, HashMap<String, i64>>>,

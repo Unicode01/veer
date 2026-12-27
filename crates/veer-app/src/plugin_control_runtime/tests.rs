@@ -918,6 +918,56 @@ fn timer_list_shows_what_was_set_before_the_handler() {
     assert!(include_str!("../../../../docs/PLUGIN-AI.md").contains("array of `{name, kind, delay_ms, next_fire}`"), "timer.list in docs/PLUGIN-AI.md");
 }
 
+/// An interval set by the onTimer of its own name fires once per period,
+/// whether a one-shot timer ran under the name or an interval that the
+/// handler cleared first.
+#[test]
+fn an_interval_set_by_its_own_timer_fires_once_per_period() {
+    for (first, again) in [("timer.setTimeout('x', 20)", ""), ("timer.setInterval('x', 20)", "timer.clear('x'); ")] {
+        let js = JsPlugin::new(
+            &control_plugin_manifest(r#"["kv", "timer"]"#),
+            &format!(
+                r#"
+exports.onAction = function () {{ {first}; }};
+exports.onTimer = function () {{
+  var record = kv.get('fires');
+  var fires = record ? record.data.value + 1 : 1;
+  if (fires === 1) {{ {again}timer.setInterval('x', 100); }}
+  if (fires === 5) {{ timer.clear('x'); }}
+  kv.set('fires', {{value: fires}});
+}};
+"#
+            ),
+        );
+        let start = Instant::now();
+        js.apply().unwrap();
+        wait_for_kv_containing(&js.db, "fires", r#""value":5"#, Duration::from_secs(10));
+        // The first, then four periods; a slow machine only takes longer.
+        let took = start.elapsed();
+        assert!(took >= Duration::from_millis(400), "{first}: five fires in {took:?}");
+    }
+}
+
+/// What came due for a timer that was cleared or set anew meanwhile is not
+/// taken for the one that has its name now.
+#[test]
+fn a_late_fire_does_not_reach_the_next_timer_of_its_name() {
+    let js = JsPlugin::new(
+        &control_plugin_manifest(r#"["kv", "timer"]"#),
+        "exports.onAction = function () {\n  timer.clear('x');\n  timer.setInterval('x', 60000);\n};\nexports.onTimer = function () {\n  kv.set('fired', {value: true});\n};\n",
+    );
+    let key = PluginControlTimerKey { plugin_id: "control_plugin".into(), name: "x".into() };
+    let generation = || js.rt.mu.lock().timers[&key].generation;
+    js.apply().unwrap();
+    let old = generation();
+    js.apply().unwrap();
+    assert_ne!(generation(), old);
+    js.rt.fire_plugin_timer(&key, old);
+    assert!(js.kv("fired").is_none(), "the old timer reached the new one");
+    js.rt.fire_plugin_timer(&key, generation());
+    assert!(js.kv("fired").is_some());
+}
+
 /// Go TestPluginGojaControlRejectsMissingTimerPermission.
 #[test]
 fn control_rejects_missing_timer_permission() {
