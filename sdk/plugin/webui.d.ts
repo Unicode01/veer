@@ -126,7 +126,11 @@ declare global {
       tone?: 'danger' | string;
     }): HTMLButtonElement;
     badge(text: string, title?: string): HTMLElement;
-    status(text: string): HTMLElement;
+    /**
+     * A status pill. Give the tone (`live` is green): without one the colour
+     * is guessed from words in the text, and what it does not know is green.
+     */
+    status(text: string, tone?: 'live' | 'off' | 'warn' | 'error'): HTMLElement;
     stat(label: string, value: unknown, detail?: string): HTMLElement;
     table(headers: unknown[], rows: unknown[][]): HTMLTableElement;
     recordPicker(options?: Record<string, unknown>): VeerPluginRecordPicker;
@@ -268,7 +272,8 @@ declare global {
       script(path: string): Promise<HTMLScriptElement>;
       dataURL(path: string): Promise<string>;
     };
-    action<T = unknown>(name: string, payload?: unknown): Promise<T>;
+    /** The value the plugin returned is in `result`, only for a `runtime_query` action. */
+    action<T = unknown>(name: string, payload?: unknown): Promise<{ plugin_id: string; action_id: string; status: string; result?: T }>;
   }
 
   interface Element {

@@ -64,7 +64,13 @@ fi
 case "$kind" in
 	pipeline)
 		if find "$PLUGIN_DIR" -type f -name '*.bpf.c' -print -quit | grep -q .; then
-			"$VEER_BIN" plugin build --source "$PLUGIN_DIR" --architectures "$BUILD_ARCHITECTURES"
+			# VEER_PLUGIN_CFLAGS: more flags for clang, such as -mcpu=v1.
+			set --
+			for flag in ${VEER_PLUGIN_CFLAGS:-}; do
+				set -- "$@" --cflag "$flag"
+			done
+			# --force: the objects of the run before are there.
+			"$VEER_BIN" plugin build --source "$PLUGIN_DIR" --architectures "$BUILD_ARCHITECTURES" --force "$@"
 		fi
 		;;
 	control|ui)
