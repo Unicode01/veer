@@ -3657,6 +3657,39 @@ test('Multi-WAN settings the plugin refuses can be put right', async ({ page }, 
   browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 500/.test(entry)));
 });
 
+// The status leaves out a WAN the plugin does not accept, and names none while
+// it fails. The records are listed all the same, to be changed or deleted.
+test('Multi-WAN lists the records its status does not name', async ({ page }, testInfo) => {
+  const text = (a, b) => localeOf(testInfo) === 'zh-CN' ? a : b;
+  let answers = false;
+  let wans = [
+    { key: 'wan1', enabled: true, data: { name: 'Fiber', interface: 'eth0', slot: 1, tier: 1, weight: 3, enabled: true } },
+    { key: 'wan2', enabled: true, data: { name: 'Cable', interface: 'eth1', slot: 1, tier: 2, weight: 1, enabled: true } },
+  ];
+  const { frame, header } = await openPlugin(page, testInfo, 'multiwan', ({ method, kind, name }) => {
+    if (kind === 'actions' && name === 'status') {
+      if (!answers) return { status: 500, json: { error: 'internal: no answer' } };
+      return { result: { enabled: true, active: true, wans: [{ key: 'wan1', name: 'Fiber', interface: 'eth0', egress_id: 65101, tier: 1, weight: 3, share_percent: 100, ring_slots: 256, role: 'active', probe_mode: 'ping', probe_targets: [], health: {}, egress_target: {} }], events: [], warnings: [], missing_interfaces: [] } };
+    }
+    if (kind === 'actions') return { result: { ok: true } };
+    if (method === 'DELETE') wans = wans.filter((rec) => rec.key !== 'wan2');
+    return { records: name === 'wans' ? wans : [] };
+  }, localeOf(testInfo));
+  const row = (name) => frame.getByRole('row').filter({ hasText: name });
+  await expect(row('Fiber (wan1)')).toContainText(text('状态未知', 'Unknown'));
+  await expect(row('Cable (wan2)')).toContainText(text('状态未知', 'Unknown'));
+  answers = true;
+  await header.getByRole('button', { name: text('刷新', 'Refresh'), exact: true }).click();
+  await expect(row('Fiber (wan1)')).toContainText('100%');
+  await expect(row('Cable (wan2)')).toContainText(text('未生效', 'Not in use'));
+  await expect(row('Cable (wan2)').getByRole('button')).toHaveText([text('编辑', 'Edit'), text('删除', 'Delete')]);
+  await row('Cable (wan2)').getByRole('button', { name: text('删除', 'Delete'), exact: true }).click();
+  await page.locator('#confirmSubmitBtn').click();
+  await expect(row('Cable (wan2)')).toHaveCount(0);
+  await expect(row('Fiber (wan1)')).toHaveCount(1);
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 500/.test(entry)));
+});
+
 // The two columns of the default upstream end at the same height, and each
 // editor ends in one row: its checkbox on the left, its buttons on the right.
 // VEER_E2E_SHOTS=1 keeps pictures of the forms in both themes.

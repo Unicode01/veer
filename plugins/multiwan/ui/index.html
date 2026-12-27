@@ -110,6 +110,9 @@
           'state.up': '正常',
           'state.unknown': '探测中',
           'state.preserved': '已保留 (new_flows)',
+          'state.unused': '未生效',
+          'state.unusedHint': '插件不接受这条记录，请修改或删除。',
+          'state.unread': '状态未知',
           'wans.title': 'WAN 成员与健康探测',
           'wans.desc': '同层级（Tier）内按权重比例分配 256 槽一致性哈希环；最低层级全部故障时自动切换至更高层级备用线路。',
           'wans.empty': '还没有配置 WAN 成员。点击“添加 WAN”创建第一条出口线路。',
@@ -314,6 +317,9 @@
           'state.up': 'Up',
           'state.unknown': 'Probing',
           'state.preserved': 'Preserved (new_flows)',
+          'state.unused': 'Not in use',
+          'state.unusedHint': 'The plugin does not accept this record. Change or delete it.',
+          'state.unread': 'Unknown',
           'wans.title': 'WAN Members & Health Probing',
           'wans.desc': 'WANs in the lowest healthy tier share a 256-slot minimal-churn weighted ring; backup tiers take over automatically when all lower-tier WANs fail.',
           'wans.empty': 'No WAN members configured yet. Click "Add WAN" to create an uplink.',
@@ -787,6 +793,11 @@
       let wanRecords = [];
       let ruleRecords = [];
       let recordsRead = false;
+      // Whether the last status query was answered.
+      let statusRead = false;
+      // The records the status did not name when they were read: ones the
+      // plugin does not accept, or all of them while it gives no status.
+      let otherWans = [];
       let busy = false;
       let statusInFlight = false;
       let statusFailures = 0;
@@ -1361,7 +1372,7 @@
       }
 
       function renderKpis() {
-        const stateText = statusData.active ? T('state.active') : (statusData.enabled ? T('state.standby') : T('state.disabled'));
+        const stateText = statusData.active ? T('state.active') : statusData.enabled ? T('state.standby') : statusData.enabled === undefined ? '-' : T('state.disabled');
         const items = [
           [T('kpi.state'), stateText],
           [T('kpi.healthy'), String(statusData.healthy_wans || 0) + ' / ' + String(statusData.enabled_wans || 0)],
@@ -1403,7 +1414,11 @@
         redraw(warningsWrap, warnings);
 
         renderRingBar();
-        const rows = statusData.wans || [];
+        const named = statusData.wans || [];
+        const rows = named.concat(otherWans.filter(function (rec) { return !named.some(function (w) { return w.key === rec.key; }); }).map(function (rec) {
+          const d = rec.data || {};
+          return { key: rec.key, name: d.name || rec.key, interface: d.interface, wan_id: d.wan_id, tier: d.tier || 1, weight: d.weight || 1, probe_mode: d.probe_mode, probe_targets: d.probe_targets, unused: true };
+        }));
         // A poll keeps the rows (and their buttons, focus and a click in
         // progress) and only rewrites share, health and traffic; a changed
         // line-up, setting, override or language rebuilds the table.
@@ -1433,23 +1448,24 @@
             const live = { share: h('span'), health: h('div'), traffic: h('div', { className: 'mwan-traffic' }) };
             wanLive.set(w.key, live);
             fillWanLive(live, w);
-            const acts = [
+            const acts = (w.unused ? [] : [
               rowBtn('action.probe', function () { runProbe(w.key); }, true),
               ov === 'down'
                 ? rowBtn('action.auto', function () { runOverride(w.key, 'auto'); }, true)
                 : rowBtn('action.drain', function () { runOverride(w.key, 'down'); }, true),
-              rowBtn('action.evict', function () { runEvict(w.key); }, true),
+              rowBtn('action.evict', function () { runEvict(w.key); }, true)
+            ]).concat([
               // The record as it is now: the row may outlive a save.
               rowBtn('action.edit', function () {
                 const rec = wanRecords.find(function (r) { return r.key === w.key; });
                 if (rec) openWanEditor(rec);
               }, true),
               rowBtn('action.delete', function () { deleteWan(w.key); }, true, 'danger')
-            ];
+            ]);
             return [
               [
                 h('strong', null, [w.name + ' (' + w.key + ')']),
-                h('span', { className: 'mwan-sub' }, [(w.interface || w.wan_id || '-') + ' · egress #' + w.egress_id + ipv6Sub])
+                h('span', { className: 'mwan-sub' }, [(w.interface || w.wan_id || '-') + (w.unused ? '' : ' · egress #' + w.egress_id + ipv6Sub)])
               ],
               'T' + w.tier + ' / W' + w.weight,
               live.share,
@@ -1470,7 +1486,7 @@
       function wanShape(w) {
         const health = w.health || {};
         const target = w.egress_target || {};
-        return [w.key, w.name, w.interface, w.wan_id, w.egress_id, w.ipv6_mode, w.ipv6_prefix, target.ipv6 && target.ipv6.status,
+        return [w.unused, w.key, w.name, w.interface, w.wan_id, w.egress_id, w.ipv6_mode, w.ipv6_prefix, target.ipv6 && target.ipv6.status,
           w.tier, w.weight, w.probe_mode, w.probe_targets, health.override_mode || 'auto', wanRecords.some(function (r) { return r.key === w.key; })];
       }
 
@@ -1499,6 +1515,14 @@
       }
 
       function fillWanLive(live, w) {
+        if (w.unused) {
+          redraw(live.share, [document.createTextNode('-')]);
+          redraw(live.health, statusRead
+            ? [pill(T('state.unused'), 'error'), h('span', { className: 'mwan-sub' }, [T('state.unusedHint')])]
+            : [pill(T('state.unread'), 'off')]);
+          redraw(live.traffic, [document.createTextNode('-')]);
+          return;
+        }
         const health = w.health || {};
         const target = w.egress_target || {};
         const badge = w.role === 'active' ? T('state.active')
@@ -1618,6 +1642,7 @@
         statusInFlight = true;
         try {
           statusData = (await query('status')) || statusData;
+          statusRead = true;
           statusFailures = 0;
           statusSkips = 0;
           renderAll();
@@ -1650,7 +1675,9 @@
           wanRecords = (wansRes && wansRes.records) || [];
           ruleRecords = (rulesRes && rulesRes.records) || [];
           recordsRead = true;
+          statusRead = !!statusRes;
           statusData = statusRes || statusData;
+          otherWans = wanRecords.filter(function (rec) { return !(statusData.wans || []).some(function (w) { return w.key === rec.key; }); });
           renderAll();
         } catch (err) {
           notifyError(err);
