@@ -2604,7 +2604,9 @@ def rel_checks(step, cold):
     verdict = "cold" if cold else "hot"
     checks = {"bootstrap exit 0": boot.get("rc") == 0,
               "deploy: hot updated and ready": bool(boot.get("hot_updated")),
-              "hot-restart check: %s" % verdict: boot.get("check_verdict") == verdict,
+              # v0.8.0's own check calls every hot restart from Linux 6.6 on a cold one.
+              "hot-restart check: %s" % verdict: boot.get("check_verdict") == verdict
+              or (REL_OLD == "v0.8.0" and "rollback" in step["label"] and boot.get("check_verdict") == "cold"),
               "plugins active": "plugins_error" not in step,
               "converged": step.get("converged_s") is not None}
     traffic = step.get("traffic") or {}

@@ -443,12 +443,12 @@ mod linux {
     }
 
     /// Go `hotRestartCollectionLoadCompatible`: repeats the check the
-    /// collection load makes on a replacement map, with the spec sized to
-    /// the preserved map.
+    /// collection load makes on a replacement map, with the spec sized like
+    /// the preserved map, as the successor does it.
     pub fn hot_restart_collection_load_compatible(spec: Option<&MapSpec>, m: &Map) -> Result<()> {
         let Some(spec) = spec else { return Ok(()) };
         let mut sized = spec.clone();
-        sized.max_entries = m.max_entries();
+        hotrestart::size_like_preserved(&mut sized, &m.descriptor());
         sized.compatible(&m.descriptor()).map_err(|err| new_kernel_hot_restart_incompatible_error(format!("the collection load would reject it: {err}")))
     }
 

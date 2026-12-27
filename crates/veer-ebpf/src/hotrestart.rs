@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use crate::err;
 use crate::error::{Error, Result};
-use crate::spec::{CollectionSpec, MapDescriptor, BPF_F_NO_PREALLOC};
+use crate::spec::{CollectionSpec, MapDescriptor, MapSpec, BPF_F_NO_PREALLOC};
 use crate::types::MapType;
 
 pub const ENGINE_TC: &str = "tc";
@@ -516,10 +516,16 @@ pub fn compare_replacements(
         .collect()
 }
 
+/// Gives a spec the max_entries and the [`ALLOCATION_FLAGS`] of the preserved
+/// map that stands in for it: the loader takes a replacement only for a spec
+/// with its size and flags.
+pub fn size_like_preserved(spec: &mut MapSpec, actual: &MapDescriptor) {
+    spec.max_entries = actual.max_entries;
+    spec.flags = layout_flags(spec.flags) | (actual.flags & ALLOCATION_FLAGS);
+}
+
 /// kernelCollectionSpecWithReplacementMapCapacities: every adopted (or
-/// copied) map's max_entries becomes the preserved one, and so do its
-/// [`ALLOCATION_FLAGS`] (not in Go): the loader takes a replacement only
-/// for a spec with its flags.
+/// copied) map's spec is [sized like the preserved map](size_like_preserved).
 pub fn spec_with_replacement_capacities(spec: &CollectionSpec, preserved: &BTreeMap<String, MapDescriptor>) -> Result<CollectionSpec> {
     let mut load_spec = spec.clone();
     for (name, actual) in preserved {
@@ -527,8 +533,7 @@ pub fn spec_with_replacement_capacities(spec: &CollectionSpec, preserved: &BTree
             .maps
             .get_mut(name)
             .ok_or_else(|| incompatible(format!("map {name:?} is preserved but missing from current object")))?;
-        current.max_entries = actual.max_entries;
-        current.flags = layout_flags(current.flags) | (actual.flags & ALLOCATION_FLAGS);
+        size_like_preserved(current, actual);
     }
     Ok(load_spec)
 }
