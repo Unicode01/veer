@@ -1,0 +1,22 @@
+{
+  "resources": [
+    {
+      "id": "items",
+      "description": "What the user entered on the page.",
+      "methods": ["list", "get", "create", "update", "delete"],
+      "runtime_update": "runtime_apply",
+      "max_records": 64,
+      "max_record_bytes": 4096,
+      "schema_version": 1,
+      "schema": {
+        "type": "object",
+        "required": ["name"],
+        "additionalProperties": false,
+        "properties": {"name": {"type": "string", "pattern": "\\S", "maxLength": 64}}
+      }
+    }
+  ],
+  "actions": [
+    {"id": "status", "description": "What is applied now.", "runtime_update": "runtime_query"}
+  ]
+}

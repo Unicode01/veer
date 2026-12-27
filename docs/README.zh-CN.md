@@ -244,7 +244,7 @@ Authorization: Bearer <api_key>
 | `crates/veer`、`crates/veer-app` | 可执行文件，以及守护进程的绝大部分：配置、API 与登录、`veer` 命令、内核和用户态数据面、插件宿主 |
 | `crates/veer-*` | 守护进程依赖的基础库，例如 `veer-ebpf`（加载 eBPF 程序）、`veer-store`（数据库）、`veer-managednet`（托管网络）、`veer-netservice`（DHCP 与路由通告）和 `veer-sys`（netlink 等系统调用） |
 | `plugins/<id>` | 一个内置插件：manifest `plugin.json`、控制面 `src`、页面 `ui`，自带数据面的还有 `*.bpf.c` |
-| `sdk/` | 插件 SDK：Rust crate、C 头文件、插件 worker、API 契约和页面 bridge 的类型。见 [PLUGIN.md](PLUGIN.zh-CN.md) |
+| `sdk/` | 插件 SDK：Rust crate、C 头文件、插件 worker、API 契约和页面 bridge 的类型。见 [PLUGIN.md](PLUGIN.zh-CN.md)，给 AI 编程模型的短指南是 [PLUGIN-AI.md](PLUGIN-AI.md) |
 | `kernel/veer_kfuncs` | 可选内核扩展，见 [KERNEL.md](KERNEL.zh-CN.md) |
 | `release.sh`、`bootstrap.sh`、`deploy.sh` | 发布构建、一键部署，以及它调用的安装脚本 |
 | `scripts/` | 构建的各个部分、打包和发布检查；`*-box` 目录是在 Linux 测试机上运行的测试；`router-bench/` 在那里把 Veer 和其他路由方案作对比 |

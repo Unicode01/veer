@@ -140,7 +140,7 @@ fn init_ui() {
     let manifest = crate::plugin_manifest::unmarshal_plugin_manifest(&std::fs::read(Path::new(&target).join(PLUGIN_MANIFEST_FILE)).expect("manifest")).expect("decode");
     let control = manifest.control.as_deref().expect("control");
     assert!(
-        manifest.kind == "ui" && control.permissions.join(",") == "metrics,ui" && control.register.as_ref().is_some_and(|register| !register.ui.as_bytes().is_empty()),
+        manifest.kind == "ui" && control.permissions.join(",") == "plugin.register,resource,timer,ui" && control.register.as_ref().is_some_and(|register| !register.ui.as_bytes().is_empty()),
         "generated UI manifest = {manifest:?}"
     );
     let ui = String::from_utf8(std::fs::read(Path::new(&target).join("ui").join("index.html")).expect("ui")).expect("utf8");
@@ -152,6 +152,66 @@ fn init_ui() {
             assert!(checked.registration, "{command} did not exercise UI registration: {checked:?}");
         }
     }
+}
+
+const GUIDE: &str = include_str!("../../../../docs/PLUGIN-AI.md");
+
+/// The code block of the guide that follows the line `heading`.
+fn guide_block(heading: &str) -> String {
+    let guide = GUIDE.replace('\r', "");
+    let after = guide.split_once(&format!("\n{heading}\n\n```")).unwrap_or_else(|| panic!("docs/PLUGIN-AI.md has no block {heading:?}")).1;
+    let (_, code) = after.split_once('\n').expect("the line of the language");
+    code.split_once("\n```\n").expect("the end of the block").0.to_string() + "\n"
+}
+
+/// docs/PLUGIN-AI.md prints what `plugin init --id demo --name Demo --kind
+/// ui` writes. When this fails, copy the changed file into the page.
+#[test]
+fn guide_prints_the_ui_scaffold() {
+    let (manifest, sources) = plugin_developer_scaffold("demo", "Demo", "ui", "/path/to/veer-plugin-sdk/sdk/native/rust/veer-plugin");
+    let names: Vec<&str> = sources.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["Cargo.toml", "src/lib.rs", "ui/index.html"], "a new file belongs in the guide as well");
+    for (name, contents) in &sources {
+        assert_eq!(&guide_block(&format!("`{name}`:")), contents, "{name} in docs/PLUGIN-AI.md");
+    }
+    // The page shows the manifest in a shorter layout.
+    let written = veer_gocompat::json::marshal(&manifest).expect("encode");
+    assert_eq!(decode(guide_block("`plugin.json`:").as_bytes()), decode(&written), "plugin.json in docs/PLUGIN-AI.md");
+}
+
+/// The host methods the guide names exist, and its table gives their
+/// permissions.
+#[test]
+fn guide_names_methods_of_the_contract() {
+    let contract = current_plugin_sdk_api_contract();
+    let methods: std::collections::BTreeMap<&str, Vec<&str>> = contract
+        .control
+        .capabilities
+        .iter()
+        .map(|capability| (capability.method.as_str(), capability.permissions.iter().chain(capability.any_permissions.iter()).map(String::as_str).collect()))
+        .collect();
+    let permissions: std::collections::BTreeSet<&str> = methods.values().flatten().copied().collect();
+    let families: std::collections::BTreeSet<&str> = methods.keys().filter_map(|method| method.split_once('.')).map(|(family, _)| family).collect();
+    // Names with the prefix of a method family that are something else.
+    let others = ["net.link", "net.addr", "ui.resources", "ui.actions", "ui.navigate", "ui.navigate.v1", "timer.name", "timer.payload", "worker.name", "plugin.json", "plugin.demo.changed"];
+    let mut rows = 0;
+    for line in GUIDE.lines() {
+        for (index, code) in line.split('`').enumerate() {
+            let name = code.trim_end_matches('*');
+            let known = methods.contains_key(name) || permissions.contains(name) || others.contains(&name) || (name != code && methods.keys().any(|method| method.starts_with(name)));
+            let is_name = name.split_once('.').is_some_and(|(family, rest)| families.contains(family) && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_'));
+            assert!(index % 2 == 0 || !is_name || known, "docs/PLUGIN-AI.md names {code:?}, which is no method or permission");
+        }
+        // | `method` | `permission` | arguments and result |
+        let cells: Vec<&str> = line.split(" | ").map(|cell| cell.trim_matches(['|', ' ', '`'])).collect();
+        if let [method, permission, _, ..] = cells[..] {
+            if let Some(wanted) = methods.get(method) {
+                assert_eq!(wanted.join(", "), permission, "the permission of {method} in docs/PLUGIN-AI.md");
+                rows += 1;
+            }
+        }
+    }
+    assert!(rows >= 15, "the table of host calls was not found: {rows} rows");
 }
 
 /// Go TestPluginContractCLIExportsAndChecksCanonicalContract.

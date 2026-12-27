@@ -1,0 +1,63 @@
+{
+  "capabilities": ["xdp"],
+  "ebpf_objects": [
+    {
+      "id": "main",
+      "variants": [
+        {"architecture": "amd64", "path": "build/amd64/main.o"},
+        {"architecture": "arm64", "path": "build/arm64/main.o"},
+        {"architecture": "arm", "path": "build/arm/main.o"}
+      ],
+      "programs": [
+        {"id": "count_xdp", "section": "xdp/veer/count", "type": "xdp"},
+        {"id": "count_tc", "section": "tc/veer/count", "type": "tc"}
+      ]
+    }
+  ],
+  "hooks": [
+    {
+      "id": "count",
+      "engine": "xdp",
+      "stage": "pre_forward",
+      "priority": 100,
+      "program": "main:count_xdp",
+      "tc_fallback": "main:count_tc",
+      "mode": "observe",
+      "binding_required": true
+    }
+  ],
+  "resources": [
+    {
+      "id": "settings",
+      "description": "The interfaces to count on. One record, key default.",
+      "methods": ["list", "get", "create", "update", "delete"],
+      "runtime_update": "runtime_apply",
+      "max_records": 1,
+      "max_record_bytes": 4096,
+      "schema_version": 1,
+      "schema": {
+        "type": "object",
+        "required": ["interfaces"],
+        "additionalProperties": false,
+        "properties": {
+          "interfaces": {"type": "array", "maxItems": 16, "uniqueItems": true, "items": {"type": "string", "minLength": 1, "maxLength": 15}}
+        }
+      }
+    },
+    {
+      "id": "hook_bindings",
+      "description": "Where the hook is attached. Written by the plugin.",
+      "methods": ["list", "get"],
+      "control_methods": ["list", "get", "create", "update", "delete"],
+      "runtime_update": "plugin_reconcile",
+      "max_records": 1,
+      "max_record_bytes": 4096
+    }
+  ],
+  "actions": [
+    {"id": "counters", "description": "The packets counted since the hook was attached.", "runtime_update": "runtime_query"}
+  ],
+  "subscriptions": [
+    {"id": "links", "topic": "net.link", "handler": "onLink"}
+  ]
+}

@@ -15,7 +15,7 @@ use veer_gocompat::json::{GoMap, GoSlice, GoValue, RawJson};
 use crate::config::go_trim_space;
 use crate::model::{
     Config, LoadedPlugin, PluginBuildObject, PluginBuildResult, PluginBuildVariant, PluginCompatibility, PluginContractCLIResult, PluginControl,
-    PluginDeveloperCheckResult, PluginDeveloperLintResult, PluginManifest, PluginNativeLibrary, PluginNativeRegistration,
+    PluginDeveloperCheckResult, PluginDeveloperLintResult, PluginManifest, PluginNativeLibrary, PluginNativeRegistration, PluginNetAccess,
 };
 use crate::plugin_compatibility::{check_plugin_compatibility, current_plugin_host_environment};
 use crate::plugin_control_runtime::pending::{filepath_abs, filepath_is_abs, filepath_join};
@@ -432,25 +432,28 @@ pub fn run_plugin_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mu
 }
 
 /// Go `pluginDeveloperScaffold`: the manifest and the files beside it of a
-/// native plugin of `kind`.
+/// native plugin of `kind`, from the templates in `scaffold/`. The `ui` kind
+/// is the skeleton printed in docs/PLUGIN-AI.md (a test compares them),
+/// `control` is the same plugin without its page, and `pipeline` one with an
+/// eBPF hook.
 pub fn plugin_developer_scaffold(id: &str, name: &str, kind: &str, sdk_crate: &str) -> (PluginManifest, Vec<(String, String)>) {
     let mut library = GoMap::new();
     for target in PLUGIN_NATIVE_TARGETS {
         library.insert(target.to_string(), PluginNativeLibrary { path: format!("lib/{target}/lib{id}.so"), sha256: String::new() });
     }
-    let mut compatibility = PluginCompatibility {
-        runtime: ">=1.0.0 <2.0.0".to_string(),
-        control_apiabi: PLUGIN_CONTROL_API_ABI,
-        features: GoSlice::from(vec![PLUGIN_NATIVE_CONTROL_FEATURE.to_string()]),
-        ..Default::default()
+    let strings = |values: &[&str]| GoSlice::from(values.iter().map(|value| value.to_string()).collect::<Vec<_>>());
+    let fill = |template: &str| {
+        // One line for a name with line breaks: it lands in a comment.
+        let line = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        template.replace('\r', "").replace("__PLUGIN_ID__", id).replace("__PLUGIN_TITLE__", &html_escape_string(name)).replace("__PLUGIN_NAME__", &line)
     };
-    let mut control = PluginControl {
-        library,
-        worker: "shared".to_string(),
-        permissions: GoSlice::from(vec!["metrics".to_string()]),
-        register: Some(Box::new(PluginNativeRegistration::default())),
-        ..Default::default()
+    let mut compatibility =
+        PluginCompatibility { runtime: ">=1.0.0 <2.0.0".to_string(), control_apiabi: PLUGIN_CONTROL_API_ABI, features: strings(&[PLUGIN_NATIVE_CONTROL_FEATURE]), ..Default::default() };
+    let (register, lib) = match kind {
+        "pipeline" => (include_str!("plugin_developer_cli/scaffold/pipeline.register.json"), include_str!("plugin_developer_cli/scaffold/pipeline.lib.rs")),
+        _ => (include_str!("plugin_developer_cli/scaffold/control.register.json"), include_str!("plugin_developer_cli/scaffold/control.lib.rs")),
     };
+    let mut register: PluginNativeRegistration = veer_gocompat::json::from_slice(register.as_bytes()).expect("the scaffold's registration");
     let crate_path = veer_gocompat::fmt::quote(&to_slash(sdk_crate));
     let mut sources = vec![
         (
@@ -461,54 +464,34 @@ pub fn plugin_developer_scaffold(id: &str, name: &str, kind: &str, sdk_crate: &s
                 veer_gocompat::fmt::quote(id),
             ),
         ),
-        (
-            "src/lib.rs".to_string(),
-            format!(
-                "//! {name}: a Veer native plugin. The host sends each handler a message\n//! (onReconcile, onAction, onTimer, ...) and serves its host API calls.\n\nuse veer_plugin::{{export_plugin, json, Host, Message, Outcome, Plugin, Result, Value}};\n\npub struct Control;\n\nimpl Plugin for Control {{\n    fn create(_host: &Host, _config: &Value) -> Result<Self> {{\n        Ok(Control)\n    }}\n\n    fn handle(&mut self, host: &Host, msg: &Message) -> Result<Outcome> {{\n        match msg.handler.as_str() {{\n            \"onReconcile\" => {{\n                host.call(\"metrics.counter\", json!([\"reconciles_total\"]))?;\n                Ok(Outcome::Done)\n            }}\n            _ => Ok(Outcome::Unhandled),\n        }}\n    }}\n}}\n\nexport_plugin!(Control, {});\n\n#[cfg(test)]\nmod tests {{\n    use veer_plugin::testing::{{FakeHost, Harness}};\n\n    use super::Control;\n\n    #[test]\n    fn reconcile_counts() {{\n        let fake = FakeHost::new();\n        fake.adapter(\"metrics.counter\", |_| Ok(veer_plugin::Value::Null));\n        let mut harness = Harness::<Control>::load(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/plugin.json\"), fake.clone());\n        harness.reconcile().unwrap();\n        assert_eq!(fake.call_names(), [\"metrics.counter\"]);\n    }}\n}}\n",
-                veer_gocompat::fmt::quote(id),
-            ),
-        ),
+        ("src/lib.rs".to_string(), fill(lib)),
     ];
+    let mut permissions = vec!["plugin.register", "resource", "timer"];
+    let mut net_access = GoSlice::default();
     match kind {
         "pipeline" => {
+            permissions = vec!["ebpf.load", "ebpf.map_read", "event", "hook.attach", "net.admin", "plugin.register", "resource", "timer"];
+            net_access = GoSlice::from(vec![PluginNetAccess { interfaces: strings(&["*"]), operations: strings(&["link.read"]), ..Default::default() }]);
             compatibility.tc_pipeline_abi = PLUGIN_TC_PIPELINE_ABI;
-            compatibility.os = GoSlice::from(vec!["linux".to_string()]);
-            compatibility.architectures = GoSlice::from(vec!["amd64".to_string(), "arm64".to_string(), "arm".to_string()]);
-            compatibility.features.push("dataplane.tc_pipeline.v2".to_string());
-            compatibility.features.push("ebpf.object_variants.v1".to_string());
-            control.permissions = GoSlice::from(vec!["ebpf.load".to_string(), "hook.attach".to_string(), "metrics".to_string(), "plugin.register".to_string()]);
-            let register = control.register.as_mut().expect("register set above");
-            register.capabilities = GoSlice::from(vec!["tc".to_string()]);
-            register.objects = GoSlice::from(vec![RawJson::new(
-                "{\"id\":\"main\",\"variants\":[{\"architecture\":\"amd64\",\"path\":\"build/amd64/main.o\"},{\"architecture\":\"arm64\",\"path\":\"build/arm64/main.o\"},{\"architecture\":\"arm\",\"path\":\"build/arm/main.o\"}],\"programs\":[{\"id\":\"pre_forward\",\"section\":\"tc/veer/pre_forward\",\"type\":\"tc\"}]}",
-            )]);
-            register.pipeline_attach =
-                GoSlice::from(vec![RawJson::new("{\"id\":\"pre-forward\",\"direction\":\"forward\",\"priority\":10,\"program\":\"main:pre_forward\",\"mode\":\"observe\"}")]);
-            sources.push((
-                "main.bpf.c".to_string(),
-                "#include \"include/veer_plugin_helpers.h\"\n\nVEER_DECLARE_PROG_CHAIN_V4();\n\nSEC(\"tc/veer/pre_forward\")\nint pre_forward(struct __sk_buff *skb)\n{\n\t(void)veer_packet_family(skb);\n\tveer_continue_pre_forward(skb);\n\treturn TC_ACT_UNSPEC;\n}\n\nchar __license[] SEC(\"license\") = \"GPL\";\n".to_string(),
-            ));
+            compatibility.os = strings(&["linux"]);
+            compatibility.architectures = strings(&["amd64", "arm64", "arm"]);
+            compatibility.features =
+                strings(&[PLUGIN_NATIVE_CONTROL_FEATURE, "dataplane.hook_bindings.v1", "dataplane.xdp_pipeline.v1", "dataplane.xdp_tc_fallback.v1", "ebpf.object_variants.v1"]);
+            sources.push(("main.bpf.c".to_string(), fill(include_str!("plugin_developer_cli/scaffold/pipeline.main.bpf.c"))));
         }
         "ui" => {
-            control.permissions = GoSlice::from(vec!["metrics".to_string(), "ui".to_string()]);
+            permissions.push("ui");
+            compatibility.features.push("ui.capabilities.v1".to_string());
             let mut page = id.to_string();
             if page == "plugins" || page == "diagnostics" {
                 page.push_str("_ui");
             }
-            let mut registration = std::collections::BTreeMap::new();
-            registration.insert("static_dir".to_string(), GoValue::String("ui".to_string()));
-            registration.insert("entry".to_string(), GoValue::String("index.html".to_string()));
-            registration.insert("page".to_string(), GoValue::String(page));
-            registration.insert("page_title".to_string(), GoValue::String(name.to_string()));
-            let encoded = veer_gocompat::json::marshal(&GoValue::Object(registration)).unwrap_or_default();
-            control.register.as_mut().expect("register set above").ui = RawJson::new(encoded);
-            sources.push((
-                "ui/index.html".to_string(),
-                format!(
-                    "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>{}</title>\n  <style>\n    body {{ margin: 0; }}\n    .plugin-page {{ padding: 8px; }}\n  </style>\n</head>\n<body>\n  <main class=\"plugin-page\" id=\"app\"></main>\n  <script>\n    (function () {{\n      var host = window.VeerPluginHost;\n      if (!host) {{\n        document.getElementById('app').textContent = 'VeerPluginHost is not available.';\n        return;\n      }}\n      document.getElementById('app').appendChild(host.status('Ready'));\n      host.requestResize();\n    }}());\n  </script>\n</body>\n</html>\n",
-                    html_escape_string(name)
-                ),
+            register.ui = RawJson::new(format!(
+                "{{\"static_dir\":\"ui\",\"entry\":\"index.html\",\"page\":{},\"page_title\":{},\"resources\":[{{\"resource\":\"items\",\"methods\":[\"list\",\"create\",\"delete\"]}}],\"actions\":[\"status\"]}}",
+                String::from_utf8_lossy(&veer_gocompat::json::marshal(&GoValue::String(page)).unwrap_or_default()),
+                String::from_utf8_lossy(&veer_gocompat::json::marshal(&GoValue::String(name.to_string())).unwrap_or_default()),
             ));
+            sources.push(("ui/index.html".to_string(), fill(include_str!("plugin_developer_cli/scaffold/ui.index.html"))));
         }
         _ => {}
     }
@@ -521,7 +504,14 @@ pub fn plugin_developer_scaffold(id: &str, name: &str, kind: &str, sdk_crate: &s
         stability: PLUGIN_STABILITY_LAB.to_string(),
         description: "Veer plugin.".to_string(),
         compatibility: Some(Box::new(compatibility)),
-        control: Some(Box::new(control)),
+        control: Some(Box::new(PluginControl {
+            library,
+            worker: "shared".to_string(),
+            permissions: strings(&permissions),
+            net_access,
+            register: Some(Box::new(register)),
+            ..Default::default()
+        })),
         ..Default::default()
     };
     (manifest, sources)

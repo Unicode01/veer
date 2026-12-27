@@ -244,7 +244,7 @@ Sign in on the web page with the API Key, or with an administrator account of th
 | `crates/veer`, `crates/veer-app` | The executable, and nearly all of the daemon: configuration, API and sign-in, `veer` commands, kernel and userspace dataplane, plugin host |
 | `crates/veer-*` | What the daemon is built on, among others `veer-ebpf` (loads eBPF programs), `veer-store` (database), `veer-managednet` (managed networks), `veer-netservice` (DHCP and router advertisements) and `veer-sys` (netlink and other system calls) |
 | `plugins/<id>` | A bundled plugin: manifest `plugin.json`, control plane in `src`, page in `ui`, and `*.bpf.c` where it has a dataplane of its own |
-| `sdk/` | The plugin SDK: Rust crate, C header, plugin worker, API contract and types of the page bridge. See [PLUGIN.md](PLUGIN.md) |
+| `sdk/` | The plugin SDK: Rust crate, C header, plugin worker, API contract and types of the page bridge. See [PLUGIN.md](PLUGIN.md), and [PLUGIN-AI.md](PLUGIN-AI.md) for AI coding models |
 | `kernel/veer_kfuncs` | The optional kernel extension, see [KERNEL.md](KERNEL.md) |
 | `release.sh`, `bootstrap.sh`, `deploy.sh` | The release build, the one-command deployment, and the installation it runs |
 | `scripts/` | Parts of the build, packaging and release checks; the `*-box` directories hold tests for a Linux test machine, `router-bench/` compares Veer with other routers there |

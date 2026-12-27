@@ -603,6 +603,9 @@ run_portable_checks() {
 	test -f "$sdk_extract/veer-plugin-sdk/sdk/native/include/veer_plugin.h" || fail "plugin SDK C ABI header is missing"
 	test -f "$sdk_extract/veer-plugin-sdk/sdk/native/rust/veer-plugin/Cargo.toml" || fail "plugin SDK Rust crate is missing"
 	test -f "$sdk_extract/veer-plugin-sdk/sdk/native/build-plugin.sh" || fail "plugin SDK library build script is missing"
+	for document in AGENTS.md docs/PLUGIN-AI.md docs/PLUGIN.md docs/PLUGIN.zh-CN.md; do
+		test -f "$sdk_extract/veer-plugin-sdk/$document" || fail "plugin SDK document is missing: $document"
+	done
 	sdk_crate="$sdk_extract/veer-plugin-sdk/sdk/native/rust/veer-plugin"
 	# The scaffolds build their library for this runner only.
 	VEER_PLUGIN_NATIVE_TARGETS=x86_64-linux-gnu
@@ -624,7 +627,8 @@ run_portable_checks() {
 	VEER_BIN="$verify_binary" \
 		sh "$sdk_extract/veer-plugin-sdk/sdk/plugin/ci/verify.sh" "$control_scaffold"
 	ui_scaffold="$TMP_DIR/plugin-sdk-ui-scaffold"
-	"$verify_binary" plugin init --id release_ui --kind ui --directory "$ui_scaffold" --sdk-crate "$sdk_crate"
+	# As docs/PLUGIN-AI.md says: in the SDK's directory init finds the crate.
+	(cd "$sdk_extract/veer-plugin-sdk" && "$verify_binary" plugin init --id release_ui --kind ui --directory "$ui_scaffold")
 	VEER_BIN="$verify_binary" \
 		sh "$sdk_extract/veer-plugin-sdk/sdk/plugin/ci/verify.sh" "$ui_scaffold"
 

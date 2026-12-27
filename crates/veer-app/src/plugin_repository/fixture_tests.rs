@@ -1161,6 +1161,9 @@ fn cli_cases_match_go() {
                     got.insert(format!("{}/{rel}", s(sub)), mask_paths(&String::from_utf8_lossy(&data), &root, false));
                 }
             }
+            // The sources come from templates, which plugin_developer_cli's
+            // tests check.
+            got.retain(|path, _| !["/src/lib.rs", "/main.bpf.c", "/ui/index.html"].iter().any(|name| path.ends_with(name)));
             for path in files.keys().chain(got.keys()).collect::<std::collections::BTreeSet<_>>() {
                 assert_eq!(got.get(path).cloned(), files.get(path).map(s), "cli {name}: generated {path}");
             }

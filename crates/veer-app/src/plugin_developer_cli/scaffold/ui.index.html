@@ -1,0 +1,115 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>__PLUGIN_TITLE__</title>
+  <style>.veer-table td.veer-cell-actions { text-align: right; }</style>
+</head>
+<body>
+<script>
+(function () {
+  const host = window.VeerPluginHost;
+  const h = host.h;
+  const messages = {
+    'zh-CN': { title: '条目', name: '名称', state: '状态', on: '启用', off: '停用', add: '添加', remove: '删除', cancel: '取消', empty: '还没有条目。', applied: '已应用 {{count}} 条。', ask: '删除 {{name}}？', added: '已添加 {{name}}', removed: '已删除 {{name}}', locked: '只读模式：不能修改。' },
+    'en-US': { title: 'Items', name: 'Name', state: 'State', on: 'On', off: 'Off', add: 'Add', remove: 'Delete', cancel: 'Cancel', empty: 'No items yet.', applied: 'Applied: {{count}}', ask: 'Delete {{name}}?', added: '{{name}} added', removed: '{{name}} deleted', locked: 'Read-only mode: nothing can be changed.' }
+  };
+  const T = (key, params) => host.t(messages, key, params);
+  let items = null;
+  let applied = [];
+  let problem = null;
+  let failure = null;
+  let busy = false;
+  let reads = 0;
+
+  // Built once. draw() only fills in texts and states, so input survives it.
+  const title = h('h3', { className: 'veer-title' });
+  const summary = h('p', { className: 'veer-desc' });
+  const list = h('div');
+  const label = h('span');
+  const input = h('input', { className: 'veer-input', attrs: { type: 'text', maxlength: 64 } });
+  const addButton = host.button('', () => {
+    const name = input.value.trim();
+    if (name) run(async () => {
+      await host.data.create('items', { name });
+      input.value = '';
+      host.notify(T('added', { name }), 3000, 'success');
+    });
+  });
+
+  function remove(record) {
+    const name = record.data.name;
+    run(async () => {
+      if (!await host.confirm({ title: T('remove'), message: T('ask', { name }), confirmText: T('remove'), cancelText: T('cancel'), danger: true })) return;
+      await host.data.delete('items', record.key);
+      host.notify(T('removed', { name }), 3000, 'success');
+    });
+  }
+
+  async function run(task) {
+    if (busy) return;
+    busy = true;
+    draw();
+    try { await task(); } catch (error) { host.notifyError(error); }
+    busy = false;
+    await read(); // After an error too: the change may be stored.
+  }
+
+  async function read() {
+    const mine = ++reads;
+    try {
+      const [page, answer] = await Promise.all([host.data.list('items'), host.action('status', {})]);
+      if (mine !== reads) return; // A newer read is on its way.
+      items = page.records;
+      ({ applied, problem } = answer.result);
+      failure = null;
+    } catch (error) {
+      if (mine !== reads) return;
+      failure = error;
+    }
+    draw();
+  }
+
+  function row(record, locked) {
+    const button = host.button('', () => remove(record), true);
+    host.setButtonState(button, { label: T('remove'), disabled: busy || !!locked, title: locked, tone: 'danger' });
+    const node = h('tr', null, [
+      h('td', { text: record.data.name }),
+      h('td', { className: 'veer-cell-status' }, host.status(T(record.enabled ? 'on' : 'off'), record.enabled ? 'live' : 'off')),
+      h('td', { className: 'veer-cell-actions' }, button)
+    ]);
+    node.patchKey = record.key;
+    return node;
+  }
+
+  function draw() {
+    const locked = host.readOnly ? T('locked') : '';
+    title.textContent = T('title');
+    summary.textContent = T('applied', { count: applied.length });
+    label.textContent = T('name');
+    input.disabled = !!locked;
+    host.setButtonState(addButton, { label: T('add'), disabled: busy || !items || !!locked, title: locked });
+    const trouble = failure ? host.errorText(failure) : problem;
+    host.patch(list, [
+      trouble ? host.notice(trouble, { tone: 'danger', dismissible: false }) : null,
+      items && !items.length ? h('p', { className: 'veer-empty', text: T('empty') }) : null,
+      items && items.length ? h('table', { className: 'veer-table' }, [
+        h('thead', null, h('tr', null, [h('th', { text: T('name') }), h('th', { text: T('state') }), h('th')])),
+        h('tbody', null, items.map((record) => row(record, locked)))
+      ]) : null
+    ]);
+  }
+
+  document.body.appendChild(h('main', { className: 'veer-page' }, host.stack([
+    host.card([title, summary, list, h('label', { className: 'veer-field' }, [label, input]), h('div', { className: 'veer-toolbar' }, addButton)])
+  ])));
+  host.onLocaleChange(draw);
+  host.onReadOnlyChange(draw);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) read(); });
+  setInterval(() => { if (!document.hidden && !busy) read(); }, 5000);
+  draw();
+  read();
+}());
+</script>
+</body>
+</html>

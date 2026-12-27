@@ -337,24 +337,39 @@ async function navigatePage(page, tab) {
   await page.locator('[data-tab="' + tab + '"]').click();
 }
 
-function bundledPluginEntry(pluginId) {
-  const root = path.resolve(__dirname, '../../../plugins', pluginId);
-  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'plugin.json'), 'utf8'));
+const bundledPlugin = (id) => ({
+  manifest: JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../../plugins', id, 'plugin.json'), 'utf8')),
+  asset: (name) => fs.readFileSync(path.resolve(__dirname, '../../../plugins', id, 'ui', name), 'utf8')
+});
+
+// The plugin printed in docs/PLUGIN-AI.md, which is also what `veer plugin
+// init --kind ui` writes (a Rust test compares the two).
+function guidePlugin() {
+  const guide = fs.readFileSync(path.resolve(__dirname, '../../../docs/PLUGIN-AI.md'), 'utf8').replace(/\r/g, '');
+  const block = (name) => guide.split('\n`' + name + '`:\n\n```')[1].split('\n```\n')[0].replace(/^.*\n/, '');
+  return { manifest: JSON.parse(block('plugin.json')), asset: (name) => block('ui/' + name) };
+}
+
+function pluginEntry(manifest) {
   const ui = manifest.control.register.ui;
   const byId = new Map(manifest.control.register.actions.map((action) => [action.id, action]));
-  return { ...manifest, status: 'active', enabled: true, ui, resources: ui.resources.map((entry) => ({ id: entry.resource, methods: entry.methods })), actions: ui.actions.map((id) => ({ id, runtime_update: byId.get(id).runtime_update, read_only: byId.get(id).read_only || '' })), control: { ...manifest.control, resource_access: ui.resource_access }, asset_base_path: '/api/plugins/' + pluginId + '/assets/', runtime: { mode: 'control' } };
+  return { ...manifest, status: 'active', enabled: true, ui, resources: ui.resources.map((entry) => ({ id: entry.resource, methods: entry.methods })), actions: ui.actions.map((id) => ({ id, runtime_update: byId.get(id).runtime_update, read_only: byId.get(id).read_only || '' })), control: { ...manifest.control, resource_access: ui.resource_access }, asset_base_path: '/api/plugins/' + manifest.id + '/assets/', runtime: { mode: 'control' } };
 }
+
+const bundledPluginEntry = (id) => pluginEntry(bundledPlugin(id).manifest);
 
 // The locale a test page uses: Chinese on the desktop project, English on the phone one.
 const localeOf = (testInfo) => testInfo.project.name.startsWith('mobile') ? 'en-US' : 'zh-CN';
 
-// Serves one bundled plugin's page; every other call goes to handler(call),
+// Serves the page of one bundled plugin (its id) or of guidePlugin(); every other call goes to handler(call),
 // which returns the JSON body, {status, json} or undefined for "no fixture".
 // Calls to the plugins in `providers` (status lists the page reads) carry their id in call.plugin.
-async function openPlugin(page, testInfo, id, handler, locale, providers) {
+async function openPlugin(page, testInfo, source, handler, locale, providers) {
+  const { manifest, asset } = typeof source === 'string' ? bundledPlugin(source) : source;
+  const id = manifest.id;
   await openDashboard(page, testInfo);
   if (locale) await page.evaluate((locale) => window.VeerApp.setLocale(locale), locale);
-  const plugin = bundledPluginEntry(id);
+  const plugin = pluginEntry(manifest);
   const calls = [];
   const queries = new Set((plugin.actions || []).filter((action) => action.runtime_update === 'runtime_query').map((action) => action.id));
   const provider = (pid) => ({ id: pid, name: pid, version: '1.0.0', kind: 'control', status: 'active', enabled: true, resources: [{ id: 'status', methods: ['list', 'get'] }], actions: [], runtime: { mode: 'control' } });
@@ -367,8 +382,8 @@ async function openPlugin(page, testInfo, id, handler, locale, providers) {
     if (pid !== id && !(providers || []).includes(pid)) return route.fallback();
     const endpoint = rest.join('/');
     if (pid === id && endpoint.startsWith('assets/')) {
-      const file = path.resolve(__dirname, '../../../plugins', id, 'ui', endpoint.slice('assets/'.length));
-      return route.fulfill({ contentType: file.endsWith('.css') ? 'text/css' : file.endsWith('.js') ? 'application/javascript' : 'text/html; charset=utf-8', body: fs.readFileSync(file, 'utf8') });
+      const file = endpoint.slice('assets/'.length);
+      return route.fulfill({ contentType: file.endsWith('.css') ? 'text/css' : file.endsWith('.js') ? 'application/javascript' : 'text/html; charset=utf-8', body: asset(file) });
     }
     const method = route.request().method();
     let body = null;
@@ -418,6 +433,7 @@ async function clickFar(target) {
 }
 
 module.exports = {
+  guidePlugin,
   localeOf,
   openPlugin,
   holdPolling,

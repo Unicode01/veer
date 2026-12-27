@@ -48,8 +48,10 @@ if output.is_symlink():
 output.parent.mkdir(parents=True, exist_ok=True)
 
 sources = [
+    ("AGENTS.md", root / "docs" / "PLUGIN-AI.md"),
     ("PLUGIN.md", root / "docs" / "PLUGIN.md"),
     ("KERNEL.md", root / "docs" / "KERNEL.md"),
+    ("docs/PLUGIN-AI.md", root / "docs" / "PLUGIN-AI.md"),
     ("docs/PLUGIN.md", root / "docs" / "PLUGIN.md"),
     ("docs/PLUGIN.zh-CN.md", root / "docs" / "PLUGIN.zh-CN.md"),
     ("docs/KERNEL.md", root / "docs" / "KERNEL.md"),
@@ -100,7 +102,14 @@ payloads = {}
 total_bytes = 0
 for archive_path, source in sorted(files):
     data = source.read_bytes()
-    if archive_path in ("PLUGIN.md", "KERNEL.md"):
+    if archive_path == "AGENTS.md":
+        # The file AI coding agents open first: it only leads to the guide.
+        data = (
+            "# Veer plugin SDK\n\n"
+            "To write a plugin, read [docs/PLUGIN-AI.md](docs/PLUGIN-AI.md) from top to bottom first. "
+            "[docs/PLUGIN.md](docs/PLUGIN.md) is the reference behind it: look things up in it, do not read it through.\n"
+        ).encode("utf-8")
+    elif archive_path in ("PLUGIN.md", "KERNEL.md"):
         # Keep the historical entry points while relative links resolve from
         # the same docs/ layout as the source repository.
         data = f"# Veer plugin SDK\n\n[Documentation](docs/{archive_path})\n".encode("utf-8")
