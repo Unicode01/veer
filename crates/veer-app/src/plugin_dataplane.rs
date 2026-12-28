@@ -493,7 +493,13 @@ impl ProcessManager {
         self.state.lock().plugin_reconcile.plugin_reconcile_last_attempt_at = started_at;
         let (mut catalog, _, source_dir) = self.plugin_catalog_with_state(self.cfg.as_deref());
         catalog.directory = source_dir;
-        let (snapshot, result) = self.reconcile_plugin_catalog_for_runtime(catalog);
+        // Go took every plugin for enabled when their states could not be
+        // read: the pass started the disabled ones, and did not stop the one
+        // it ran for.
+        let (snapshot, result) = match crate::plugin_runtime::stored_plugin_states(self.db.as_ref().map(|db| db as &dyn RuleStore)) {
+            Ok(states) => self.reconcile_plugin_catalog_for_runtime(crate::plugin_runtime::apply_plugin_enabled_states(catalog, states)),
+            Err(err) => (PluginRuntimeSnapshot::default(), Err(anyhow!("read plugin states: {err:#}"))),
+        };
         let completed_at = GoTime::now();
         {
             let mut st = self.state.lock();

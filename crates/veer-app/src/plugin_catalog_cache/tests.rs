@@ -16,11 +16,19 @@ struct CountingLoader {
     generation: Cell<u64>,
     version: std::cell::RefCell<String>,
     enabled: Cell<bool>,
+    unreadable: Cell<bool>,
 }
 
 impl CountingLoader {
     fn new() -> CountingLoader {
-        CountingLoader { loads: Cell::new(0), applies: Cell::new(0), generation: Cell::new(1), version: "1.0.0".to_string().into(), enabled: Cell::new(true) }
+        CountingLoader {
+            loads: Cell::new(0),
+            applies: Cell::new(0),
+            generation: Cell::new(1),
+            version: "1.0.0".to_string().into(),
+            enabled: Cell::new(true),
+            unreadable: Cell::new(false),
+        }
     }
 }
 
@@ -36,12 +44,12 @@ impl PluginCatalogLoader for CountingLoader {
         PluginCatalog { directory: cfg.plugins_dir.clone(), plugins: vec![plugin].into(), ..Default::default() }
     }
 
-    fn apply_enabled_states(&self, mut catalog: PluginCatalog, _db: Option<&dyn RuleStore>) -> PluginCatalog {
+    fn enabled_states(&self, _db: Option<&dyn RuleStore>) -> Result<Vec<PluginState>> {
         self.applies.set(self.applies.get() + 1);
-        for plugin in catalog.plugins.iter_mut() {
-            plugin.enabled = self.enabled.get();
+        if self.unreadable.get() {
+            return Err(anyhow::anyhow!("states unreadable"));
         }
-        catalog
+        Ok(vec![PluginState { plugin_id: "cached_plugin".into(), enabled: self.enabled.get(), ..Default::default() }])
     }
 
     fn runtime_capabilities(&self, _cfg: &Config) -> PluginRuntimeCapabilities {
@@ -94,6 +102,23 @@ fn cache_follows_enabled_state_generation_and_ttl() {
     assert!(!cache.catalog_with(&source, None, &loader, now + PLUGIN_CATALOG_STATE_TTL - Duration::from_millis(1)).plugins[0].enabled);
     assert!(cache.catalog_with(&source, None, &loader, now + PLUGIN_CATALOG_STATE_TTL).plugins[0].enabled, "states outlived the TTL");
     assert_eq!(loader.loads.get(), 1, "only the states were read again");
+}
+
+/// States that could not be read count as enabled for the one who asked, and
+/// are read again for the next.
+#[test]
+fn cache_does_not_keep_a_failed_read_of_the_states() {
+    let cache = PluginCatalogCache::default();
+    let loader = CountingLoader::new();
+    let now = Instant::now();
+    let source = fixed_source("/applied");
+    loader.enabled.set(false);
+    loader.unreadable.set(true);
+    assert!(cache.catalog_with(&source, None, &loader, now).plugins[0].enabled);
+    loader.unreadable.set(false);
+    assert!(!cache.catalog_with(&source, None, &loader, now).plugins[0].enabled, "the failed read was kept");
+    cache.catalog_with(&source, None, &loader, now);
+    assert_eq!((loader.loads.get(), loader.applies.get()), (1, 2), "a read that worked was not kept");
 }
 
 #[test]

@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use veer_gocompat::json::{GoMap, GoSlice};
 use veer_gocompat::log;
 use veer_gocompat::strings::to_lower;
-use veer_store::RuleStore;
+use veer_store::{PluginState, RuleStore};
 
 use crate::config::{go_trim_space, normalize_plugins_dir};
 use crate::edition;
@@ -239,21 +239,29 @@ pub fn apply_plugin_states_from_db(catalog: PluginCatalog, db: Option<&dyn RuleS
 /// state says so. Unlike [`apply_plugin_states_from_db`] it leaves out the
 /// database usage, which only the API views show and which costs a scan of
 /// every record.
-pub fn apply_plugin_enabled_states_from_db(mut catalog: PluginCatalog, db: Option<&dyn RuleStore>) -> PluginCatalog {
+pub fn apply_plugin_enabled_states_from_db(catalog: PluginCatalog, db: Option<&dyn RuleStore>) -> PluginCatalog {
+    apply_plugin_enabled_states_or_log(catalog, stored_plugin_states(db))
+}
+
+/// The stored states of the plugins; none without a database.
+pub fn stored_plugin_states(db: Option<&dyn RuleStore>) -> anyhow::Result<Vec<PluginState>> {
+    db.map_or_else(|| Ok(Vec::new()), veer_store::get_plugin_states)
+}
+
+/// [`apply_plugin_enabled_states`], with every plugin enabled when the states
+/// could not be read, which is logged.
+pub fn apply_plugin_enabled_states_or_log(catalog: PluginCatalog, states: anyhow::Result<Vec<PluginState>>) -> PluginCatalog {
+    let states = states.unwrap_or_else(|err| {
+        log_plugin_state_load_error(&err);
+        Vec::new()
+    });
+    apply_plugin_enabled_states(catalog, states)
+}
+
+/// [`apply_plugin_enabled_states_from_db`] with the states read; a plugin
+/// without one is enabled.
+pub fn apply_plugin_enabled_states(mut catalog: PluginCatalog, states: Vec<PluginState>) -> PluginCatalog {
     clear_plugin_resolution_errors(&mut catalog);
-    for plugin in catalog.plugins.iter_mut() {
-        plugin.enabled = true;
-    }
-    let Some(db) = db else {
-        return resolve_plugin_catalog_relationships(catalog, &current_plugin_host_environment());
-    };
-    let states = match veer_store::get_plugin_states(db) {
-        Ok(states) => states,
-        Err(err) => {
-            log_plugin_state_load_error(&err);
-            return resolve_plugin_catalog_relationships(catalog, &current_plugin_host_environment());
-        }
-    };
     let mut enabled_by_plugin: std::collections::HashMap<String, bool> = std::collections::HashMap::with_capacity(states.len());
     for state in states {
         let plugin_id = go_trim_space(&to_lower(&state.plugin_id)).to_string();

@@ -77,6 +77,34 @@ fn resource_plugin_reconcile_requires_process_manager() {
     );
 }
 
+/// A reconcile that did not run, here because the states of the plugins could
+/// not be read, leaves a change unapplied, which its status and answer say.
+#[test]
+fn plugin_reconcile_that_did_not_run_is_an_error() {
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "control_plugin",
+        r#"{"api_version":"v1","id":"control_plugin","name":"Control Plugin","version":"0.1.0","kind":"control",
+          "resources":[{"id":"hook_bindings","methods":["list","create"],"runtime_update":"plugin_reconcile"}],
+          "actions":[{"id":"reload_hooks","runtime_update":"plugin_reconcile"}]}"#,
+    );
+    let db = open_test_db();
+    let cfg = Arc::new(plugins_enabled_test_config(Config { plugins_dir: dir.0.to_string_lossy().into_owned(), ..Default::default() }));
+    let catalog = crate::plugin_control_runtime::test_support::load_plugin_catalog_with_control_registration_for_test(&cfg);
+    let plugin = catalog.plugins.iter().find(|plugin| plugin.id() == "control_plugin").cloned().unwrap();
+    let pm = ProcessManager { db: Some(db.db.clone()), cfg: Some(cfg.clone()), ..ProcessManager::bare() };
+    veer_store::set_plugin_enabled(&db.db, "control_plugin", true).unwrap();
+    RuleStore::exec(&db.db, "UPDATE plugin_states SET enabled = 'unreadable'", &[]).unwrap();
+
+    let resource = apply_plugin_resource_runtime_update(&db.db, Some(&pm), &plugin, &plugin.resources[0]).expect_err("resource without a reconcile");
+    let action = apply_plugin_action_runtime_update(&db.db, Some(&pm), &plugin, &plugin.actions[0], b"{}").expect_err("action without a reconcile");
+    for (err, target_type, target) in [(resource, "resource", "hook_bindings"), (action, "action", "reload_hooks")] {
+        assert!(format!("{err:#}").contains("read plugin states"), "{target}: {err:#}");
+        assert_eq!(runtime_status(&db.db, "control_plugin", target_type, target).status, "error", "{target}");
+    }
+}
+
 /// Go TestApplyPluginActionRuntimeUpdatePluginReconcileRequiresProcessManager.
 #[test]
 fn action_plugin_reconcile_requires_process_manager() {

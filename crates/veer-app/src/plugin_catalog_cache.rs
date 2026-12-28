@@ -13,8 +13,9 @@
 
 use std::time::{Duration, Instant};
 
+use anyhow::Result;
 use veer_gocompat::json;
-use veer_store::RuleStore;
+use veer_store::{PluginState, RuleStore};
 
 use crate::config::normalize_plugins_dir;
 use crate::gosync::Mutex;
@@ -72,8 +73,8 @@ impl std::fmt::Debug for PluginCatalogCache {
 pub trait PluginCatalogLoader {
     /// Go `loadPluginCatalog`.
     fn load(&self, cfg: &Config) -> PluginCatalog;
-    /// Go `applyPluginEnabledStatesFromDB`.
-    fn apply_enabled_states(&self, catalog: PluginCatalog, db: Option<&dyn RuleStore>) -> PluginCatalog;
+    /// What Go's `applyPluginEnabledStatesFromDB` reads.
+    fn enabled_states(&self, db: Option<&dyn RuleStore>) -> Result<Vec<PluginState>>;
     /// Go `pluginRuntimeCapabilities`.
     fn runtime_capabilities(&self, cfg: &Config) -> PluginRuntimeCapabilities;
     /// Go `store.PluginStateGeneration`.
@@ -88,8 +89,8 @@ impl PluginCatalogLoader for DefaultPluginCatalogLoader {
         pending::load_plugin_catalog(Some(cfg))
     }
 
-    fn apply_enabled_states(&self, catalog: PluginCatalog, db: Option<&dyn RuleStore>) -> PluginCatalog {
-        pending::apply_plugin_enabled_states_from_db(catalog, db)
+    fn enabled_states(&self, db: Option<&dyn RuleStore>) -> Result<Vec<PluginState>> {
+        pending::stored_plugin_states(db)
     }
 
     fn runtime_capabilities(&self, cfg: &Config) -> PluginRuntimeCapabilities {
@@ -118,7 +119,7 @@ impl PluginCatalogCache {
     /// [`Self::catalog`] through `loader` at time `now`.
     pub fn catalog_with(&self, source: &PluginCatalogSource, db: Option<&dyn RuleStore>, loader: &dyn PluginCatalogLoader, now: Instant) -> PluginCatalog {
         if !source.fixed {
-            return loader.apply_enabled_states(loader.load(&source.cfg), db);
+            return pending::apply_plugin_enabled_states_or_log(loader.load(&source.cfg), loader.enabled_states(db));
         }
         let key = new_plugin_catalog_scan_key(source);
         // Read before the states it guards: a write after this read makes
@@ -136,9 +137,11 @@ impl PluginCatalogCache {
         };
         if stale {
             let scanned = state.scanned.clone().unwrap_or_default();
-            state.stated = Some(loader.apply_enabled_states(scanned, db));
+            let states = loader.enabled_states(db);
             state.state_generation = generation;
-            state.state_read_at = Some(now);
+            // Go kept what a failed read gave, every plugin enabled, as well.
+            state.state_read_at = states.is_ok().then_some(now);
+            state.stated = Some(pending::apply_plugin_enabled_states_or_log(scanned, states));
         }
         let mut out = state.stated.clone().unwrap_or_default();
         drop(state);
@@ -172,7 +175,7 @@ impl ProcessManager {
 /// modules use, under their old paths.
 pub mod pending {
     pub use crate::plugin_hot_reload::{applied_plugin_catalog_source, PluginCatalogSource, PLUGIN_CATALOG_HOT_RELOAD_RESULT_ERROR};
-    pub use crate::plugin_runtime::{apply_plugin_enabled_states_from_db, load_plugin_catalog, plugin_runtime_capabilities};
+    pub use crate::plugin_runtime::{apply_plugin_enabled_states_or_log, load_plugin_catalog, plugin_runtime_capabilities, stored_plugin_states};
 }
 
 #[cfg(test)]

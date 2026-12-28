@@ -73,6 +73,15 @@ pub fn mark_plugin_resource_mutation(db: &dyn RuleStore, plugin: &LoadedPlugin, 
     )
 }
 
+/// The reconcile a `plugin_reconcile` update runs: the state of every plugin
+/// after it, or why it did not run at all.
+fn reconcile_plugins_for_update(pm: &ProcessManager) -> Result<PluginRuntimeSnapshot> {
+    match pm.reconcile_plugins_for_runtime_with_error() {
+        (PluginRuntimeSnapshot { plugins: None, .. }, Err(err)) => Err(err),
+        (snapshot, _) => Ok(snapshot),
+    }
+}
+
 /// Go `applyPluginResourceRuntimeUpdate`.
 pub fn apply_plugin_resource_runtime_update(db: &dyn RuleStore, pm: Option<&ProcessManager>, plugin: &LoadedPlugin, resource: &PluginResource) -> Result<()> {
     let cfg = process_config_for_plugin_runtime_update(pm);
@@ -94,7 +103,9 @@ pub fn apply_plugin_resource_runtime_update(db: &dyn RuleStore, pm: Option<&Proc
             let Some(pm) = pm else {
                 return fail(anyhow!("plugin_reconcile runtime update requires process manager"));
             };
-            pm.reconcile_plugins_for_runtime();
+            if let Err(err) = reconcile_plugins_for_update(pm) {
+                return fail(err);
+            }
             if let Err(err) = plugin_reconcile_resource_error(Some(db), plugin.id(), &resource.id) {
                 redistribute_plugin_core_plans(Some(pm), refresh_core_plans);
                 return Err(err);
@@ -153,7 +164,10 @@ pub fn apply_plugin_action_runtime_update(db: &dyn RuleStore, pm: Option<&Proces
             let Some(pm) = pm else {
                 return fail(anyhow!("plugin_reconcile runtime update requires process manager"));
             };
-            let snapshot = pm.reconcile_plugins_for_runtime();
+            let snapshot = match reconcile_plugins_for_update(pm) {
+                Ok(snapshot) => snapshot,
+                Err(err) => return fail(err),
+            };
             if let Err(err) = plugin_reconcile_action_error(&snapshot, plugin.id()) {
                 redistribute_plugin_core_plans(Some(pm), refresh_core_plans);
                 return Err(err);

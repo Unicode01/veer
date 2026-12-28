@@ -259,6 +259,55 @@ fn plugin_reconcile_status_clears_after_successful_retry() {
     );
 }
 
+/// A reconcile that cannot read which plugins are disabled does nothing and
+/// is tried again: it would take them all for enabled, start the disabled ones
+/// and keep the one it was to stop.
+#[test]
+fn a_reconcile_without_the_plugin_states_changes_nothing() {
+    use crate::plugin_control_runtime::test_support::{kv_data, new_test_runtime, open_test_db, test_config, write_plugin_control_script};
+
+    let dir = crate::db::test_support::TempDir::new();
+    for id in ["runs", "off"] {
+        let manifest = format!(
+            r#"{{"api_version":"v1","id":"{id}","name":"{id}","version":"1.0.0","kind":"control","control":{{"main":"control.js","permissions":["kv"]}}}}"#
+        );
+        write_test_plugin(&dir.0, id, &manifest);
+        write_plugin_control_script(
+            &dir.0,
+            id,
+            "exports.onReconcile = function () { kv.set('reconciled', {value: true}); };\nexports.onDeactivate = function () { kv.set('deactivated', {value: true}); };\n",
+        );
+    }
+    let db = open_test_db();
+    let cfg = test_config(&dir.0);
+    let control = new_test_runtime(&db, &cfg);
+    let pm = Arc::new(ProcessManager { db: Some(db.db.clone()), cfg: Some(cfg.clone()), ..ProcessManager::bare() });
+    let _ = pm.plugin_control_runtime.set(control.clone());
+    let ran = |id: &str, handler: &str| kv_data(&db, id, handler).is_some();
+    let readable = |readable: bool| {
+        let enabled = if readable { "1" } else { "'unreadable'" };
+        RuleStore::exec(&db.db, &format!("UPDATE plugin_states SET enabled = {enabled} WHERE plugin_id = 'other'"), &[]).unwrap();
+    };
+    veer_store::set_plugin_enabled(&db.db, "other", true).unwrap();
+    veer_store::set_plugin_enabled(&db.db, "off", false).unwrap();
+    pm.reconcile_plugins_for_runtime_with_error().1.expect("first reconcile");
+    assert!(ran("runs", "reconciled") && !ran("off", "reconciled"), "only the enabled plugin runs");
+
+    veer_store::set_plugin_enabled(&db.db, "runs", false).unwrap();
+    readable(false);
+    let err = pm.reconcile_plugins_for_runtime_with_error().1.expect_err("reconcile without the plugin states");
+    assert!(format!("{err:#}").contains("read plugin states"), "error = {err:#}");
+    assert!(!ran("off", "reconciled"), "a disabled plugin was started");
+    assert!(!ran("runs", "deactivated"), "deactivated by a reconcile that does not know the states");
+    let status = pm.plugin_reconcile_status();
+    assert!(status.status == "error" && status.retry_count == 1, "reconcile status = {status:?}");
+
+    readable(true);
+    pm.reconcile_plugins_for_runtime_with_error().1.expect("the retry");
+    assert!(ran("runs", "deactivated") && !ran("off", "reconciled"), "after the retry");
+    let _ = control.close_runtime();
+}
+
 /// Looks at the catalog whenever a plugin writes a map, as the dataplane pass
 /// does that a handler's write starts.
 #[derive(Default)]
