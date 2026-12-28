@@ -904,6 +904,55 @@ fn probation_disables_first_install_without_history() {
     assert_eq!(version_of(&manager, "probation_install").as_deref(), Some("1.0.0"), "disabled plugin source, want retained");
 }
 
+/// The same in a running daemon, where the plugin has to stop as well. Go
+/// looked for an update of the plugin instead, which there was none of: it
+/// ran on, shown as disabled.
+#[test]
+#[cfg_attr(feature = "linked-plugins", ignore = "the plugins of the build are pending updates too")]
+fn probation_stops_the_first_install_it_disables() {
+    use crate::plugin_control_runtime::test_support::{kv_data, new_test_runtime, plugin_control_vm_exists_for_test};
+    use crate::procmgr::ProcessManager;
+
+    // A plugin that fails in the same reconcile is no reason to keep it.
+    for other_fails in [false, true] {
+        let fx = new_plugin_package_manager_for_test();
+        let cfg = fx.cfg.clone().expect("config");
+        let control = new_test_runtime(&fx.db, &cfg);
+        let pm = Arc::new(ProcessManager { db: Some(fx.db.db.clone()), cfg: Some(cfg.clone()), ..ProcessManager::bare() });
+        let _ = pm.plugin_control_runtime.set(control.clone());
+        let manager = crate::plugin_package_trust::new_plugin_package_manager(Some(cfg), Some(fx.db.db.clone()), Some(&pm)).expect("package manager");
+        let install = |id: &'static str, source: &str| {
+            let archive = build_plugin_package_for_test(&with_control(spec(id, "1.0.0"), &["kv", "plugin.register"], source));
+            install_plugin_package_for_test(&manager, &archive)
+        };
+        install("other_plugin", "exports.onReconcile = function () { if (kv.get('fails')) throw new Error('other plugin failed'); };");
+        let result = install(
+            "probation_install",
+            "exports.onReconcile = function () {};\nexports.onDeactivate = function () { kv.set('deactivated', {value: true}); };",
+        );
+        assert!(result.runtime_applied && plugin_control_vm_exists_for_test(&control, "probation_install"), "install result = {result:?}");
+
+        if other_fails {
+            let record = veer_store::PluginRecord {
+                plugin_id: "other_plugin".into(),
+                resource_id: crate::plugin_control_runtime::PLUGIN_CONTROL_KV_RESOURCE_ID.into(),
+                record_key: "fails".into(),
+                data_json: "true".into(),
+                enabled: true,
+                ..Default::default()
+            };
+            veer_store::add_plugin_record(&fx.db.db, &record).unwrap();
+        }
+        let probation = result.probation.as_deref().expect("install probation");
+        let recovery = manager.recover_plugin_package_probation(probation, "injected fatal runtime failure", "test").expect("recover");
+        assert!(recovery.operation == "auto_disable" && recovery.runtime_applied != other_fails, "recovery = {recovery:?}");
+        assert!(!plugin_control_vm_exists_for_test(&control, "probation_install"), "the disabled plugin runs on");
+        assert!(kv_data(&fx.db, "probation_install", "deactivated").is_some(), "onDeactivate did not run");
+        assert!(plugin_package_error_is_not_exist(&manager.load_plugin_package_probation("probation_install").unwrap_err()));
+        let _ = control.close_runtime();
+    }
+}
+
 /// Go TestPluginPackageProbationCleanShutdownAndCrashLoop.
 #[test]
 fn probation_clean_shutdown_and_crash_loop() {

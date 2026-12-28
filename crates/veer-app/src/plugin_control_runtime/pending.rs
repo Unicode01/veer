@@ -34,8 +34,6 @@ use crate::plugin_manifest::pending::plugin_control_has_permission;
 
 pub use crate::plugin_dataplane::{apply_plugin_runtime_snapshot, apply_plugin_runtime_surface, plugin_runtime_error_state, PluginRuntimeSnapshot};
 
-pub use crate::plugin_runtime::disabled_plugin_runtime_state;
-
 pub use crate::plugin_control_lifecycle::{clone_plugin_runtime_surfaces, preserve_previous_plugin_control_runtime, preserved_plugin_control_runtime_state};
 
 // ======== 3c-3: plugin_runtime_update.go ========
@@ -168,11 +166,6 @@ pub use crate::plugin_control_ring::{plugin_ring_read_conflict_error, reconcile_
 /// Go `clearInactivePluginMetrics`.
 pub fn clear_inactive_plugin_metrics(rt: &PluginControlManager, active: &BTreeMap<String, LoadedPlugin>) {
     rt.clear_inactive_plugin_metrics(active);
-}
-
-/// Go `clearPluginMetrics`.
-pub fn clear_plugin_metrics(rt: &PluginControlManager, plugin_id: &str) {
-    rt.clear_plugin_metrics(plugin_id);
 }
 
 pub const PLUGIN_CONTROL_MAP_SCAN_DEFAULT_ENTRIES: i64 = 64;
@@ -361,22 +354,6 @@ pub fn close_inactive_plugin_external_state(rt: &PluginControlManager, active: &
 pub fn close_inactive_plugin_sockets(rt: &PluginControlManager, active: &BTreeMap<String, LoadedPlugin>) {
     if let Some(registry) = socket_registry(rt) {
         registry.close_inactive(active);
-    }
-}
-
-/// Go's per-plugin cleanup of `deactivatePluginControl` (event and ring
-/// subscriptions, circuits, processes, sockets, blob uploads).
-pub fn deactivate_plugin_external_state(rt: &PluginControlManager, plugin_id: &str) {
-    rt.stop_plugin_event_subscriptions(plugin_id);
-    rt.stop_plugin_ring_subscriptions(plugin_id);
-    rt.ext.circuits.lock().retain(|_, circuit| circuit.plugin_id != plugin_id);
-    close_plugin_processes(rt, plugin_id);
-    close_plugin_connections(rt, plugin_id);
-    if let Some(registry) = socket_registry(rt) {
-        registry.close_plugin(plugin_id);
-    }
-    if let Some(store) = rt.current_plugin_blob_store() {
-        store.abort_plugin(plugin_id);
     }
 }
 

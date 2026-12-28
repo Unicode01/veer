@@ -981,6 +981,19 @@ fn set_plugin_state_readable(js: &JsPlugin, readable: bool) {
 /// one-shot timer only for a moment.
 #[test]
 fn a_timer_outlives_a_failed_look_at_the_plugin_state() {
+    a_refused_timer_waits(set_plugin_state_readable, Some(PLUGIN_CONTROL_TIMER_RUNTIME_STATUS_ERR));
+}
+
+/// Nor is one that comes due while its plugin is disabled. The reconcile that
+/// follows takes it away, unless the plugin is enabled again before.
+#[test]
+fn a_timer_outlives_a_plugin_disabled_for_a_moment() {
+    a_refused_timer_waits(|js, enabled| veer_store::set_plugin_enabled(&js.db.db, "control_plugin", enabled).unwrap(), None);
+}
+
+/// Two timers come due while `allow` keeps them from running, which leaves
+/// `refused` as their status, and once more when it no longer does.
+fn a_refused_timer_waits(allow: impl Fn(&JsPlugin, bool), refused: Option<&str>) {
     let js = JsPlugin::new(
         &control_plugin_manifest(r#"["kv", "timer"]"#),
         r#"
@@ -1009,21 +1022,21 @@ exports.onTimer = function (ctx) { kv.set('fired_' + ctx.timer.name, {value: tru
     };
     let status = |name: &str| veer_store::plugin_runtime_status_or_nil(&js.db.db, "control_plugin", PLUGIN_CONTROL_TIMER_RUNTIME_TARGET, name).unwrap().map(|status| status.status);
 
-    set_plugin_state_readable(&js, false);
+    allow(&js, false);
     let (interval, once) = (fire("interval").expect("the interval ended"), fire("once").expect("the one-shot timer was lost"));
     assert!(interval > Duration::from_secs(30) && interval <= Duration::from_secs(60), "the interval waits {interval:?}");
     assert!(once <= PLUGIN_CONTROL_TIMER_RETRY_DELAY, "the one-shot timer waits {once:?}");
     for name in ["interval", "once"] {
         assert!(js.kv(&format!("fired_{name}")).is_none(), "{name} ran");
-        assert_eq!(status(name).as_deref(), Some(PLUGIN_CONTROL_TIMER_RUNTIME_STATUS_ERR), "{name}");
+        assert_eq!(status(name).as_deref(), refused, "{name}");
     }
 
-    set_plugin_state_readable(&js, true);
+    allow(&js, true);
     assert!(fire("interval").is_some(), "the interval ended");
     assert!(fire("once").is_none(), "the one-shot timer waits again");
     for name in ["interval", "once"] {
         assert!(js.kv(&format!("fired_{name}")).is_some(), "{name} did not run");
-        assert_eq!(status(name).as_deref(), Some(PLUGIN_CONTROL_TIMER_RUNTIME_STATUS_OK), "{name}");
+        assert_eq!(status(name).as_deref(), refused.map(|_| PLUGIN_CONTROL_TIMER_RUNTIME_STATUS_OK), "{name}");
     }
 }
 

@@ -343,7 +343,7 @@ impl PluginPackageManager<'_> {
                 None => Err(anyhow!("plugin data store is unavailable")),
             };
             disabled.and_then(|()| {
-                let runtime_applied = self.apply_runtime_change(&record.plugin_id)?;
+                let runtime_applied = self.apply_runtime_disable(&record.plugin_id)?;
                 Ok(PluginPackageOperationResult {
                     plugin_id: record.plugin_id.clone(),
                     version: record.version.clone(),

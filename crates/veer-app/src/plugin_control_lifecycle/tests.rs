@@ -575,6 +575,173 @@ fn runs_deactivate_handler() {
     assert_contains(&fx.kv("control_plugin", "deactivated"), &[r#""kind":"deactivate""#, r#""reason":"plugin disabled, removed, or no longer loadable""#]);
 }
 
+/// A plugin that opens something in its reconcile and closes it when it is
+/// deactivated, which only the instance that opened it can do.
+const SESSION_MANIFEST: &str = r#"{
+  "api_version": "v1",
+  "id": "control_plugin",
+  "name": "Control Plugin",
+  "version": "0.1.0",
+  "kind": "control",
+  "resources": [{"id": "settings", "methods": ["list", "create"], "runtime_update": "runtime_apply"}],
+  "actions": [{"id": "apply", "runtime_update": "runtime_apply"}, {"id": "status", "runtime_update": "runtime_query"}],
+  "control": {"main": "control.js", "permissions": ["kv", "timer", "resource"]}
+}"#;
+
+const SESSION_PLUGIN: &str = r#"
+var session = 'none';
+function ran(kind) { kv.set('ran_' + kind, {value: true}); }
+exports.onReconcile = function () {
+  session = 'opened';
+  timer.setInterval('keepalive', 60000);
+};
+exports.onTimer = function () { ran('timer'); };
+exports.onAction = function (ctx) { ran(ctx.action.id); return {session: session}; };
+exports.onResourceApply = function () { ran('resource_apply'); };
+"#;
+
+/// Keeps a handler of the plugin running until [`release`], in short loops
+/// (the test engine limits one).
+const WAIT_FOR_RELEASE: &str = r#"
+var until = 0;
+function released() {
+  for (var i = 0; i < 100 && Date.now() < until; i++) if (kv.get('released')) return true;
+  return Date.now() >= until;
+}
+function waitForRelease() {
+  until = Date.now() + 10000;
+  while (!released()) {}
+  return !!kv.get('released');
+}
+"#;
+
+fn release(fx: &Fixture) {
+    let record = veer_store::PluginRecord {
+        plugin_id: "control_plugin".into(),
+        resource_id: PLUGIN_CONTROL_KV_RESOURCE_ID.into(),
+        record_key: "released".into(),
+        data_json: "true".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    veer_store::add_plugin_record(&fx.db.db, &record).unwrap();
+}
+
+fn keepalive() -> PluginControlTimerKey {
+    PluginControlTimerKey { plugin_id: "control_plugin".into(), name: "keepalive".into() }
+}
+
+/// Lets the keepalive timer of the plugin come due.
+fn fire_keepalive(fx: &Fixture) {
+    let generation = fx.rt.mu.lock().timers[&keepalive()].generation;
+    fx.rt.fire_plugin_timer(&keepalive(), generation);
+}
+
+/// What still calls a plugin after it was disabled and before the reconcile
+/// that follows is refused, and leaves the plugin as it is: the reconcile
+/// runs onDeactivate, in the instance that has something to close.
+#[test]
+fn a_refused_call_of_a_disabled_plugin_leaves_its_deactivation_to_the_reconcile() {
+    for kind in ["timer", "apply", "status", "resource_apply"] {
+        let source = format!("{SESSION_PLUGIN}exports.onDeactivate = function () {{ kv.set('deactivated', {{session: session}}); }};\n");
+        let fx = Fixture::new("control_plugin", SESSION_MANIFEST, &source);
+        let (catalog, _) = fx.reconcile();
+        let plugin = by_id(&catalog, "control_plugin");
+        veer_store::set_plugin_enabled(&fx.db.db, "control_plugin", false).unwrap();
+        let refused = match kind {
+            "timer" => {
+                fire_keepalive(&fx);
+                None
+            }
+            "apply" => fx.rt.apply_action(&plugin, &action(&plugin, "apply"), b"{}").err(),
+            "status" => fx.rt.query_action(&plugin, &action(&plugin, "status"), b"{}").err(),
+            _ => fx.rt.apply_resource_data(&plugin, &plugin.resources[0], &[]).err(),
+        };
+        assert!(kind == "timer" || refused.as_ref().is_some_and(crate::plugin_control_runtime::is_plugin_control_disabled_by_state), "{kind}: {refused:?}");
+        assert!(kv_data(&fx.db, "control_plugin", &format!("ran_{kind}")).is_none(), "{kind} ran in a disabled plugin");
+
+        fx.rt.reconcile_catalog(&fx.catalog());
+        let deactivated = kv_data(&fx.db, "control_plugin", "deactivated");
+        assert!(deactivated.as_ref().is_some_and(|data| data.contains(r#""session":"opened""#)), "{kind}: onDeactivate saw {deactivated:?}");
+        assert!(fx.control_vm("control_plugin").is_none(), "{kind}: the instance stayed");
+        assert!(!fx.rt.mu.lock().timers.contains_key(&keepalive()), "{kind}: the timer stayed");
+    }
+}
+
+/// The same while onDeactivate runs, which takes a while for a plugin that
+/// says goodbye to another host: a timer that comes due then does not take
+/// the plugin away from under it.
+#[test]
+fn a_timer_due_while_a_plugin_is_deactivated_does_not_end_its_handler() {
+    let source = format!(
+        "{SESSION_PLUGIN}{WAIT_FOR_RELEASE}{}",
+        r#"
+exports.onDeactivate = function () {
+  kv.set('deactivating', {value: true});
+  kv.set('deactivated', {released: waitForRelease(), session: session});
+};
+"#
+    );
+    let fx = Arc::new(Fixture::new("control_plugin", SESSION_MANIFEST, &source));
+    fx.reconcile();
+    veer_store::set_plugin_enabled(&fx.db.db, "control_plugin", false).unwrap();
+    let reconcile = {
+        let fx = fx.clone();
+        std::thread::spawn(move || {
+            fx.rt.reconcile_catalog(&fx.catalog());
+        })
+    };
+    wait_for_plugin_record_for_test(&fx.db, "control_plugin", PLUGIN_CONTROL_KV_RESOURCE_ID, "deactivating", Duration::from_secs(5));
+    fire_keepalive(&fx);
+    release(&fx);
+    reconcile.join().unwrap();
+    assert_contains(&fx.kv("control_plugin", "deactivated"), &[r#""session":"opened""#, r#""released":true"#]);
+    assert!(kv_data(&fx.db, "control_plugin", "ran_timer").is_none(), "the timer ran in a disabled plugin");
+    assert!(fx.control_vm("control_plugin").is_none(), "the instance stayed");
+}
+
+/// A timer handler is followed by the resources that failed to apply before.
+/// Not when the plugin is disabled meanwhile: its onDeactivate is next then,
+/// and they would set up again what that took down.
+#[test]
+fn a_timer_of_a_plugin_disabled_meanwhile_applies_no_resource_again() {
+    let manifest = SESSION_MANIFEST.replace(
+        r#""runtime_update": "runtime_apply"}],"#,
+        r#""runtime_update": "runtime_apply"}, {"id": "rules", "methods": ["list"], "runtime_update": "runtime_apply"}],"#,
+    );
+    for (disabled_in, applied) in [("", ["settings", "rules"].as_slice()), ("timer", &[]), ("settings", &["settings"])] {
+        let source = format!(
+            "{SESSION_PLUGIN}{WAIT_FOR_RELEASE}function step(name) {{ ran(name); if (name === '{disabled_in}') waitForRelease(); }}\n\
+             exports.onTimer = function () {{ step('timer'); }};\nexports.onResourceApply = function (ctx) {{ step(ctx.resource.id); }};\n"
+        );
+        let fx = Arc::new(Fixture::new("control_plugin", &manifest, &source));
+        fx.reconcile();
+        for resource in ["settings", "rules"] {
+            let failed = veer_store::PluginRuntimeStatus {
+                plugin_id: "control_plugin".into(),
+                target_type: "resource".into(),
+                target_id: resource.into(),
+                status: "error".into(),
+                ..Default::default()
+            };
+            veer_store::upsert_plugin_runtime_status(&fx.db.db, failed).unwrap();
+        }
+        let timer = {
+            let fx = fx.clone();
+            std::thread::spawn(move || fire_keepalive(&fx))
+        };
+        if !disabled_in.is_empty() {
+            let running = format!("ran_{disabled_in}");
+            wait_for_plugin_record_for_test(&fx.db, "control_plugin", PLUGIN_CONTROL_KV_RESOURCE_ID, &running, Duration::from_secs(5));
+            veer_store::set_plugin_enabled(&fx.db.db, "control_plugin", false).unwrap();
+            release(&fx);
+        }
+        timer.join().unwrap();
+        let ran: Vec<&str> = ["settings", "rules"].into_iter().filter(|id| kv_data(&fx.db, "control_plugin", &format!("ran_{id}")).is_some()).collect();
+        assert_eq!(ran, applied, "disabled in {disabled_in:?}: resources applied after the timer");
+    }
+}
+
 /// Go TestPluginGojaControlKVSetHonorsRecordLimit.
 #[test]
 fn kv_set_honors_record_limit() {

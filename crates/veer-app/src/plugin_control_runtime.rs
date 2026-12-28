@@ -1129,7 +1129,10 @@ impl PluginControlManager {
         plugin
     }
 
-    /// Go `requirePluginEnabledForControl`.
+    /// Go `requirePluginEnabledForControl`. Go also took a disabled plugin
+    /// down here: the reconcile that follows the change then did not know the
+    /// plugin any more and left out its onDeactivate, or the handler was cut
+    /// off half way. Only that reconcile ends a plugin.
     pub fn require_plugin_enabled_for_control(&self, plugin_id: &str) -> Result<()> {
         if self.db.is_none() {
             return Ok(());
@@ -1138,7 +1141,6 @@ impl PluginControlManager {
         if enabled {
             return Ok(());
         }
-        self.deactivate_plugin_control(plugin_id);
         Err(anyhow::Error::new(GoWrapError {
             text: format!("{PluginControlDisabledByState}: {plugin_id}"),
             sentinel: GoSentinel::DisabledByState,
@@ -1161,44 +1163,6 @@ impl PluginControlManager {
         let enabled = state.map(|state| state.enabled).unwrap_or(true);
         self.enabled_mu.lock().insert(plugin_id.to_string(), PluginEnabledCacheEntry { enabled, generation, read_at: now });
         Ok(enabled)
-    }
-
-    /// Go `deactivatePluginControl`.
-    pub fn deactivate_plugin_control(&self, plugin_id: &str) {
-        let vms = {
-            let mut st = self.mu.lock();
-            if st.closed {
-                return;
-            }
-            if let Some(plugins) = st.plugins.as_mut() {
-                plugins.remove(plugin_id);
-            }
-            st.surface_plugins.remove(plugin_id);
-            timers::clear_plugin_timers_locked(&mut st, plugin_id);
-            let mut vms = Vec::new();
-            if let Some(vm) = st.control_vms.as_mut().and_then(|vms| vms.remove(plugin_id)) {
-                vms.push(vm);
-            }
-            if let Some(workers) = st.plugin_workers.as_mut() {
-                let keys: Vec<PluginControlWorkerKey> = workers.keys().filter(|key| key.plugin_id == plugin_id).cloned().collect();
-                for key in keys {
-                    if let Some(vm) = workers.remove(&key) {
-                        vms.push(vm);
-                    }
-                }
-            }
-            if let Some(states) = st.snapshot.plugins.as_mut() {
-                states.insert(plugin_id.to_string(), pending::disabled_plugin_runtime_state());
-            }
-            if let Some(surfaces) = st.snapshot.surfaces.as_mut() {
-                surfaces.remove(plugin_id);
-            }
-            vms
-        };
-        pending::deactivate_plugin_external_state(self, plugin_id);
-        stop_plugin_control_vms(vms);
-        self.clear_plugin_control_worker_queue_usage(plugin_id);
-        pending::clear_plugin_metrics(self, plugin_id);
     }
 
     /// Go `runPluginControl`.
@@ -1432,13 +1396,6 @@ impl PluginControlManager {
             snapshot.rejected_requests = usage.rejected_requests;
         }
         snapshot
-    }
-
-    /// Go `clearPluginControlWorkerQueueUsage`.
-    pub fn clear_plugin_control_worker_queue_usage(&self, plugin_id: &str) {
-        if let Some(usage) = self.queue_mu.lock().as_mut() {
-            usage.remove(plugin_id);
-        }
     }
 
     /// Go `clearInactivePluginControlWorkerQueueUsage`.

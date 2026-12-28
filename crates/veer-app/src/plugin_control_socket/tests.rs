@@ -201,7 +201,7 @@ fn persistent_socket_closes_on_deactivate() {
     );
     run.apply(&plugin, "socket", "{}").unwrap();
     let mut peer = run.transport.next_peer();
-    run.rt.deactivate_plugin_control(plugin.id());
+    run.rt.reconcile_catalog(&crate::model::PluginCatalog::default());
     assert!(run.registry.list(plugin.id(), &generation_for_test(&plugin)).is_empty(), "sockets after deactivate");
     let result = read_full(&mut peer, 1, Duration::from_secs(1));
     assert!(result.as_ref().is_err_and(|err| err.kind() != std::io::ErrorKind::WouldBlock && err.kind() != std::io::ErrorKind::TimedOut), "peer read after deactivate = {result:?}, want a closed connection");

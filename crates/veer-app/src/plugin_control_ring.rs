@@ -429,19 +429,6 @@ impl PluginControlManager {
         sub.pending_bytes.fetch_sub(bytes, Ordering::SeqCst);
     }
 
-    /// Go `stopPluginRingSubscriptions`.
-    pub fn stop_plugin_ring_subscriptions(&self, plugin_id: &str) {
-        let stopped: Vec<Arc<PluginRingSubscriptionRuntime>> = {
-            let mut state = self.ext.rings.state.lock();
-            let keys: Vec<String> = state.subscriptions.iter().filter(|(_, sub)| sub.plugin_id == plugin_id).map(|(key, _)| key.clone()).collect();
-            keys.iter()
-                .filter_map(|key| state.subscriptions.remove(key))
-                .inspect(|sub| sub.stop_runtime())
-                .collect()
-        };
-        wait_plugin_ring_readers(&stopped);
-    }
-
     /// Go `pluginRingBusSnapshot`.
     pub fn plugin_ring_bus_snapshot(&self, plugin_id: &str) -> PluginRingBusState {
         let mut state = PluginRingBusState { pending_byte_limit: PLUGIN_RING_PLUGIN_PENDING_BYTE_LIMIT, ..Default::default() };

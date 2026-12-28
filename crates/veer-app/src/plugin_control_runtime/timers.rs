@@ -340,13 +340,14 @@ impl PluginControlManager {
             return;
         }
         // Go took the timer first: when the database could not answer, an
-        // interval had ended and a one-shot timer was gone.
+        // interval had ended and a one-shot timer was gone. The timers of a
+        // disabled plugin go with the reconcile that follows the change, or
+        // run on when it is enabled again before.
         if let Err(timer_err) = self.require_plugin_enabled_for_control(&key.plugin_id) {
-            if is_plugin_control_disabled_by_state(&timer_err) {
-                return;
+            if !is_plugin_control_disabled_by_state(&timer_err) {
+                log::printf!("plugin control timer {}/{} failed: {:#}", key.plugin_id, key.name, timer_err);
+                self.record_timer_error(key, &timer_err);
             }
-            log::printf!("plugin control timer {}/{} failed: {:#}", key.plugin_id, key.name, timer_err);
-            self.record_timer_error(key, &timer_err);
             self.rearm_plugin_timer(key, generation);
             return;
         }
@@ -434,6 +435,11 @@ impl PluginControlManager {
                     continue;
                 }
             };
+            // Not for a plugin that was disabled meanwhile: it would come after
+            // its onDeactivate and set up again what that took down.
+            if self.require_plugin_enabled_for_control(plugin.id()).is_err() {
+                break;
+            }
             let event = PluginControlEvent { resource: Some(current.clone()), records, ..PluginControlEvent::kind("resource_apply") };
             if let Err(err) = self.run_plugin_control(plugin, event, false) {
                 let _ = pending::mark_plugin_runtime_error(db, plugin.id(), "resource", &current.id, &err);

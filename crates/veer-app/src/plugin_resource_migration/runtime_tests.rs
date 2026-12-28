@@ -95,8 +95,6 @@ exports.onTimer = function () {
     veer_store::set_plugin_enabled(&db.db, "control_plugin", false).unwrap();
 
     fire_plugin_timer_for_test(&rt, "control_plugin", "stale_timer");
-    assert!(!plugin_control_vm_exists_for_test(&rt, "control_plugin"), "control VM still present after disabled timer event");
-    assert!(rt.plugin_timer_list("control_plugin").as_array().unwrap().is_empty(), "timers after disabled timer event");
     let err = rt.apply_action(&plugin, &plugin_action_by_id_for_test(&plugin, "apply"), b"{}").unwrap_err();
     assert!(format!("{err:#}").contains("plugin is disabled"), "ApplyPluginAction(disabled current plugin) error = {err:#}");
     let resource = plugin.resources.iter().find(|resource| resource.id == "settings").cloned().unwrap();
@@ -106,6 +104,11 @@ exports.onTimer = function () {
     for key in ["timer_ran", "action_ran", "resource_ran"] {
         assert!(missing(&db, "control_plugin", PLUGIN_CONTROL_KV_RESOURCE_ID, key), "GetPluginRecord({key}) should be missing");
     }
+    // Refused, but not taken down: that is the reconcile's part, which runs onDeactivate first.
+    assert!(plugin_control_vm_exists_for_test(&rt, "control_plugin"), "control VM gone before the reconcile that follows a disable");
+    rt.reconcile_catalog(&load_plugin_catalog_with_control_registration_and_state_for_test(&cfg, &db));
+    assert!(!plugin_control_vm_exists_for_test(&rt, "control_plugin"), "control VM still present after the plugin was disabled");
+    assert!(rt.plugin_timer_list("control_plugin").as_array().unwrap().is_empty(), "timers after the plugin was disabled");
     let _ = rt.close_runtime();
 }
 

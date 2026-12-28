@@ -221,7 +221,7 @@ fn native_handler(
         }
         return Err((false, wrap_target_not_loaded(&format!("plugin {} declares no control library to handle {}", plugin.id(), request.handler))));
     }
-    let instance = native_instance_for(vm, plugin, deadline).map_err(|err| (false, err))?;
+    let instance = native_instance_for(vm, plugin, kind, deadline).map_err(|err| (false, err))?;
     let payload = json::marshal(&request.context).map_err(|err| (false, anyhow!("encode handler context: {err}")))?;
     let mut calls = native_call_handler(host);
     let (status, reply) = instance.exchange(kind, &request.handler, &payload, &mut calls, Some(deadline)).map_err(|err| {
@@ -269,8 +269,10 @@ fn native_handler(
 }
 
 /// Go `nativeInstanceFor`: the VM's instance, or a new one in the plugin's
-/// worker after the restart backoff.
-pub fn native_instance_for(vm: &Arc<PluginControlVM>, plugin: &LoadedPlugin, deadline: Instant) -> Result<Arc<PluginNativeInstance>> {
+/// worker after the restart backoff. A plugin that is deactivated gets one at
+/// once: nothing tries that handler again, and a plugin that keeps failing
+/// is just the one that gets disabled.
+pub fn native_instance_for(vm: &Arc<PluginControlVM>, plugin: &LoadedPlugin, kind: u32, deadline: Instant) -> Result<Arc<PluginNativeInstance>> {
     if let Some(instance) = vm.native.instance.lock().clone() {
         if !instance.closed.load(std::sync::atomic::Ordering::SeqCst) && instance.worker_alive() {
             return Ok(instance);
@@ -279,7 +281,9 @@ pub fn native_instance_for(vm: &Arc<PluginControlVM>, plugin: &LoadedPlugin, dea
     drop_native_instance(vm);
     let Some(rt) = vm.rt.upgrade() else { return Err(crate::plugin_control_runtime::err_plugin_runtime_target_not_loaded()) };
     let Some(pool) = rt.ext.native_pool.clone() else { return Err(crate::plugin_control_runtime::err_plugin_runtime_target_not_loaded()) };
-    vm.plugin_host_restart_allowed(Instant::now())?;
+    if kind != PLUGIN_NATIVE_MSG_DEACTIVATE {
+        vm.plugin_host_restart_allowed(Instant::now())?;
+    }
     let plugin_id = plugin.id().to_string();
     let post_rt = rt.weak();
     let post_id = plugin_id.clone();

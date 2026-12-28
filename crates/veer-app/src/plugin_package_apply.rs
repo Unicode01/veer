@@ -371,6 +371,27 @@ impl PluginPackageManager<'_> {
         Ok(true)
     }
 
+    /// [`Self::apply_runtime_change`] for a plugin that was only disabled. Go
+    /// looked for an update of its files here too, found none and gave up
+    /// before the reconcile that stops the plugin.
+    pub fn apply_runtime_disable(&self, plugin_id: &str) -> Result<bool> {
+        if let Some(hook) = self.runtime_apply.as_ref() {
+            return hook(plugin_id);
+        }
+        let Some(pm) = self.pm else { return Ok(false) };
+        if self.cfg.is_none() || !self.cfg().plugins_enabled() {
+            return Ok(false);
+        }
+        // An error is another plugin's, or the reconcile did not run; the
+        // monitor repeats it either way.
+        let result = pm.reconcile_plugins_for_runtime_with_error().1;
+        if let Err(err) = &result {
+            veer_gocompat::log::printf!("plugin {plugin_id}: reconcile after it was disabled: {err:#}");
+        }
+        pm.redistribute_workers();
+        Ok(result.is_ok())
+    }
+
     /// Go `applyRuntimeChanges`: one catalog update for several plugins.
     pub fn apply_runtime_changes(&self, plugin_ids: &[String]) -> Result<bool> {
         let plugin_ids = crate::plugin_package_batch::normalize_plugin_package_batch_plugin_ids(plugin_ids);

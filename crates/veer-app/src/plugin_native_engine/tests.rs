@@ -263,6 +263,10 @@ impl RestartedPlugin {
         plugin
     }
 
+    fn disable(&self) {
+        self.rt.reconcile_catalog(&crate::model::PluginCatalog::default());
+    }
+
     fn runs(&self) -> u64 {
         crate::plugin_control_runtime::test_support::kv_data(&self.db, "restarted", "runs").and_then(|runs| runs.parse().ok()).unwrap_or(0)
     }
@@ -311,7 +315,7 @@ fn a_failing_restart_is_retried_with_growing_gaps_until_the_plugin_is_disabled()
     // that failed pass kept its kv write.
     let attempts = plugin.runs() - 1;
     assert!((2..=4).contains(&attempts), "{attempts} reconcile attempts in 2.6 s, want 2 to 4");
-    plugin.rt.deactivate_plugin_control("restarted");
+    plugin.disable();
     crate::plugin_control_runtime::test_support::wait_until("the restart to end", Duration::from_secs(5), || !vm.native.restarting.load(Ordering::SeqCst));
     let after_disable = plugin.runs();
     std::thread::sleep(Duration::from_millis(2500));
@@ -323,7 +327,7 @@ fn a_failing_restart_is_retried_with_growing_gaps_until_the_plugin_is_disabled()
 fn a_disabled_plugin_is_not_restarted() {
     let plugin = RestartedPlugin::new(false);
     let vm = plugin.vm();
-    plugin.rt.deactivate_plugin_control("restarted");
+    plugin.disable();
     restart_plugin_after_worker_exit(&vm, "plugin process exited: worker gone");
     crate::plugin_control_runtime::test_support::wait_until("the restart to end", Duration::from_secs(5), || !vm.native.restarting.load(Ordering::SeqCst));
     std::thread::sleep(Duration::from_millis(500));
@@ -1011,20 +1015,44 @@ mod linux {
         h.query("echo", "{}").unwrap_or_else(|err| panic!("echo after the restart: {err:#}"));
     }
 
-    /// A dedicated plugin disabled right after its worker was killed stays
-    /// down.
+    /// A dedicated plugin disabled while its restart waits, as one that keeps
+    /// crashing is, runs its deactivate handler all the same, in an instance
+    /// started for that alone, and stays down.
     #[test]
-    fn native_plugin_disabled_after_its_dedicated_worker_died_stays_down() {
+    fn native_plugin_disabled_after_its_dedicated_worker_died_is_deactivated_and_stays_down() {
         let Some(h) = new_native_echo_harness("dedicated") else { return };
         let killed_pid = wait_for_reconcile(&h);
         let starts = echo_starts(&h).len();
+        let vm = h.rt.mu.lock().control_vms.as_ref().and_then(|vms| vms.get("native_echo")).cloned().expect("the plugin has a control VM");
+        for _ in 0..6 {
+            vm.note_plugin_host_failure(Some(&anyhow!("failed before")));
+        }
         kill_worker(killed_pid);
-        h.rt.deactivate_plugin_control("native_echo");
-        std::thread::sleep(Duration::from_millis(1500));
         let pool = h.rt.ext.native_pool.clone().unwrap();
-        assert!(pool.snapshot().is_empty(), "workers after the disable = {:?}", pool.snapshot());
-        assert_eq!(echo_starts(&h).len(), starts, "the disabled plugin was started again");
+        wait_for("the end of the worker", || pool.snapshot().is_empty());
+        assert!(vm.plugin_host_restart_wait(Instant::now()) > Duration::from_secs(5), "the restart does not wait");
+        h.rt.reconcile_catalog(&crate::model::PluginCatalog::default());
+        assert_eq!(h.kv("deactivated"), "true");
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(pool.snapshot().iter().all(|worker| worker.plugins.is_empty()), "workers after the disable = {:?}", pool.snapshot());
+        assert_eq!(echo_starts(&h).len(), starts + 1, "the disabled plugin was started again");
         assert_eq!(h.kv("reconcile_pid"), killed_pid.to_string());
+    }
+
+    /// Page queries that arrive while the plugin is being disabled do not
+    /// take its deactivate handler away.
+    #[test]
+    fn native_plugin_disabled_under_page_queries_is_deactivated() {
+        let Some(h) = new_native_echo_harness("shared") else { return };
+        wait_for_reconcile(&h);
+        veer_store::set_plugin_enabled(&h.db.db, "native_echo", false).unwrap();
+        let err = h.query("echo", "{}").expect_err("a query of a disabled plugin");
+        assert!(crate::plugin_control_runtime::is_plugin_control_disabled_by_state(&err), "{err:#}");
+        assert_eq!(h.kv("deactivated"), "");
+        h.rt.reconcile_catalog(&crate::model::PluginCatalog::default());
+        assert_eq!(h.kv("deactivated"), "true");
+        let pool = h.rt.ext.native_pool.clone().unwrap();
+        assert!(pool.snapshot().iter().all(|worker| worker.plugins.is_empty()), "workers after the disable = {:?}", pool.snapshot());
     }
 
     /// An unloaded dedicated plugin is not brought back when its worker,

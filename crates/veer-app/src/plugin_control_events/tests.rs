@@ -13,7 +13,7 @@ use veer_gocompat::json::{self, GoSlice, RawJson};
 use super::*;
 use crate::model::{PluginControl, PluginEventAccess, PluginNetAccess};
 use crate::plugin_control_runtime::test_support::{
-    load_plugin_catalog_with_control_registration_and_state_for_test, load_plugin_catalog_with_control_registration_for_test, new_test_runtime,
+    kv_data, load_plugin_catalog_with_control_registration_and_state_for_test, load_plugin_catalog_with_control_registration_for_test, new_test_runtime,
     open_test_db, plugin_action_by_id_for_test, plugin_by_id_for_test, test_config, wait_for_plugin_record_for_test, wait_until,
     write_plugin_control_script, write_test_plugin, TempDir,
 };
@@ -220,10 +220,107 @@ fn event_subscription_deactivate_removes_subscriptions() {
     let _closer = Closer(rt.clone());
     rt.reconcile_catalog(&load_plugin_catalog_with_control_registration_for_test(&cfg));
     assert_eq!(rt.plugin_event_bus_snapshot("cleanup_events").subscription_count, 1, "subscription count before deactivate");
-    rt.deactivate_plugin_control("cleanup_events");
+    rt.reconcile_catalog(&crate::model::PluginCatalog::default());
     assert_eq!(rt.plugin_event_bus_snapshot("cleanup_events").subscription_count, 0, "subscription count after deactivate");
     let result = rt.publish_plugin_control_event(publication("plugin.cleanup_events.test", "cleanup_events", "cleanup_events", 0, "{}"));
     assert!(result.matched == 0 && result.enqueued == 0, "publish after deactivate = {result:?}");
+}
+
+/// The subscriptions of a disabled plugin last until the end of the reconcile
+/// that takes it down, after its onDeactivate and its instance. What one still
+/// holds is refused: it would run after the one, or start the other again.
+#[test]
+fn a_subscription_of_a_disabled_plugin_delivers_nothing() {
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "event_plugin",
+        r#"{
+  "api_version": "v1",
+  "id": "event_plugin",
+  "name": "Event Plugin",
+  "version": "1.0.0",
+  "kind": "control",
+  "control": {"main": "control.js", "permissions": ["event", "kv", "plugin.register", "worker"]}
+}"#,
+    );
+    write_plugin_control_script(
+        &dir.0,
+        "event_plugin",
+        "events.subscribe({id: 'own', topic: 'plugin.event_plugin.test'});\nexports.onEvent = function () { kv.set('ran', {value: true}); };\n",
+    );
+    let cfg = test_config(&dir.0);
+    let db = open_test_db();
+    let rt = new_test_runtime(&db, &cfg);
+    let _closer = Closer(rt.clone());
+    rt.reconcile_catalog(&load_plugin_catalog_with_control_registration_and_state_for_test(&cfg, &db));
+    let sub = rt.plugin_event_subscriptions("event_plugin").remove(0);
+    let event = PluginControlBusEvent {
+        topic: "plugin.event_plugin.test".into(),
+        source_plugin: "event_plugin".into(),
+        schema_version: sub.spec.schema_version,
+        payload: b"{}".to_vec(),
+        ..Default::default()
+    };
+    let ran = || kv_data(&db, "event_plugin", "ran").is_some();
+
+    veer_store::set_plugin_enabled(&db.db, "event_plugin", false).unwrap();
+    rt.deliver_plugin_control_event(&sub, event.clone());
+    assert!(!ran() && sub.last.lock().error == "plugin is no longer active", "an event reached a disabled plugin: {}", sub.last.lock().error);
+    rt.deliver_plugin_control_event_batch(&sub, vec![event.clone()]);
+    assert!(!ran() && sub.errors.load(Ordering::SeqCst) == 2, "a batch of events reached a disabled plugin");
+
+    veer_store::set_plugin_enabled(&db.db, "event_plugin", true).unwrap();
+    rt.deliver_plugin_control_event(&sub, event);
+    assert!(ran(), "no event reached the plugin that is enabled again");
+}
+
+/// Nor a durable one, which costs it no attempt: it is delivered when the
+/// plugin is enabled again.
+#[test]
+fn a_durable_event_waits_for_a_disabled_plugin() {
+    let dir = TempDir::new();
+    write_test_plugin(
+        &dir.0,
+        "durable_wait",
+        r#"{
+  "api_version": "v1",
+  "id": "durable_wait",
+  "name": "Durable Wait",
+  "version": "1.0.0",
+  "kind": "control",
+  "control": {"main": "control.js", "permissions": ["event", "kv", "plugin.register", "worker"]}
+}"#,
+    );
+    write_plugin_control_script(
+        &dir.0,
+        "durable_wait",
+        r#"
+events.subscribe({id: 'kept', topic: 'plugin.durable_wait.changed', delivery: 'durable', max_attempts: 1});
+exports.onEvent = function (ctx) { kv.set('delivered', {attempt: ctx.event.attempt}); };
+"#,
+    );
+    let cfg = test_config(&dir.0);
+    let db = open_test_db();
+    let rt = new_test_runtime(&db, &cfg);
+    let _closer = Closer(rt.clone());
+    let reconcile = || rt.reconcile_catalog(&load_plugin_catalog_with_control_registration_and_state_for_test(&cfg, &db));
+    reconcile();
+    let sub = rt.plugin_event_subscriptions("durable_wait").remove(0);
+
+    veer_store::set_plugin_enabled(&db.db, "durable_wait", false).unwrap();
+    let result = rt.publish_plugin_control_event(publication("plugin.durable_wait.changed", "durable_wait", "durable_wait", 1, "{}"));
+    assert!(result.persisted == 1 && result.enqueued == 1, "durable publication = {result:?}");
+    wait_until("the delivery refused", Duration::from_secs(5), || sub.durable_in_flight.lock().is_empty());
+    assert!(kv_data(&db, "durable_wait", "delivered").is_none(), "a durable event reached a disabled plugin");
+    let stats = rt.plugin_event_bus_snapshot("durable_wait");
+    assert!(stats.durable_pending == 1 && stats.dead_letters == 0 && stats.errors == 0, "stats of the refused delivery = {stats:?}");
+    reconcile();
+    assert!(rt.plugin_event_subscriptions("durable_wait").is_empty(), "the disabled plugin is still subscribed");
+
+    veer_store::set_plugin_enabled(&db.db, "durable_wait", true).unwrap();
+    reconcile();
+    assert_contains_all(&kv_record(&db, "durable_wait", "delivered"), &[r#""attempt":1"#]);
 }
 
 /// Go TestPluginEventBusCrossPluginAccessIsExplicitAndSourceBound.

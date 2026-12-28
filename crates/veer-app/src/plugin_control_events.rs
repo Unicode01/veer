@@ -46,8 +46,8 @@ use crate::plugin_control::{
 };
 use crate::plugin_control_runtime::pending::{new_plugin_package_id, plugin_path_token};
 use crate::plugin_control_runtime::{
-    plugin_control_decode_json, throwf, valid_plugin_control_handler_name, HostResult, PluginControlEvent, PluginControlHost, PluginControlManager,
-    PluginControlWorkerEvent,
+    is_plugin_control_disabled_by_state, plugin_control_decode_json, throwf, valid_plugin_control_handler_name, HostResult, PluginControlEvent,
+    PluginControlHost, PluginControlManager, PluginControlWorkerEvent,
 };
 use crate::plugin_manifest::pending::{plugin_control_has_permission, plugin_id_matches, reserved_builtin_plugin_id};
 use crate::plugin_native_manifest::{plugin_handles_async_events, plugin_uses_native_control};
@@ -1185,8 +1185,14 @@ fn spawn_plugin_event_subscription(rt: &PluginControlManager, sub: Arc<PluginCon
 // ---- the manager ----
 
 impl PluginControlManager {
-    /// Go `pluginByID`: the registered plugin, or the zero plugin.
+    /// Go `pluginByID`: the registered plugin a subscription delivers to, or
+    /// the zero plugin. Not in Go: a disabled plugin counts as gone. Its
+    /// subscriptions outlive its onDeactivate and its instance, and a delivery
+    /// could undo the one or start the other again.
     pub fn plugin_by_id(&self, plugin_id: &str) -> LoadedPlugin {
+        if self.require_plugin_enabled_for_control(plugin_id).is_err_and(|err| is_plugin_control_disabled_by_state(&err)) {
+            return LoadedPlugin::default();
+        }
         self.mu.lock().plugins.as_ref().and_then(|plugins| plugins.get(plugin_id)).cloned().unwrap_or_default()
     }
 
@@ -1315,6 +1321,12 @@ impl PluginControlManager {
             Ok(()) => {
                 let plugin = self.plugin_by_id(&sub.plugin_id);
                 if plugin.id().is_empty() {
+                    if event.durable {
+                        // No attempt: it stays in the store, for when the
+                        // plugin is enabled again.
+                        sub.unmark_durable_in_flight(&event.delivery_id);
+                        return;
+                    }
                     Some(anyhow!("plugin is no longer active"))
                 } else if !plugin_event_delivery_allowed(&plugin, &event) {
                     Some(anyhow!("event delivery is no longer authorized"))
@@ -1411,18 +1423,6 @@ impl PluginControlManager {
                 _ => {}
             }
             sub.signal_durable_wake();
-        }
-    }
-
-    /// Go `stopPluginEventSubscriptions`.
-    pub fn stop_plugin_event_subscriptions(&self, plugin_id: &str) {
-        let stopped: Vec<Arc<PluginControlEventSubscriptionRuntime>> = {
-            let mut subscriptions = self.ext.events.subscriptions.lock();
-            let keys: Vec<String> = subscriptions.iter().filter(|(_, sub)| sub.plugin_id == plugin_id).map(|(key, _)| key.clone()).collect();
-            keys.iter().filter_map(|key| subscriptions.remove(key)).collect()
-        };
-        for sub in stopped {
-            sub.stop_runtime();
         }
     }
 
