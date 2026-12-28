@@ -444,7 +444,10 @@
       const reloadBtn = F.button('', async function () {
         if (busy) return;
         if (dirty && !await F.confirm({ title: T('confirm.discardTitle'), message: T('confirm.discardMessage'), confirmText: T('action.discard'), cancelText: T('action.cancel'), danger: true })) return;
-        await loadAll();
+        // What is typed while the answer is on its way is new.
+        const dropped = dirty;
+        setDirty(false);
+        if (!await loadAll() && dropped) setDirty(true);
       }, true);
       const refreshBtn = F.button('', loadStatus, true);
       const clearAllBtn = F.button('', clearAllMappings, true);
@@ -494,6 +497,8 @@
         setDirty(false);
       }
 
+      // Counts the saves: an older answer does not fill the form.
+      let saves = 0;
       async function saveSettings() {
         if (readOnly() || busy) return;
         let payload;
@@ -522,12 +527,16 @@
         }
         busy = true;
         syncButtons();
+        // Whatever is typed from here on is not part of this save.
+        const edited = dirty;
+        setDirty(false);
+        saves += 1;
         try {
           await F.data.upsert('settings', RECORD_KEY, payload, { enabled: true });
-          setDirty(false);
           notify(T('toast.saved'), 3000, 'success');
           await loadStatus();
         } catch (err) {
+          if (edited) setDirty(true);
           notifyError(err);
         } finally {
           busy = false;
@@ -695,21 +704,27 @@
         }
       }
 
+      let settingsRead = false;
       async function loadAll() {
+        const before = saves;
         try {
           const [settingsRes, statusRes] = await Promise.all([
             F.data.list('settings', { limit: 1 }),
             query('status')
           ]);
           const rec = settingsRes && settingsRes.records && settingsRes.records[0];
-          fillSettingsForm(rec ? rec.data : SETTINGS_DEFAULTS);
+          // Before the first read the fields are empty: a part typed into them is no set of settings.
+          if (!settingsRead || (!dirty && before === saves)) fillSettingsForm(rec ? rec.data : SETTINGS_DEFAULTS);
+          settingsRead = true;
           statusResponse = statusRes || { status: {}, mappings: [], stats: {} };
           statusError = null;
           renderAll();
+          return true;
         } catch (err) {
           statusError = err;
           renderAll();
           notifyError(err);
+          return false;
         }
       }
 

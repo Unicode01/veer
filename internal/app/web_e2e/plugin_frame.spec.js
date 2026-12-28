@@ -310,3 +310,81 @@ test('an open help tip leaves the dashboard where it was scrolled to', async ({ 
   expect(await page.evaluate(() => window.scrollY)).toBe(before.y);
   await expect(box).toBeVisible();
 });
+
+// A field with a long text whose label holds a "?", scrolled to its middle.
+const fieldPage = `<!doctype html>
+<html><head><meta charset="utf-8"><title>Field</title></head>
+<body><main class="veer-page"><label id="label" style="display:block;padding:24px"><span id="name">Networks </span><br><textarea id="area" rows="5"></textarea></label></main>
+<script>
+  document.getElementById('name').append(window.VeerPluginHost.tip('Networks that skip the exit.'));
+  document.getElementById('area').value = Array.from({ length: 80 }, function (_, i) { return '10.0.' + i + '.0/24'; }).join('\\n');
+</script></body></html>`;
+
+test('a click on the label of a long field keeps the place a person reads at', async ({ page }, testInfo) => {
+  const frame = await openFixturePage(page, testInfo, fieldPage);
+  const area = frame.locator('#area');
+  const place = () => area.evaluate((el) => [document.activeElement === el, Math.round(el.scrollTop)]);
+  await area.click();
+  await area.evaluate((el) => { el.setSelectionRange(0, 0); el.scrollTop = 300; });
+  const [, top] = await place();
+  expect(top).toBeGreaterThan(100);
+  await frame.locator('#name').click({ position: { x: 5, y: 5 } });
+  expect(await place()).toEqual([true, top]);
+  // Coming from elsewhere as well: the label brings the focus, not the caret into view.
+  await area.evaluate((el) => el.blur());
+  await frame.locator('#label').click({ position: { x: 5, y: 5 } });
+  expect(await place()).toEqual([true, top]);
+});
+
+test('a selection drawn out of a field onto its label stays and opens no tip', async ({ page }, testInfo) => {
+  test.skip(isPhone(testInfo), 'drawn with a mouse');
+  const frame = await openFixturePage(page, testInfo, fieldPage);
+  const area = frame.locator('#area');
+  await area.evaluate((el) => { el.scrollTop = 300; });
+  const from = await area.boundingBox();
+  const place = () => area.evaluate((el) => ({ focused: document.activeElement === el, start: el.selectionStart, end: el.selectionEnd }));
+  for (const target of ['.veer-tip', '#name', '#label']) {
+    const to = await frame.locator(target).boundingBox();
+    await page.mouse.move(from.x + 60, from.y + 60);
+    await page.mouse.down();
+    await page.mouse.move(from.x + 30, from.y + 20, { steps: 4 });
+    // Not above the field: a pointer held there goes on scrolling it.
+    const drawn = await place();
+    expect(drawn.end - drawn.start, target).toBeGreaterThan(5);
+    const at = target === '#label' ? { x: from.x - 10, y: from.y + 20 } : { x: to.x + (target === '#name' ? 5 : to.width / 2), y: to.y + to.height / 2 };
+    await page.mouse.move(at.x, at.y, { steps: 6 });
+    await page.waitForTimeout(400);
+    await expect(frame.locator('#veer-tip-box:visible'), target).toHaveCount(0);
+    const held = await place();
+    await page.mouse.up();
+    await page.waitForTimeout(100);
+    expect(await place(), target).toEqual(held);
+    expect(held.focused && held.end > held.start, target).toBe(true);
+    await page.mouse.move(from.x + 60, from.y + from.height + 60);
+    await area.evaluate((el) => { el.setSelectionRange(0, 0); el.scrollTop = 300; });
+  }
+  // The "?" still opens for a pointer that comes to it with no button down.
+  await frame.locator('.veer-tip').hover();
+  await expect(frame.locator('#veer-tip-box')).toBeVisible();
+});
+
+test('a page that could not be read again stays as it is, with what was typed', async ({ page }, testInfo) => {
+  const frame = await openFixturePage(page, testInfo, fieldPage);
+  await frame.locator('#area').fill('typed');
+  const asked = [];
+  let failing = true;
+  await page.route('**/api/plugins/nf_counter/assets/index.html', (route) => {
+    asked.push(failing);
+    return failing ? route.fulfill({ status: 502, body: '' }) : route.fallback();
+  });
+  await page.evaluate(() => window.VeerApp.loadPluginPageForTab('plugin-firewall', { force: true }));
+  await expect(page.locator('#toastStack')).toContainText('Bad Gateway');
+  expect(asked).toEqual([true]);
+  // The next refresh of the panel does not take the page away.
+  failing = false;
+  await page.evaluate(() => window.VeerApp.loadPluginPageForTab('plugin-firewall'));
+  await page.waitForTimeout(300);
+  await expect(frame.locator('#area')).toHaveValue('typed');
+  expect(asked).toEqual([true]);
+  browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 502/.test(entry)));
+});

@@ -165,9 +165,7 @@ test('Multi-WAN UI validates settings, WAN members (including IPv6 route/NPTv6),
 
 test('Multi-WAN UI locks write controls in read-only mode and handles visibility/pagehide cleanly', () => {
   assert.match(source, /function readOnly\(\) \{ return F\.readOnly === true; \}/);
-  assert.match(source, /F\.onReadOnlyChange\(function \(\) \{ wansShape = ''; rulesShape = ''; syncButtons\(\); renderAll\(\); \}\)/);
-  // A poll keeps the WAN rows only while their shape, language and read-only mode are unchanged.
-  assert.match(source, /const shape = JSON\.stringify\(\[F\.locale \|\| '', readOnly\(\), rows\.map\(wanShape\)\]\);/);
+  assert.match(source, /F\.onReadOnlyChange\(function \(\) \{ renderAll\(\); \}\)/);
   assert.match(source, /const shape = JSON\.stringify\(\[F\.locale \|\| '', readOnly\(\), ruleRecords\]\);/);
   assert.match(source, /btn\.disabled = \(writes && readOnly\(\)\) \|\| busy \|\| Boolean\(opts\.disabled\);/);
   assert.match(source, /veer readonly off/);

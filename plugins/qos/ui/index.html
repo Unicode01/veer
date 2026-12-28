@@ -312,6 +312,18 @@
       }
       // The settings lines from the form's rows: a row with neither rate is
       // left out. Throws the first problem as text, through `T`.
+      // Lines without rates are not stored: once saved, only those of the WAN
+      // lines there are stay, back at their defaults. Tells whether a row changed.
+      function dropUnstored(rows, isLine, blank) {
+        const before = JSON.stringify(rows);
+        const kept = rows.filter(function (row) { return (row.wan && isLine(row.wan)) || kbpsFromMbit(row.upload) || kbpsFromMbit(row.download); });
+        kept.forEach(function (row) {
+          if (!kbpsFromMbit(row.upload) && !kbpsFromMbit(row.download)) Object.assign(row, blank(row));
+        });
+        const changed = JSON.stringify(kept) !== before;
+        rows.splice.apply(rows, [0, rows.length].concat(kept));
+        return changed;
+      }
       function linesFromRows(rows, T) {
         const lines = [];
         const seen = new Set();
@@ -395,6 +407,8 @@
       let pendingLabel = '';
       // Edits not saved yet: shown in the status, and Reload asks before dropping them.
       let dirty = false;
+      // The first read is still under way: the form does not show the stored settings yet.
+      let firstLoad = true;
       function markDirty() {
         if (dirty) return;
         dirty = true;
@@ -572,8 +586,8 @@
         buttonState(addLineButton, 'action.addLine', true);
         buttonState(reloadButton, 'action.reload', false);
         buttonState(refreshButton, 'action.refresh', false);
-        enabledInput.disabled = readOnly();
-        paceInput.disabled = readOnly();
+        // What is changed before the first answer would be written over by it.
+        enabledInput.disabled = paceInput.disabled = readOnly() || firstLoad;
         Object.keys(shareInputs).forEach(function (k) { shareInputs[k].disabled = readOnly(); });
       }
       function rowButton(labelKey, handler) {
@@ -581,13 +595,21 @@
           if (readOnly() || pendingButton) return;
           return handler();
         }, true);
+        rowButtonState(button, labelKey);
+        return button;
+      }
+      function rowButtonState(button, labelKey) {
         F.setButtonState(button, {
           label: T(labelKey),
           disabled: readOnly(),
           title: readOnly() ? T('hint.readOnly') : '',
           tone: 'danger'
         });
-        return button;
+      }
+      // Read-only mode turns the fields of the lines off where they stand.
+      function syncLines() {
+        linesBody.querySelectorAll('input, select').forEach(function (control) { control.disabled = readOnly(); });
+        linesBody.querySelectorAll('.qos-line-actions button').forEach(function (button) { rowButtonState(button, 'action.remove'); });
       }
       function setStatus(key) {
         statusKey = key;
@@ -611,7 +633,9 @@
           return record.enabled !== false && data.bridge && (data.phase === 'applied' || data.phase === 'partial');
         });
       }
-      async function loadRecords() {
+      // After a save the form stays as it is: it shows what was stored, or
+      // what was typed since.
+      async function loadRecords(keepForm) {
         const values = await Promise.all([
           F.data.list('settings', { limit: 1 }),
           F.plugins.resources.list('wan_core', 'status', { limit: 64 }).catch(function () { return null; }),
@@ -620,6 +644,7 @@
         settingsRecord = records(values[0]).find(function (record) { return record.key === RECORD_KEY; }) || null;
         wanRecords = records(values[1]);
         lanRecords = records(values[2]);
+        if (keepForm) return;
         fillForm();
         dirty = false;
       }
@@ -663,9 +688,18 @@
       function numberInput(row, key, attrs, placeholder) {
         return bindInput(mono(F.h('input', { className: F.classes.input, attrs: Object.assign({ type: 'number', placeholder: placeholder || '' }, attrs) })), row, key);
       }
+      function isLine(key) { return wanRecords.some(function (item) { return item.key === key; }); }
       function wanUsable(key) {
         const record = wanRecords.find(function (item) { return item.key === key; });
         return !!record && record.enabled !== false && record.data && record.data.usable === true;
+      }
+      // The row remembers whether its section is open: the lines are built
+      // again when one is added or taken out.
+      function advanced(row, children) {
+        const details = F.h('details', null, children);
+        details.open = row.open === true;
+        details.addEventListener('toggle', function () { row.open = details.open; });
+        return details;
       }
       function renderLines() {
         linesBody.replaceChildren();
@@ -673,7 +707,7 @@
         const ro = readOnly();
         rows.forEach(function (row, index) {
           let name;
-          const wanExists = row.wan && wanRecords.some(function (item) { return item.key === row.wan; });
+          const wanExists = row.wan && isLine(row.wan);
           if (row.wan) {
             name = F.h('div', { className: 'qos-line-name' }, [
               F.h('strong', { text: T('line.wan', { name: row.wan }) }),
@@ -699,7 +733,7 @@
               localField('field.download', downloadInput, T('hint.lan') + '\n' + T('hint.fastpath')),
               localField('field.link', linkSelect)
             ]),
-            F.h('details', null, [
+            advanced(row, [
               F.h('summary', { text: T('advanced.title') }),
               F.h('div', { className: 'qos-advanced-grid' }, [
                 localField('field.overhead', overheadInput),
@@ -767,12 +801,17 @@
         }
         setBusy(saveButton, true, T('status.saving'));
         setStatus('status.saving');
+        // Whatever is typed from here on is not part of this save.
+        const edited = dirty;
+        dirty = false;
         try {
           await F.data.upsert('settings', RECORD_KEY, data, { enabled: true });
-          await loadRecords();
-          setStatus('status.saved');
+          await loadRecords(true);
+          if (!dirty && dropUnstored(rows, isLine, function (row) { return newRow({ wan: row.wan }); })) renderLines();
+          setStatus(dirty ? 'status.unsaved' : 'status.saved');
           notify(T('toast.saved'));
         } catch (e) {
+          dirty = dirty || edited;
           setStatus('status.saveFailed');
           notifyError(e);
         } finally {
@@ -958,7 +997,7 @@
         renderStatus();
       }
       F.onLocaleChange(refreshI18n);
-      if (F.onReadOnlyChange) F.onReadOnlyChange(function () { syncButtons(); renderLines(); });
+      if (F.onReadOnlyChange) F.onReadOnlyChange(function () { syncButtons(); syncLines(); });
 
       const page = F.h('main', { className: F.classes.page + ' qos-page' }, [
         F.stack([
@@ -997,10 +1036,9 @@
       renderStatus();
       if (F.headerActions) F.headerActions([saveButton]);
       setStatus('status.loading');
-      loadRecords()
-        .then(function () { setStatus('status.idle'); })
-        .catch(function (e) { setStatus('status.idle'); notifyError(e); })
-        .finally(F.requestResize);
+      runTask(reloadButton, T('status.loading'), function () { return loadRecords(); })
+        .catch(function (e) { notifyError(e); })
+        .finally(function () { firstLoad = false; setStatus('status.idle'); syncButtons(); F.requestResize(); });
       loadStats();
       // The counters are read every 2 s while the page is visible, at once
       // when it becomes visible again, and never while it is hidden.

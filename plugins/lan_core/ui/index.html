@@ -10,6 +10,7 @@
     .lan-config-card { display: grid; gap: 0; }
     .lan-config-card > * + * { margin-top: 0; }
     .lan-section-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; }
+    .lan-section-grid[inert] { opacity: .6; }
     .lan-form-section { display: grid; gap: 16px; min-width: 0; }
     .lan-form-section + .lan-form-section { margin-top: 24px; padding-top: 24px; border-top: 1px solid var(--veer-border); }
     .lan-section-title { color: var(--veer-muted); font-size: var(--veer-fs-xs); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
@@ -536,6 +537,8 @@
       let trafficView = null;
       let trafficSamples = {};
       let trafficRequestSerial = 0;
+      // The LAN whose figures the last poll read.
+      let trafficShown = null;
       let pendingButton = null;
       let pendingLabel = '';
       let loadButton = null;
@@ -559,6 +562,9 @@
       // Edits not applied yet: switching LAN or reloading asks first.
       let formDirty = false;
       let dirtyPill = null;
+      // The form with its fields, and whether it waits for the first read.
+      let formGrid = null;
+      let firstRead = true;
       // The LAN the form shows, so a refused switch can put the picker back.
       let shownLan = { key: '', isNew: false };
       let labelSeq = 0;
@@ -835,6 +841,14 @@
       function formShown() {
         shownLan = { key: lanPicker.value(), isNew: lanPicker.isNew() };
         setDirty(false);
+        firstRead = false;
+        syncFormLock();
+      }
+
+      // No input while the answer under way fills the form again: what is
+      // typed meanwhile would be written over.
+      function syncFormLock() {
+        if (formGrid) formGrid.inert = firstRead || (!!pendingButton && [loadButton, applyButton, teardownButton, dnsLocalButton].includes(pendingButton));
       }
 
       async function discardOk() {
@@ -871,6 +885,7 @@
       // change from the panel, so the buttons that make one are off.
       function readOnly() { return F.readOnly === true; }
       function syncActionButtons() {
+        syncFormLock();
         if (!applyButton) return;
         const phase = String(lastStatusData && lastStatusData.phase || '').toLowerCase();
         const applied = phase === 'applied';
@@ -1071,13 +1086,18 @@
         protocolTCP.checked = selected.has('tcp');
         protocolUDP.checked = selected.has('udp');
         protocolICMP.checked = selected.has('icmp');
+        readRuntime(recordKey);
+        syncAddressServiceFields();
+        scheduleDNSLocalCheck(true);
+        formShown();
+      }
+
+      // What the plugin reports about a LAN, apart from its stored profile.
+      function readRuntime(recordKey) {
         lastStatusData = recordData('status', recordKey);
         lastPlanData = recordData('plans', recordKey);
         lastIPv6PlanData = recordData('ipv6Plans', recordKey);
         lastDHCPv4PlanData = recordData('dhcpv4Plans', recordKey);
-        syncAddressServiceFields();
-        scheduleDNSLocalCheck(true);
-        formShown();
       }
 
       async function listResource(resource) {
@@ -1153,8 +1173,12 @@
           const selected = await refreshRecords(options.key || (lanPicker.isNew() ? '' : lanPicker.value()));
           const current = recordData('profiles', selected);
           const currentWAN = current && (current.wan_ref || current.wan) || 'default';
-          await refreshWANs(currentWAN);
-          if (lanPicker.isNew()) resetForm(); else fillForm(selected);
+          const keep = options.keepEdits && formDirty;
+          await refreshWANs(keep ? wanPicker.value() : currentWAN);
+          if (keep) {
+            readRuntime(selected);
+            scheduleDNSLocalCheck(true);
+          } else if (lanPicker.isNew()) resetForm(); else fillForm(selected);
           renderStatus();
           renderPlan();
           renderReservations();
@@ -1292,7 +1316,8 @@
         setStatus('status.disabling');
         try {
           await F.action('teardown', { key: lanKey, lan_id: lanKey });
-          await loadProfile({ key: lanKey, silent: true });
+          // Edits that are not applied stay: the question was only about the LAN.
+          await loadProfile({ key: lanKey, silent: true, keepEdits: true });
           const partial = !!lastStatusData && lastStatusData.phase === 'delete_partial';
           setStatus(partial ? 'status.disabledPartial' : 'status.disabled');
           if (partial) notify(T('toast.disabledPartial'), 4200, 'warning');
@@ -1733,9 +1758,16 @@
         const profileKey = options.key || (lanPicker.isNew() ? '' : lanPicker.value());
         const serial = ++trafficRequestSerial;
         return F.action('traffic_stats', { profile_key: profileKey || 'default' }).then(function (response) {
-          if (serial === trafficRequestSerial) updateTraffic(response && response.result ? response.result : null);
+          if (serial !== trafficRequestSerial) return;
+          trafficShown = profileKey;
+          updateTraffic(response && response.result ? response.result : null);
         }).catch(function (error) {
-          if (serial === trafficRequestSerial) updateTraffic({ available: false, reason: F.errorText(error) });
+          if (serial === trafficRequestSerial) {
+            // One poll without an answer keeps the figures: taken off and put
+            // back, they would make the page jump.
+            if (options.silent && trafficShown === profileKey) trafficShown = null;
+            else updateTraffic({ available: false, reason: F.errorText(error) });
+          }
           if (!options.silent) notifyError(error);
         }).finally(function () {
           F.requestResize();
@@ -1751,10 +1783,7 @@
           records.dhcpv4Plans = values[3];
           records.reservations = values[4];
           const current = key();
-          lastStatusData = recordData('status', current);
-          lastPlanData = recordData('plans', current);
-          lastIPv6PlanData = recordData('ipv6Plans', current);
-          lastDHCPv4PlanData = recordData('dhcpv4Plans', current);
+          readRuntime(current);
           renderStatus();
           renderPlan();
           renderReservations();
@@ -2074,7 +2103,7 @@
             i18nStat('stat.coreNat', 'stat.coreNat.value', 'stat.coreNat.detail', true)
           ]),
           F.card([
-            F.h('div', { className: 'lan-section-grid' }, [
+            formGrid = F.h('div', { className: 'lan-section-grid' }, [
               section('profile.title', [
                 lanProfileField,
                 field('field.bridge', bridge, 'hint.bridge'),
@@ -2135,7 +2164,12 @@
       document.body.replaceChildren(page);
       if (F.headerActions) F.headerActions([applyButton]);
       syncAddressServiceFields();
-      loadProfile({ silent: true }).catch(function (e) { notifyError(e); }).finally(F.requestResize);
+      syncFormLock();
+      loadProfile({ silent: true }).catch(function (e) { notifyError(e); }).finally(function () {
+        firstRead = false;
+        syncFormLock();
+        F.requestResize();
+      });
       const trafficTimer = window.setInterval(function () {
         if (document.visibilityState !== 'hidden' && !lanPicker.isNew()) {
           loadTraffic({ key: lanPicker.value(), silent: true });

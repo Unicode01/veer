@@ -22,6 +22,7 @@
     .local-route-wrap { overflow-x: auto; }
     /* Route rows hold addresses and interface names. */
     .veer-collection-row .veer-input { font-family: var(--veer-mono); }
+    .veer-collection-editor[inert] { opacity: .6; }
     @media (max-width: 720px) {
       .local-config-grid { grid-template-columns: minmax(0, 1fr); }
       .local-config-grid > :has(.veer-record-picker) { grid-column: auto; }
@@ -300,6 +301,10 @@
       function syncFormControls() {
         const locked = readOnly() || !!pendingButton;
         [localInterface, mtu, addresses].forEach(function (control) { control.disabled = locked; });
+        // The answer under way draws the routes and the profile list again.
+        // Read-only mode leaves both: switching profiles only reads.
+        routeEditor.element.inert = !!pendingButton;
+        profilePicker.select.disabled = profilePicker.input.disabled = !!pendingButton;
       }
       function syncActionButtons() {
         syncFormControls();
@@ -461,7 +466,13 @@
         return records.links[0] && records.links[0].key || records.status[0] && records.status[0].key || '';
       }
 
-      async function refreshRecords(preferred) {
+      // The picker shows a new profile under the name typed so far.
+      function showNewProfile() {
+        profilePicker.setKeys(profilePicker.keys(), shown.key, true);
+        profilePicker.input.value = shown.key;
+      }
+
+      async function refreshRecords(preferred, keepNew) {
         const values = await Promise.all(['links', 'status'].map(listResource));
         records = { links: values[0], status: values[1] };
         const keys = [];
@@ -470,6 +481,7 @@
         });
         const selected = preferredKey(preferred);
         profilePicker.setKeys(keys, selected || 'default', keys.length === 0);
+        if (keepNew) showNewProfile();
         return profilePicker.value();
       }
 
@@ -477,9 +489,11 @@
         options = options || {};
         setStatus('status.loading');
         try {
-          const key = await refreshRecords(options.key || (profilePicker.isNew() ? '' : profilePicker.value()));
-          // Refresh and teardown read the state again but keep edits that are not saved.
-          if (options.keepEdits && dirty) lastStatusData = profilePicker.isNew() ? null : recordData('status', key);
+          // Refresh and teardown read the state again but keep edits that are not saved,
+          // and the new profile they are for.
+          const keep = options.keepEdits && (dirty || shown.named);
+          const key = await refreshRecords(options.key || (profilePicker.isNew() ? '' : profilePicker.value()), keep && shown.isNew);
+          if (keep) lastStatusData = profilePicker.isNew() ? null : recordData('status', key);
           else if (profilePicker.isNew()) resetForm(); else fillForm(key);
           renderStatus();
           setStatus(dirty ? 'status.unsaved' : 'status.idle');
@@ -632,13 +646,16 @@
         // Typing the name of a new profile keeps the form.
         if (selection.isNew && shown.isNew) return;
         if (await keepEdits()) {
-          if (shown.isNew) profilePicker.resetNew(shown.key); else profilePicker.selectKey(shown.key);
+          if (shown.isNew) showNewProfile(); else profilePicker.selectKey(shown.key);
           return;
         }
         if (selection.isNew) resetForm(); else fillForm(selection.key);
         renderStatus();
         setStatus('status.idle');
         F.requestResize();
+      });
+      profilePicker.input.addEventListener('input', function () {
+        if (shown.isNew) shown = { key: profilePicker.value(), isNew: true, named: true };
       });
       [localInterface, mtu, addresses].forEach(function (control) { control.addEventListener('input', markDirty); });
       routeEditor.element.addEventListener('input', markDirty);
@@ -699,7 +716,8 @@
 
       document.body.replaceChildren(page);
       if (F.headerActions) F.headerActions([loadButton, applyButton]);
-      loadSelection({ silent: true }).catch(function (e) { notifyError(e); }).finally(F.requestResize);
+      // Like a press of Refresh: the form is locked until it shows what is stored.
+      runButtonTask(refreshButton, T('status.loading'), function () { return loadSelection({ silent: true }); }).catch(function (e) { notifyError(e); });
     })();
   </script>
 </body>

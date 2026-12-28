@@ -120,7 +120,9 @@ test('firewall UI guards read-only mode, pending apply, visibility and pagehide 
   assert.match(html, /if \(stRes && stRes\.dirty/);
   assert.match(html, /document\.visibilityState === 'hidden'/);
   assert.match(html, /addEventListener\('pagehide'/);
-  // Status ticks replace the status and policy cards only, so open forms keep what was typed.
-  assert.match(html, /cards\.status\.replaceWith\(status\);/);
-  assert.match(html, /if \(kept && kept\.dirty && kept\.target === target\) return kept\.el;/);
+  // The cards are compared with those on the page, and a form stays as long as
+  // it has edits or shows what is stored.
+  assert.match(html, /redraw\(stack, \[/);
+  assert.doesNotMatch(html, /\.replaceWith\(/);
+  assert.match(html, /kept\.target === target && \(kept\.dirty \|\| kept\.shape === shape\)/);
 });

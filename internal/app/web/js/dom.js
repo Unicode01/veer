@@ -19,6 +19,9 @@
   //   or a person changed since (an opened <details>, aria-expanded of a
   //   trigger) is left alone. Fields take the drawn value unless they have
   //   the focus.
+  // - The node a person is in (the focus, or else the selected text) is never
+  //   moved: the others move around it. A node taken out and put back loses
+  //   its selection and its scroll position.
   // - While a button is pressed inside `parent` the drawing waits for the
   //   release.
   //
@@ -89,16 +92,39 @@
       after.forEach((value, name) => { if (before.get(name) !== value) node.setAttribute(name, value); });
       drawn.set(node, after);
       HANDLERS.forEach((name) => { if (node[name] !== next[name]) node[name] = next[name]; });
-      patchList(node, Array.from(next.childNodes));
       const tag = node.nodeName;
+      const focused = node === document.activeElement;
+      const chosen = node.value;
+      // The text inside a <textarea> is its value until something is typed.
+      if (tag !== 'TEXTAREA' || !focused) patchList(node, Array.from(next.childNodes));
+      // Options that change around the choice of a list a person is in leave the choice.
+      if (tag === 'SELECT' && focused && node.value !== chosen) node.value = Array.from(node.options).some((option) => option.value === chosen) ? chosen : next.value;
       if (tag === 'INPUT' && node.checked !== next.checked) node.checked = next.checked;
-      if ((tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') && node !== document.activeElement && node.value !== next.value) node.value = next.value;
+      if ((tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') && !focused && node.value !== next.value) node.value = next.value;
     }
 
-    // The longest run of nodes that are in order already: only the others move.
+    // Where a person is in the page: in a focused field, or in selected text.
+    function personAt(parent) {
+      const active = document.activeElement;
+      if (active && active !== parent && parent.contains(active)) return active;
+      const selection = window.getSelection ? window.getSelection() : null;
+      return selection && !selection.isCollapsed && parent.contains(selection.anchorNode) ? selection.anchorNode : null;
+    }
+
+    // The nodes that stay where they are while the others move: the longest
+    // run that is in order already, with the node a person is in.
     function inOrder(parent, nodes) {
       const places = new Map(Array.from(parent.childNodes).map((node, index) => [node, index]));
       const at = nodes.map((node) => places.has(node) ? places.get(node) : -1);
+      const stay = longestRun(nodes, at);
+      if (stay.size === places.size) return stay;
+      const person = personAt(parent);
+      const held = person ? nodes.findIndex((node, index) => at[index] >= 0 && node.contains(person)) : -1;
+      if (held < 0 || stay.has(nodes[held])) return stay;
+      return longestRun(nodes, at.map((place, index) => (index < held && place > at[held]) || (index > held && place < at[held]) ? -1 : place));
+    }
+
+    function longestRun(nodes, at) {
       const ends = [];
       const previous = [];
       at.forEach((place, index) => {

@@ -1305,6 +1305,7 @@
             data.proxy = url;
             data.proxy_username = name;
             keepPassword(data, typed, name, saved);
+            bootstrap.value = data.bootstrap.join(', ');
             return data;
           }
         };
@@ -1558,8 +1559,8 @@
         renderRules();
         renderLog();
       }
-      function fillSettings() {
-        const data = Object.assign({}, SETTINGS_DEFAULTS, settingsRecord && settingsRecord.data || {});
+      function fillSettings() { showSettings(Object.assign({}, SETTINGS_DEFAULTS, settingsRecord && settingsRecord.data || {})); }
+      function showSettings(data) {
         enabledInput.checked = data.enabled === true;
         interfacesInput.value = Array.isArray(data.listen_interfaces) ? data.listen_interfaces.join(', ') : '';
         ['port', 'cache_entries', 'min_ttl', 'max_ttl', 'negative_max_ttl', 'local_ttl', 'stale_seconds'].forEach(function (name) {
@@ -1637,6 +1638,9 @@
             prefetch: prefetchInput.checked,
             follow_exits: followInput.checked
           });
+          // Written the way it is stored right away: the answer then changes
+          // nothing under a caret set meanwhile. The same goes for the servers.
+          showSettings(data);
         } catch (e) {
           notifyError(e);
           return;
@@ -1656,6 +1660,8 @@
             interface: upstreamInterfaceInput.value.trim(),
             through_exit: upstreamExitInput.checked
           }));
+          serversInput.value = data.servers.join('\n');
+          numberInputs.timeout_ms.value = String(data.timeout_ms);
         } catch (e) {
           notifyError(e);
           return;
@@ -1719,7 +1725,7 @@
         });
         if (current && !names.includes(current)) options.unshift(F.h('option', { text: T('value.fileMissing', { name: current }), attrs: { value: current } }));
         if (!options.length) options.push(F.h('option', { text: T('value.noFile'), attrs: { value: '' } }));
-        ruleFileSelect.replaceChildren.apply(ruleFileSelect, options);
+        redraw(ruleFileSelect, options);
         if (current) ruleFileSelect.value = current;
         syncListFields();
       }
@@ -2541,6 +2547,15 @@
           redraw(statsBody, [empty(T('empty.notRunning'))]);
           return;
         }
+        // Every group's servers, the default group first; a server that
+        // reports without groups has the default group only.
+        const groups = (Array.isArray(stats.groups) && stats.groups.length ? stats.groups : [{ key: RECORD_KEY, upstreams: stats.upstreams }])
+          .map(function (group) { return Object.assign({}, group, { upstreams: Array.isArray(group.upstreams) ? group.upstreams : [] }); });
+        // The connections close when nobody asks for a minute; the tile stays,
+        // or the page below it would move with every pause.
+        const encrypted = stats.connections || groups.some(function (group) {
+          return group.upstreams.some(function (server) { return encryptedServer(String(server.server || '')); });
+        });
         const parts = [F.h('div', { className: F.classes.grid }, [
           stat('total.forwarded', count(stats.forwarded)),
           stat('total.coalesced', count(stats.coalesced)),
@@ -2549,7 +2564,7 @@
         ].concat(
           stats.stale ? [stat('total.stale', count(stats.stale))] : [],
           stats.refreshes ? [stat('total.refreshes', count(stats.refreshes))] : [],
-          stats.connections ? [stat('total.connections', count(stats.connections))] : [],
+          encrypted ? [stat('total.connections', count(stats.connections))] : [],
           stats.exits ? [stat('total.exitAddresses', count(stats.exits.held))] : []
         ))];
         const exits = exitsRecord();
@@ -2557,15 +2572,12 @@
         if (exits.state === 'waiting') parts.push(empty(T('exits.waiting')));
         if (exits.state === 'unsupported') parts.push(note(T('exits.unsupported')));
         if (exitError) parts.push(note(T('exits.failed', { error: exitError }), true));
-        // Every group's servers, the default group first; a server that
-        // reports without groups has the default group only.
-        const groups = Array.isArray(stats.groups) && stats.groups.length ? stats.groups : [{ key: RECORD_KEY, upstreams: stats.upstreams }];
         groups.forEach(function (group) {
           if (groups.length > 1) {
             const title = groupName(group.key) + (group.interface ? ' · ' + group.interface : '');
             parts.push(F.h('h3', { className: 'dns-section-title dns-named', text: title }));
           }
-          parts.push(serverTable(Array.isArray(group.upstreams) ? group.upstreams : [], !!exitOfGroup(group.key)));
+          parts.push(serverTable(group.upstreams, !!exitOfGroup(group.key)));
         });
         redraw(statsBody, parts);
       }

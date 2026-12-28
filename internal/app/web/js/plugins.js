@@ -2153,7 +2153,8 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       if (node && atTipPoint(event)) return;
       var held = !!tipPoint;
       tipPoint = null;
-      if (el && (enters || held)) showTip(el, true);
+      // A selection drawn across a "?" with the button down opens nothing and scrolls nothing.
+      if (el && (enters || held) && !event.buttons) showTip(el, true);
       else if (tipFor && document.activeElement !== tipFor) hideTip();
     }
     if (!el || el !== tipFor) return;
@@ -2178,10 +2179,23 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
   document.addEventListener('focusout', function (event) {
     if (event.target === tipFor) hideTip();
   });
+  // The text field the button went down in: a selection drawn out of a field and let go over the field's
+  // own label clicks the label, which says nothing about where the person wants to be.
+  var pressedField = null;
+  document.addEventListener('pointerdown', function (event) {
+    pressedField = event.target && event.target.closest ? event.target.closest('textarea, input:not([type="checkbox"]):not([type="radio"])') : null;
+  }, true);
+  document.addEventListener('pointerup', function () {
+    setTimeout(function () { pressedField = null; }, 0);
+  }, true);
   // A click on a label's text goes to the first control in the label; when
   // that is a "?" placed before the field, focus the field instead.
   var labelClickFrom = null;
   document.addEventListener('click', function (event) {
+    if (pressedField && event.target !== pressedField && event.target.closest && event.target.closest('label') && event.target.contains(pressedField)) {
+      event.preventDefault();
+      return;
+    }
     var el = tipOf(event.target);
     var label = el && el.closest('label');
     if (label && labelClickFrom && labelClickFrom !== el && label.contains(labelClickFrom)) {
@@ -2192,7 +2206,10 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
         return !node.classList.contains('veer-tip') && !node.disabled;
       });
       if (!control) return;
+      // The focus shows the caret and so scrolls a long text to it: the person reads where it was.
+      var top = control.scrollTop;
       control.focus();
+      control.scrollTop = top;
       if (control.type === 'checkbox' || control.type === 'radio') control.click();
       return;
     }
@@ -4815,7 +4832,9 @@ div:has(> .veer-table) { max-width: 100%; overflow-x: auto; }
       if (typeof setTimeout === 'function') setTimeout(() => { if (iframe.dataset && iframe.dataset.ready === '') iframe.dataset.ready = '1'; }, 4000);
     } catch (e) {
       pluginFrameHolds.delete(iframe);
-      panel.dataset.loaded = '';
+      // The page shown before is still there and in use: only a page that never
+      // came is asked for again by the next refresh.
+      panel.dataset.loaded = again ? '1' : '';
       if (iframe.dataset) iframe.dataset.ready = '1';
       if (e.message !== 'unauthorized') {
         app.notify('error', app.t('plugins.openFailed', { message: e.message || String(e) }));

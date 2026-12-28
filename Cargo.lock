@@ -2772,7 +2772,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-ddns"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "serde_json",
  "veer-plugin",
@@ -2780,7 +2780,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-dns-core"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -2804,7 +2804,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-firewall"
-version = "1.2.10"
+version = "1.2.11"
 dependencies = [
  "serde_json",
  "veer-plugin",
@@ -2812,14 +2812,14 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-lan-core"
-version = "1.7.6"
+version = "1.7.7"
 dependencies = [
  "veer-plugin",
 ]
 
 [[package]]
 name = "veer-plugin-multiwan"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "serde_json",
  "veer-plugin",
@@ -2834,7 +2834,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-pppoe-client"
-version = "1.13.14"
+version = "1.13.15"
 dependencies = [
  "serde_json",
  "veer-plugin",
@@ -2842,7 +2842,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-qos"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "veer-plugin",
 ]
@@ -2856,7 +2856,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-upnp"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "mio",
  "serde_json",
@@ -2866,7 +2866,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-vpn-core"
-version = "0.24.5"
+version = "0.24.6"
 dependencies = [
  "miniz_oxide",
  "serde_json",
@@ -2875,14 +2875,14 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-vtolocal"
-version = "1.3.7"
+version = "1.3.8"
 dependencies = [
  "veer-plugin",
 ]
 
 [[package]]
 name = "veer-plugin-wan-core"
-version = "1.8.10"
+version = "1.8.11"
 dependencies = [
  "veer-plugin",
 ]

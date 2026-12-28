@@ -583,6 +583,8 @@
       let trafficView = null;
       let runtimeConnectionState = 'unknown';
       let pendingAction = '';
+      // The form takes no input before it shows the stored profile.
+      let firstLoad = true;
       let loadedProfileKey = '';
       let saveButton = null;
       let loadButton = null;
@@ -910,7 +912,7 @@
         const data = lastStateRecord && lastStateRecord.data ? lastStateRecord.data : null;
         const active = hasActiveSession(data);
         const redialing = runtimeConnectionState === 'redialing';
-        const pending = !!pendingAction;
+        const pending = !!pendingAction || firstLoad;
         const activeProfileKey = String(data && (data.profile_key || data.wan_id) || '').trim();
         const activeProfileReady = !active || !activeProfileKey || loadedProfileKey === activeProfileKey;
         const lockHint = active ? T('hint.connectedLock') : (redialing ? T('hint.redialingLock') : '');
@@ -1586,6 +1588,7 @@
           profileSelect.value = next;
         }
         profileKeyEdited = true;
+        const before = { value: shownProfileValue, key: profileKey.value, hidden: profileKey.hidden };
         shownProfileValue = next;
         syncActionButtons();
         if (next === NEW_PROFILE_VALUE) {
@@ -1600,7 +1603,24 @@
         }
         profileKey.value = next;
         profileKey.hidden = true;
-        loadProfile({ key: next, silent: false }).finally(F.requestResize);
+        // The list is off while the profile is read, which takes its focus:
+        // the arrow keys go on in it afterwards.
+        const inList = document.activeElement === profileSelect;
+        pendingAction = 'load';
+        syncActionButtons();
+        loadProfile({ key: next, silent: false }).then(function (read) {
+          if (read) return;
+          // The form still shows the profile from before, so the list does too:
+          // a save would store it under the name of the other one.
+          profileSelect.value = shownProfileValue = before.value;
+          profileKey.value = before.key;
+          profileKey.hidden = before.hidden;
+        }).finally(function () {
+          pendingAction = '';
+          syncActionButtons();
+          if (inList && document.hasFocus() && (!document.activeElement || document.activeElement === document.body)) profileSelect.focus({ preventScroll: true });
+          F.requestResize();
+        });
       });
       profileKey.addEventListener('input', function () {
         profileKeyEdited = true;
@@ -1785,7 +1805,11 @@
       if (F.headerActions) F.headerActions([saveButton, connectionButton]);
       syncPasswordPlaceholder();
       updateDependentFields();
-      loadState().then(loadInitialProfile).finally(F.requestResize);
+      loadState().then(loadInitialProfile).finally(function () {
+        firstLoad = false;
+        syncActionButtons();
+        F.requestResize();
+      });
       const stateRefreshTimer = window.setInterval(function () {
         if (document.visibilityState !== 'hidden') loadState({ silent: true });
       }, 5000);

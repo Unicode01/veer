@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "firewall",
   "name": "Firewall",
-  "version": "1.2.10",
+  "version": "1.2.11",
   "kind": "pipeline",
   "stability": "stable",
   "description": "XDP source filter for ports, ICMP and IP protocols, with address sets, a security baseline and optional connection tracking, ahead of the Veer dataplane. Applied rule sets need confirmation or roll back by themselves.",
@@ -682,7 +682,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "15eccbbbda7b5a50071426c0d91020518400d05096042d7c1c0e1ec52985458c",
+        "sha256": "57df89c9bea1daf997ac369618902d1330af767f15828633ce37a8bd1b2c136b",
         "page": "firewall",
         "page_title": "Firewall",
         "resources": [

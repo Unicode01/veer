@@ -1194,7 +1194,10 @@
         try {
           lastTestResult = await query('test_profile', { key: key });
           renderTestResult();
-          if (lastTestResult) reveal(testResultWrap);
+          // A person who went on editing keeps the place; a message tells them.
+          const editing = [profileEditorWrap, credsEditorWrap].some(function (wrap) { return wrap.contains(document.activeElement); });
+          if (lastTestResult && editing) notify(testSummary(lastTestResult), 6000, lastTestResult.ok ? 'success' : 'error');
+          else if (lastTestResult) reveal(testResultWrap);
         } catch (err) {
           notifyError(err);
         } finally {
@@ -1278,6 +1281,9 @@
         )));
       }
 
+      function testSummary(r) {
+        return (r.ok ? T('test.ok') : T('test.fail')) + ' · ' + (r.fqdn || r.key) + ' (' + (r.resolved_interface || '—') + ')';
+      }
       function renderTestResult() {
         testResultWrap.textContent = '';
         if (!lastTestResult) {
@@ -1287,8 +1293,7 @@
         testResultWrap.hidden = false;
         const r = lastTestResult;
         // The card's own Close puts the summary away; a warning line closes on its own.
-        const summary = (r.ok ? T('test.ok') : T('test.fail')) + ' · ' + (r.fqdn || r.key) + ' (' + (r.resolved_interface || '—') + ')';
-        const items = [note(summary, r.ok ? 'ok' : 'danger', 'ddns-note ' + (r.ok ? 'is-ok' : 'is-error'), false)];
+        const items = [note(testSummary(r), r.ok ? 'ok' : 'danger', 'ddns-note ' + (r.ok ? 'is-ok' : 'is-error'), false)];
         if (Array.isArray(r.warnings) && r.warnings.length) {
           items.push(note(r.warnings.join('; '), 'warn', 'ddns-note', true));
         }

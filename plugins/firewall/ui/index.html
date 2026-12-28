@@ -138,7 +138,7 @@
       setAddElements: '加入元素', setAddElementsHint: '逗号或换行分隔，立即生效，不需要应用。', setAddTimeout: '超时（秒）', setAdd: '立即加入', setFlush: '清空运行时元素', setDel: '移除',
       setNotApplied: '集合还没应用，应用后才能加入运行时元素。', setFlushConfirm: '清空集合 {{name}} 的全部运行时元素？', deleteSetConfirm: '删除集合 {{name}}？引用它的策略和黑名单需要一起改。',
       kind_static: '静态', kind_api: 'API', kind_policy: '策略写入', kind_unknown: '未知', usedBlocklist: '黑名单',
-      setRuntimeEmpty: '当前没有运行时元素。', invalidSourceAction: '来源规则动作无效（仅允许 allow 或 drop）：{{line}}',
+      setRuntimeEmpty: '当前没有运行时元素。', setRuntimeReading: '正在读取运行时元素…', invalidSourceAction: '来源规则动作无效（仅允许 allow 或 drop）：{{line}}',
       invalidSetKey: '集合名必须由小写字母、数字、- 和 _ 组成，且不超过 48 个字符。', setExists: '集合 {{name}} 已存在，请直接编辑原集合或换一个名称。',
       invalidNumber: '{{label}} 必须是 {{min}} 到 {{max}} 之间的整数。', emptyElements: '请先输入至少一个 IP 或网段。',
       tooManyBlocklists: '黑名单集合最多选择 4 个。', tooManyInterfaces: '挂载接口最多选择 16 个。',
@@ -203,7 +203,7 @@
       setAddElements: 'Add elements', setAddElementsHint: 'Comma or line separated; they take effect at once, no apply needed.', setAddTimeout: 'Timeout (s)', setAdd: 'Add now', setFlush: 'Clear runtime elements', setDel: 'Remove',
       setNotApplied: 'The set is not applied yet; apply it before adding runtime elements.', setFlushConfirm: 'Remove every runtime element of set {{name}}?', deleteSetConfirm: 'Delete set {{name}}? Policies and blocklists that name it must change too.',
       kind_static: 'static', kind_api: 'API', kind_policy: 'policy', kind_unknown: 'unknown', usedBlocklist: 'blocklist',
-      setRuntimeEmpty: 'No runtime elements yet.', invalidSourceAction: 'Invalid source rule action (must be allow or drop): {{line}}',
+      setRuntimeEmpty: 'No runtime elements yet.', setRuntimeReading: 'Reading the runtime elements…', invalidSourceAction: 'Invalid source rule action (must be allow or drop): {{line}}',
       invalidSetKey: 'Set name must use lowercase letters, digits, - and _ (1–48 chars).', setExists: 'Set {{name}} already exists; edit it or choose another name.',
       invalidNumber: '{{label}} must be an integer between {{min}} and {{max}}.', emptyElements: 'Enter at least one IP address or prefix.',
       tooManyBlocklists: 'At most 4 blocklist sets can be selected.', tooManyInterfaces: 'At most 16 interfaces can be selected.',
@@ -307,26 +307,53 @@
   }
   function unsavedNote() { return F.h('span', {className: C.muted + ' fw-unsaved', text: t('unsaved'), attrs: {hidden: 'hidden'}}); }
 
-  // Forms keep what was typed across renders (status ticks, other cards,
-  // reloads); saving, cancelling or opening another record drops the copy.
-  var forms = {};
-  function keptForm(slot, target, build) {
-    var kept = forms[slot];
-    if (kept && kept.dirty && kept.target === target) return kept.el;
-    var entry = {el: build(), target: target, dirty: false};
+  // Draws in place (F.patch): what is kept is not taken out of the page. An
+  // older host puts it back, and the caret with it.
+  function redraw(parent, nodes) {
+    if (F.patch) { F.patch(parent, nodes); return; }
+    var active = document.activeElement, start = null, end = null;
+    try { start = active.selectionStart; end = active.selectionEnd; } catch (e) { /* no text selection here */ }
+    parent.replaceChildren.apply(parent, nodes.filter(Boolean));
+    if (active && active !== document.activeElement && parent.contains(active)) {
+      active.focus({preventScroll: true});
+      try { if (start !== null) active.setSelectionRange(start, end); } catch (e) { /* not a text field */ }
+    }
+  }
+  function keyed(node, key) { node.patchKey = key; return node; }
+
+  // A form stays the same element across renders (status ticks, other cards,
+  // reloads) while it holds edits or what it shows (facts) is unchanged;
+  // cancelling, saving or opening another record drops it.
+  var forms = {}, formSeq = 0;
+  // The keys of a stored record may come back in another order.
+  function shapeOf(facts) {
+    return JSON.stringify([document.documentElement.lang, facts], function (key, value) {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+      return Object.keys(value).sort().map(function (name) { return [name, value[name]]; });
+    });
+  }
+  function keptForm(slot, target, build, facts) {
+    var kept = forms[slot], shape = shapeOf(facts);
+    if (kept && kept.target === target && (kept.dirty || kept.shape === shape)) return kept.el;
+    // A key of its own: a new form takes the place of an old one, never its fields.
+    var entry = {el: keyed(build(), slot + (++formSeq)), target: target, dirty: false, edits: 0, shape: shape};
     forms[slot] = entry;
     function mark(event) {
-      if (entry.dirty || (event.target.closest && event.target.closest('.veer-tip'))) return;
-      entry.dirty = true;
-      var note = entry.el.querySelector('.fw-unsaved');
-      if (note) note.hidden = false;
+      if (event.target.closest && event.target.closest('.veer-tip, .fw-runtime')) return;
+      entry.edits += 1;
+      if (!entry.dirty) setDirty(entry, true);
     }
     entry.el.addEventListener('input', mark);
     entry.el.addEventListener('change', mark);
     return entry.el;
   }
+  function setDirty(entry, dirty) {
+    entry.dirty = dirty;
+    var note = entry.el.querySelector('.fw-unsaved');
+    if (note) note.hidden = !dirty;
+  }
   function formDirty(slot) { return !!(forms[slot] && forms[slot].dirty); }
-  function dropForm(slot) { forms[slot] = null; if (slot === 'set') elementInputs = {}; }
+  function dropForm(slot) { forms[slot] = null; if (slot === 'set') addRows = {}; }
   // Opening another record asks before dropping unsaved edits in the open one.
   async function leaveForm(slot, next) {
     if (!formDirty(slot) || forms[slot].target === next) return true;
@@ -354,7 +381,9 @@
       if (!(await leaveForm('set', record))) return;
       dropForm('set');
       state.editingSet = record;
-      if (record.key && setApplied(record.key)) await loadRuntime(record.key); else render();
+      render();
+      // Opened at once; the running entries follow.
+      if (record.key && setApplied(record.key) && !reading[record.key]) loadRuntime(record.key);
     }
     revealCard('.fw-set-editor');
   }
@@ -384,7 +413,10 @@
   }
   function setNames() { return state.sets.filter(function (s) { return s.enabled !== false; }).map(function (s) { return s.key; }); }
 
+  // Counts the saves of the settings: a load that began before one does not bring back the old ones.
+  var settingsSaves = 0;
   async function load() {
+    var saves = settingsSaves;
     var results = await Promise.all([
       F.data.list('policies', {limit: 256}),
       F.data.list('settings', {limit: 1}),
@@ -397,7 +429,7 @@
     ]);
     state.policies = (results[0].records || []).sort(function (a, b) { return a.key < b.key ? -1 : 1; });
     var s = (results[1].records || [])[0];
-    state.settings = s ? s.data : {};
+    if (saves === settingsSaves) state.settings = s ? s.data : {};
     state.status = results[2].result || null;
     state.interfaces = results[3].result || [];
     state.check = results[4].result || null;
@@ -412,24 +444,10 @@
     var before = statusShape(state.status) + statusError;
     // A failed read keeps the last status and says so under it.
     try { state.status = (await F.action('status', {})).result || null; statusError = ''; } catch (e) { statusError = F.errorText(e); }
-    // Only the status and the policy counters change: the forms stay as they are.
-    if (cards.status && root.contains(cards.status) && cards.policies && root.contains(cards.policies)) {
-      if (statusShape(state.status) + statusError === before) {
-        tickStatus();
-        F.requestResize();
-        scheduleTick();
-        return;
-      }
-      var status = statusCard(), policies = policiesCard();
-      cards.status.replaceWith(status);
-      cards.policies.replaceWith(policies);
-      cards.status = status;
-      cards.policies = policies;
-      F.requestResize();
-      scheduleTick();
-    } else {
-      render();
-    }
+    if (statusShape(state.status) + statusError !== before || !root.querySelector('.fw-status-card')) { render(); return; }
+    tickStatus();
+    F.requestResize();
+    scheduleTick();
   }
 
   function scheduleTick() {
@@ -529,18 +547,18 @@
       children.push(badges);
       if (st.pending && st.pending.installing) {
         // Neither rule set is known to be in place: nothing to keep.
-        children.push(notice([
+        children.push(keyed(notice([
           F.h('strong', {text: t('undoTitle')}),
           F.h('p', {text: t('undoBody')}),
           F.h('div', {className: 'fw-row'}, [writeButton(t('rollback'), rollbackNow, true)])
-        ], 'danger', 'fw-banner fw-pending', false));
+        ], 'danger', 'fw-banner fw-pending', false), 'undo'));
       } else if (st.pending) {
         // A decision with a deadline: no close button, the change rolls back unless it is kept.
-        children.push(notice([
+        children.push(keyed(notice([
           F.h('strong', {text: t('pendingTitle')}),
           F.h('p', {className: 'fw-countdown', text: t('pendingBody', {seconds: st.pending.remaining_seconds})}),
           F.h('div', {className: 'fw-row'}, [writeButton(t('confirm'), confirmNow), writeButton(t('rollback'), rollbackNow, true)])
-        ], 'warn', 'fw-banner fw-pending', false));
+        ], 'warn', 'fw-banner fw-pending', false), 'pending'));
       } else if (st.rolled_back_at && (!st.confirmed_at || st.rolled_back_at > st.confirmed_at)) {
         var locale = document.documentElement.lang === 'en-US' ? 'en-US' : 'zh-CN';
         children.push(F.h('p', {className: C.muted, text: t('rolledBack', {time: new Date(st.rolled_back_at).toLocaleString(locale), reason: t('reason_' + (st.rollback_reason || 'manual'))})}));
@@ -561,7 +579,7 @@
       var stats = statsGrid(st);
       children.push(F.h('div', {className: 'fw-stats', attrs: stats ? {} : {hidden: ''}}, stats ? [stats] : []));
     }
-    return F.card(children);
+    return F.card(children, {className: 'fw-status-card'});
   }
 
   function statsGrid(st) {
@@ -575,37 +593,56 @@
     return stats.length ? F.h('div', {className: C.grid}, stats) : null;
   }
 
-  // What the status and policy cards are built from, apart from what ticks
-  // while a change waits for confirmation: the countdown and the counters.
+  // What the page is built from, apart from what ticks while a change waits
+  // for confirmation: the countdown, the counters and the log's own figures.
+  var TICKING = ['remaining_seconds', 'counters', 'global', 'evasive_drops', 'drop_log'];
   function statusShape(st) {
-    return JSON.stringify(st || null, function (key, value) {
-      return key === 'remaining_seconds' || key === 'counters' || key === 'global' || key === 'evasive_drops' ? undefined : value;
-    });
+    return JSON.stringify(st || null, function (key, value) { return TICKING.indexOf(key) >= 0 ? undefined : value; });
   }
 
   // Rewrite the ticking parts in place: the Confirm and Roll back buttons
   // (and a click on them) stay where they are.
   function tickStatus() {
     var st = state.status;
-    var countdown = cards.status.querySelector('.fw-countdown');
-    if (countdown && st && st.pending) countdown.textContent = t('pendingBody', {seconds: st.pending.remaining_seconds});
-    var holder = cards.status.querySelector('.fw-stats');
+    function setText(node, text) { if (node && node.textContent !== text) node.textContent = text; }
+    if (st && st.pending) setText(root.querySelector('.fw-countdown'), t('pendingBody', {seconds: st.pending.remaining_seconds}));
+    var holder = root.querySelector('.fw-stats');
     if (holder && st) {
       var stats = statsGrid(st);
-      // In place (F.patch): a figure selected in the grid stays selected.
-      if (F.patch) F.patch(holder, stats ? [stats] : []);
-      else holder.replaceChildren.apply(holder, stats ? [stats] : []);
+      // In place: a figure selected in the grid stays selected.
+      redraw(holder, stats ? [stats] : []);
       holder.hidden = !stats;
     }
-    cards.policies.querySelectorAll('.fw-counter[data-fw-key]').forEach(function (el) {
-      el.textContent = countersFor(el.getAttribute('data-fw-key'));
-    });
+    root.querySelectorAll('.fw-counter[data-fw-key]').forEach(function (el) { setText(el, countersFor(el.getAttribute('data-fw-key'))); });
+    setText(root.querySelector('.fw-log-stats'), logStats());
   }
 
   function settingsCard() {
-    var card = keptForm('settings', 'settings', buildSettingsCard);
+    var card = keptForm('settings', 'settings', buildSettingsCard, settingsFacts());
     card.querySelectorAll('[data-fw-write]').forEach(syncWriteButton);
     return card;
+  }
+
+  // What the settings form shows besides what is typed in it.
+  function settingsFacts() {
+    var st = state.status || {};
+    return [state.settings || {}, state.interfaces.map(function (l) { return [l.name, l.kind, l.master, l.l3]; }), setNames(), trackingAvailable(),
+      !!(st.core && st.core.prefers_xdp && !st.core.pinned_to_tc)];
+  }
+  function trackingAvailable() {
+    var st = state.status;
+    return !st || !st.connection_tracking || !!st.connection_tracking.available;
+  }
+
+  // What the form offers only because the settings have it: interfaces and
+  // sets that are missing, tracking the kernel does not support.
+  function storedOnly(settings) {
+    var here = state.interfaces.map(function (l) { return l.name; }), sets = setNames();
+    return JSON.stringify([
+      (settings.interfaces || []).filter(function (n) { return here.indexOf(n) < 0; }).sort(),
+      (settings.blocklists || []).filter(function (n) { return sets.indexOf(n) < 0; }).sort(),
+      !trackingAvailable() && settings.connection_tracking === true
+    ]);
   }
 
   function buildSettingsCard() {
@@ -630,7 +667,7 @@
     var trusted = textarea((current.trusted_sources || []).join('\n'));
     var timeout = input(current.confirm_timeout_seconds || 120, {type: 'number', min: 30, max: 600});
     var logRate = input(current.log_per_second === undefined ? 10 : current.log_per_second, {type: 'number', min: 0, max: 1000});
-    var available = !state.status || !state.status.connection_tracking || state.status.connection_tracking.available;
+    var available = trackingAvailable();
     var tracking = checkbox(current.connection_tracking === true);
     tracking.disabled = !available && current.connection_tracking !== true;
     var blocked = {};
@@ -669,8 +706,22 @@
           blocklists: selectedBlocks,
           baseline: {bogon_sources: bogon.value, urpf: urpf.value, invalid_tcp_flags: badFlags.checked, drop_fragments: dropFrags.checked}
         };
+        var entry = forms.settings, edits = entry.edits;
         await F.data.upsert('settings', 'default', data);
-        dropForm('settings');
+        settingsSaves += 1;
+        // The form shows what is stored now, unless something else it shows
+        // (interfaces, sets, the language) changed since it was built, or it
+        // has choices that were only there because the old settings had them.
+        var current = entry.shape === shapeOf(settingsFacts()) && storedOnly(state.settings) === storedOnly(data);
+        state.settings = data;
+        if (current) entry.shape = shapeOf(settingsFacts());
+        // What was typed while it was being saved stays, still unsaved.
+        if (entry.edits === edits) {
+          setDirty(entry, false);
+          [[trusted, data.trusted_sources.join('\n')], [timeout, String(confirmSec)], [logRate, String(rate)]].forEach(function (pair) {
+            if (pair[0].value !== pair[1]) pair[0].value = pair[1];
+          });
+        }
         F.notify(t('saved'), 4000, 'success');
         await load();
       } catch (e) { F.notifyError(e); }
@@ -752,7 +803,7 @@
   }
 
   function editorCard() {
-    var card = keptForm('policy', state.editing, buildEditorCard);
+    var card = keptForm('policy', state.editing, buildEditorCard, setNames());
     card.querySelectorAll('[data-fw-write]').forEach(syncWriteButton);
     return card;
   }
@@ -890,16 +941,16 @@
   }
   // roles[i] marks a column as 'status' or 'actions' for the stacked phone layout,
   // or 'wrap' ('fwrap' for a narrower one) for free text that wraps in its cell.
-  function nodeTable(headers, rows, roles) {
-    roles = roles || [];
+  // keys[i] names a row, so it is found again when the rows around it change.
+  function nodeTable(headers, rows, roles, keys) {
     return F.h('div', {className: 'fw-table'}, F.h('table', {className: C.table}, [
       F.h('thead', null, F.h('tr', null, headers.map(function (h, i) {
         var th = cell('th', h);
         if (roles[i] === 'actions') th.className = 'veer-cell-actions';
         return th;
       }))),
-      F.h('tbody', null, rows.map(function (row) {
-        return F.h('tr', null, row.map(function (c, i) {
+      F.h('tbody', null, rows.map(function (row, index) {
+        return keyed(F.h('tr', null, row.map(function (c, i) {
           var td = cell('td', c);
           if (headers[i]) td.setAttribute('data-label', headers[i]);
           if (roles[i] === 'status') td.className = 'veer-cell-status';
@@ -907,7 +958,7 @@
           if (roles[i] === 'wrap') td.className = C.cellWrap || 'veer-cell-wrap';
           if (roles[i] === 'fwrap') td.className = 'fw-cell-wrap';
           return td;
-        }));
+        })), keys[index]);
       }))
     ]));
   }
@@ -916,7 +967,7 @@
     var rows = state.policies.map(policyRow);
     var body = rows.length
       ? nodeTable([t('colName'), t('colMatch'), t('colDefault'), t('colSources'), t('colLimit'), t('colCounters'), t('colEnabled'), t('colActions')], rows,
-        ['wrap', null, 'fwrap', null, 'fwrap', 'fwrap', 'status', 'actions'])
+        ['wrap', null, 'fwrap', null, 'fwrap', 'fwrap', 'status', 'actions'], state.policies.map(function (p) { return p.key; }))
       : F.h('p', {className: C.muted + ' fw-empty', text: t('none')});
     return F.card([
       F.h('div', {className: C.toolbar}, [
@@ -945,7 +996,10 @@
     return !!(state.status && (state.status.sets || []).some(function (s) { return s.key === name; }));
   }
 
+  // The sets whose running entries are being read.
+  var reading = {};
   async function loadRuntime(name, append) {
+    reading[name] = true;
     try {
       var prev = append && state.setRuntime[name] ? state.setRuntime[name] : null;
       var payload = {set: name, limit: 256};
@@ -958,6 +1012,7 @@
     } catch (e) {
       state.setRuntime[name] = {items: [], done: true, error: F.errorText(e)};
     }
+    delete reading[name];
     render();
   }
 
@@ -982,7 +1037,8 @@
       ];
     });
     var body = rows.length
-      ? nodeTable([t('colName'), t('colElements'), t('colUsedBy'), t('colActions')], rows, [null, null, 'wrap', 'actions'])
+      ? nodeTable([t('colName'), t('colElements'), t('colUsedBy'), t('colActions')], rows, [null, null, 'wrap', 'actions'],
+        state.sets.map(function (s) { return s.key; }))
       : F.h('p', {className: C.muted + ' fw-empty', text: t('setsNone')});
     return F.card([
       F.h('div', {className: C.toolbar}, [
@@ -995,12 +1051,15 @@
 
   function setEditorCard() {
     var record = state.editingSet;
-    var form = keptForm('set', record, buildSetForm);
-    form.querySelectorAll('[data-fw-write]').forEach(syncWriteButton);
-    var parts = [F.h('h3', {className: C.title + ' fw-wrap', text: record.key ? t('edit') + ' ' + record.key : t('newSet')}), form];
-    if (record.key) parts.push(runtimeBlock(record.key));
-    var card = F.card(parts);
-    card.classList.add('fw-set-editor');
+    var card = keptForm('set', record, function () {
+      return F.card([
+        F.h('h3', {className: C.title + ' fw-wrap', text: record.key ? t('edit') + ' ' + record.key : t('newSet')}),
+        buildSetForm(),
+        record.key ? F.h('div', {className: 'fw-limit fw-runtime'}) : null
+      ], {className: 'fw-set-editor'});
+    });
+    if (record.key) redraw(card.querySelector('.fw-runtime'), runtimeParts(record.key));
+    card.querySelectorAll('[data-fw-write]').forEach(syncWriteButton);
     return card;
   }
 
@@ -1070,15 +1129,14 @@
     return w.message;
   }
 
-  // What is typed for a set's running entries stays while the page is drawn again.
-  var elementInputs = {};
-  function runtimeBlock(name) {
+  function runtimeParts(name) {
     var parts = [titleRow('strong', t('setRuntime'), t('setRuntimeHint'))];
-    if (!setApplied(name)) {
-      parts.push(F.h('p', {className: C.muted, text: t('setNotApplied')}));
-      return F.h('div', {className: 'fw-limit'}, parts);
-    }
-    var runtime = state.setRuntime[name] || {items: []};
+    // One of that name that was applied before is not this one.
+    if (!setApplied(name)) delete state.setRuntime[name];
+    if (!setApplied(name)) return parts.concat(F.h('p', {className: C.muted, text: t('setNotApplied')}));
+    // Applied while its editor was open: nothing has read the entries yet.
+    if (!state.setRuntime[name] && !reading[name]) loadRuntime(name);
+    var known = state.setRuntime[name], runtime = known || {items: [], done: true};
     var items = (runtime.items || []).filter(function (i) { return i.kind !== 'static'; });
     if (runtime.error) parts.push(F.h('p', {className: 'fw-error', text: runtime.error}));
     parts.push(items.length
@@ -1092,15 +1150,23 @@
             await loadRuntime(name);
           }, true)
         ];
-      }), [null, null, null, 'actions'])
-      : F.h('p', {className: C.muted + ' fw-empty', text: t('setRuntimeEmpty')}));
+      }), [null, null, null, 'actions'], items.map(function (i) { return i.cidr; }))
+      : F.h('p', {className: C.muted + ' fw-empty', text: known ? t('setRuntimeEmpty') : t('setRuntimeReading')}));
     if (!runtime.done && runtime.cursor) {
       parts.push(F.button(t('more'), function () { return loadRuntime(name, true); }, true));
     }
-    var typed = elementInputs[name] = elementInputs[name] || {elements: textarea(''), timeout: input(0, {type: 'number', min: 0, max: 2592000})};
-    var addElements = typed.elements, addTimeout = typed.timeout;
-    parts.push(F.h('div', {className: 'fw-grid'}, [field(t('setAddElements'), addElements, t('setAddElementsHint')), field(t('setAddTimeout'), addTimeout, t('keepHint'))]));
-    parts.push(F.h('div', {className: C.toolbar}, [
+    return parts.concat(addRow(name));
+  }
+
+  // The fields that add running entries stay the same elements while the
+  // editor is open: only the list above them is drawn again.
+  var addRows = {};
+  function addRow(name) {
+    var lang = document.documentElement.lang, kept = addRows[name];
+    if (kept && kept.lang === lang) return kept.nodes;
+    var addElements = kept ? kept.elements : textarea(''), addTimeout = kept ? kept.timeout : input(0, {type: 'number', min: 0, max: 2592000});
+    var fields = F.h('div', {className: 'fw-grid'}, [field(t('setAddElements'), addElements, t('setAddElementsHint')), field(t('setAddTimeout'), addTimeout, t('keepHint'))]);
+    var buttons = F.h('div', {className: C.toolbar}, [
       writeButton(t('setFlush'), async function () {
         if (!(await F.confirm({title: t('setFlush'), message: t('setFlushConfirm', {name: name}), confirmText: t('setFlush'), cancelText: t('cancel'), danger: true}))) return;
         if (readOnly()) return;
@@ -1109,16 +1175,19 @@
       }, true),
       writeButton(t('setAdd'), async function () {
         try {
-          var elems = list(addElements.value);
+          var sent = addElements.value, elems = list(sent);
           if (!elems.length) throw new Error(t('emptyElements'));
           var sec = parseStrictInt(addTimeout.value, 0, 2592000, t('setAddTimeout'), 0);
           await F.action('set_add', {set: name, elements: elems, timeout_seconds: sec});
-          delete elementInputs[name];
+          // What was typed meanwhile stays for the next one.
+          if (addElements.value === sent) { addElements.value = ''; addTimeout.value = 0; }
           await loadRuntime(name);
         } catch (e) { F.notifyError(e); }
       }, true)
-    ]));
-    return F.h('div', {className: 'fw-limit'}, parts);
+    ]);
+    // Keys of their own: the fields moved into the new rows are not drawn into the old ones.
+    addRows[name] = {lang: lang, elements: addElements, timeout: addTimeout, nodes: [keyed(fields, 'add' + (++formSeq)), keyed(buttons, 'add-buttons' + formSeq)]};
+    return addRows[name].nodes;
   }
 
   async function unban(payload, question) {
@@ -1148,7 +1217,7 @@
           b.remaining_seconds === null ? t('remainingUnknown') : t('remaining', {seconds: b.remaining_seconds}),
           writeButton(t('unban'), function () { unban({key: b.key}); }, true)
         ];
-      }), [null, 'wrap', null, 'actions'])
+      }), [null, 'wrap', null, 'actions'], items.map(function (b) { return b.key; }))
       : F.h('p', {className: C.muted + ' fw-empty', text: t('bansNone')});
     var parts = [head, body];
     if (bans && !bans.done && bans.cursor) parts.push(F.button(t('more'), moreBans, true));
@@ -1166,10 +1235,15 @@
     return (e.protocol ? e.protocol + ' ' : '') + endpoint(e.destination, e.port);
   }
 
+  function logStats() {
+    var log = state.status && state.status.drop_log;
+    return log ? t('logStats', {logged: log.logged, lost: log.lost}) : '';
+  }
+
   function logCard() {
     var st = state.status;
     var parts = [F.h('div', {className: C.toolbar}, [titleRow('h3', t('dropLog'), t('dropLogHint'), C.title)])];
-    if (st && st.drop_log) parts.push(F.h('p', {className: C.muted, text: t('logStats', {logged: st.drop_log.logged, lost: st.drop_log.lost})}));
+    if (st && st.drop_log) parts.push(F.h('p', {className: C.muted + ' fw-log-stats', text: logStats()}));
     var events = state.events || [];
     parts.push(events.length
       ? nodeTable([t('colTime'), t('colReason'), t('colIface'), t('colFrom'), t('colTo'), t('colPolicy')], events.map(function (e) {
@@ -1181,30 +1255,24 @@
           F.h('span', {className: 'fw-mono', text: eventTarget(e)}),
           e.set ? '@' + e.set : (e.policy_name || e.policy || '—')
         ];
-      }), [null, null, null, null, null, 'wrap'])
+      }), [null, null, null, null, null, 'wrap'], events.map(function (e) { return [e.at_ms, e.source, e.source_port, e.destination, e.port].join(' '); }))
       : F.h('p', {className: C.muted + ' fw-empty', text: t('logEmpty')}));
     return F.card(parts);
   }
 
-  var cards = {status: null, policies: null};
+  // The cards stand in one stack that stays on the page and changes in place;
+  // a kept form is an element of it that no render moves.
+  var stack = F.stack([]);
   var statusError = '';
   function render() {
-    // A kept form is moved, not rebuilt: put the caret back where it was.
-    var active = document.activeElement, start = null, end = null;
-    try { start = active.selectionStart; end = active.selectionEnd; } catch (e) { /* no text selection here */ }
-    root.textContent = '';
-    cards.status = statusCard();
-    cards.policies = policiesCard();
-    var parts = [cards.status];
-    if (state.editing) parts.push(editorCard());
-    parts.push(cards.policies);
-    if (state.editingSet) parts.push(setEditorCard());
-    parts.push(setsCard(), bansCard(), logCard(), settingsCard());
-    root.appendChild(F.stack(parts));
-    if (active && active !== document.body && root.contains(active)) {
-      active.focus({preventScroll: true});
-      try { if (start !== null) active.setSelectionRange(start, end); } catch (e) { /* not a text field */ }
-    }
+    if (stack.parentNode !== root) root.replaceChildren(stack);
+    redraw(stack, [
+      keyed(statusCard(), 'status'),
+      state.editing ? editorCard() : null,
+      keyed(policiesCard(), 'policies'),
+      state.editingSet ? setEditorCard() : null,
+      keyed(setsCard(), 'sets'), keyed(bansCard(), 'bans'), keyed(logCard(), 'log'), settingsCard()
+    ]);
     F.requestResize();
     scheduleTick();
   }

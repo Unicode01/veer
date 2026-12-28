@@ -13,6 +13,7 @@
     .mwan-check label { display: inline-flex; align-items: center; gap: 8px; color: var(--veer-text); font-size: var(--veer-fs-md); cursor: pointer; }
     .mwan-editor { display: grid; gap: 14px; padding: 14px; border: 1px solid var(--veer-border); border-radius: var(--veer-radius); margin-top: 12px; }
     .mwan-editor[hidden] { display: none; }
+    .mwan-editor[inert] > .mwan-form-grid { opacity: .6; }
     .mwan-head-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
     .mwan-row-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
     .mwan-sub { color: var(--veer-muted); font-size: var(--veer-fs-xs); display: block; margin-top: 2px; overflow-wrap: anywhere; }
@@ -770,12 +771,12 @@
       // child (a phone row is a label/value grid). roles mark the 'status' and 'actions'
       // cells, and the 'wrap' cells whose long names, prefixes and errors wrap instead
       // of widening the table.
-      function table(headers, rows, roles) {
-        roles = roles || [];
+      // keys[n] names row n, so a redraw finds it again wherever it went.
+      function table(headers, rows, roles, keys) {
         return h('div', null, [h('table', { className: F.classes.table || 'veer-table' }, [
           h('thead', null, [h('tr', null, headers.map(function (head, index) { return h('th', { className: roles[index] === 'actions' ? F.classes.cellActions : '' }, [head]); }))]),
-          h('tbody', null, rows.map(function (row) {
-            return h('tr', null, row.map(function (value, index) {
+          h('tbody', null, rows.map(function (row, line) {
+            const tr = h('tr', null, row.map(function (value, index) {
               const content = Array.isArray(value) ? h('div', null, value)
                 : (value instanceof Node ? value : (value == null || value === '' ? '-' : String(value)));
               const cell = h('td', null, [content]);
@@ -785,6 +786,8 @@
               if (roles[index] === 'wrap') cell.className = 'mwan-cell-wrap';
               return cell;
             }));
+            tr.patchKey = keys[line];
+            return tr;
           }))
         ])]);
       }
@@ -802,9 +805,7 @@
       let statusInFlight = false;
       let statusFailures = 0;
       let statusSkips = 0;
-      let wansShape = '';
       let rulesShape = '';
-      const wanLive = new Map();
       let editingWanKey = null;
       let editingRuleKey = null;
       // Unsaved edits in the WAN editor, the rule editor and the settings form.
@@ -1067,7 +1068,7 @@
       }
 
       async function openWanEditor(rec) {
-        if (readOnly()) return;
+        if (readOnly() || wanEditor.inert) return;
         if (rec && !wanEditor.hidden && editingWanKey === rec.key) {
           reveal(wanEditor, wName);
           return;
@@ -1111,13 +1112,14 @@
 
       function closeWanEditor() {
         wanEditor.hidden = true;
+        wanEditor.inert = false;
         editingWanKey = null;
         setDirty('wan', false);
         F.requestResize();
       }
 
       async function openRuleEditor(rec) {
-        if (readOnly()) return;
+        if (readOnly() || ruleEditor.inert) return;
         if (rec && !ruleEditor.hidden && editingRuleKey === rec.key) {
           reveal(ruleEditor, rName);
           return;
@@ -1151,6 +1153,7 @@
 
       function closeRuleEditor() {
         ruleEditor.hidden = true;
+        ruleEditor.inert = false;
         editingRuleKey = null;
         setDirty('rule', false);
         F.requestResize();
@@ -1172,9 +1175,11 @@
         fFall.value = String(d.probe_fall || 3);
       }
 
-      async function withBusy(fn) {
+      // An editor takes no input while it is saved: its record is on the way.
+      async function withBusy(fn, editor) {
         if (busy) return;
         busy = true;
+        if (editor) editor.inert = true;
         syncButtons();
         try {
           await fn();
@@ -1182,6 +1187,7 @@
           notifyError(err);
         } finally {
           busy = false;
+          if (editor) editor.inert = false;
           syncButtons();
         }
       }
@@ -1205,6 +1211,8 @@
         }
       }
 
+      // Counts the saves of the settings: an older answer does not fill the form.
+      let settingsSaves = 0;
       async function saveSettings() {
         await withBusy(async function () {
           const payload = buildSettingsPayload({
@@ -1221,9 +1229,19 @@
             probe_rise: fRise.value,
             probe_fall: fFall.value
           }, T);
-          await checkRecord('settings', SETTINGS_KEY, payload);
-          await F.data.upsert('settings', SETTINGS_KEY, payload, { enabled: true });
+          // From here on the form shows the values as they are stored, and
+          // what is typed into it is not part of this save.
+          const edited = settingsDirty;
+          fillSettingsForm(payload);
           setDirty('settings', false);
+          try {
+            await checkRecord('settings', SETTINGS_KEY, payload);
+            settingsSaves += 1;
+            await F.data.upsert('settings', SETTINGS_KEY, payload, { enabled: true });
+          } catch (err) {
+            if (edited) setDirty('settings', true);
+            throw err;
+          }
           notify(T('toast.saved'));
           await loadAll();
         });
@@ -1256,7 +1274,7 @@
           closeWanEditor();
           notify(T('toast.saved'));
           await loadAll();
-        });
+        }, wanEditor);
       }
 
       async function deleteWan(key) {
@@ -1292,7 +1310,7 @@
           closeRuleEditor();
           notify(T('toast.saved'));
           await loadAll();
-        });
+        }, ruleEditor);
       }
 
       async function deleteRule(key) {
@@ -1419,22 +1437,11 @@
           const d = rec.data || {};
           return { key: rec.key, name: d.name || rec.key, interface: d.interface, wan_id: d.wan_id, tier: d.tier || 1, weight: d.weight || 1, probe_mode: d.probe_mode, probe_targets: d.probe_targets, unused: true };
         }));
-        // A poll keeps the rows (and their buttons, focus and a click in
-        // progress) and only rewrites share, health and traffic; a changed
-        // line-up, setting, override or language rebuilds the table.
-        const shape = JSON.stringify([F.locale || '', readOnly(), rows.map(wanShape)]);
-        if (shape === wansShape) {
-          rows.forEach(function (w) { const live = wanLive.get(w.key); if (live) fillWanLive(live, w); });
-          return;
-        }
-        wansShape = shape;
-        wanLive.clear();
-        wansBody.textContent = '';
         if (!rows.length) {
-          wansBody.appendChild(h('p', { className: 'veer-empty' }, [T('wans.empty')]));
+          redraw(wansBody, [h('p', { className: 'veer-empty' }, [T('wans.empty')])]);
           return;
         }
-        wansBody.appendChild(table(
+        redraw(wansBody, [table(
           [T('col.wan'), T('col.tierWeight'), T('col.share'), T('col.probe'), T('col.health'), T('col.traffic'), T('col.actions')],
           rows.map(function (w) {
             const health = w.health || {};
@@ -1445,9 +1452,7 @@
                 (w.ipv6_prefix ? ' (' + w.ipv6_prefix + ')' : '')
               : '';
             const ov = health.override_mode || 'auto';
-            const live = { share: h('span'), health: h('div'), traffic: h('div', { className: 'mwan-traffic' }) };
-            wanLive.set(w.key, live);
-            fillWanLive(live, w);
+            const live = wanLive(w);
             const acts = (w.unused ? [] : [
               rowBtn('action.probe', function () { runProbe(w.key); }, true),
               ov === 'down'
@@ -1468,26 +1473,19 @@
                 h('span', { className: 'mwan-sub' }, [(w.interface || w.wan_id || '-') + (w.unused ? '' : ' · egress #' + w.egress_id + ipv6Sub)])
               ],
               'T' + w.tier + ' / W' + w.weight,
-              live.share,
+              h('span', null, [live.share]),
               [
                 h('span', null, [String(w.probe_mode || 'ping').toUpperCase()]),
                 h('span', { className: 'mwan-sub' }, [(w.probe_targets || []).join(', ') || '-'])
               ],
               live.health,
-              live.traffic,
+              h('div', { className: 'mwan-traffic' }, live.traffic),
               h('div', { className: 'mwan-row-actions' }, acts)
             ];
           }),
-          ['wrap', null, null, 'wrap', 'wrap', null, 'actions']
-        ));
-      }
-
-      // What a WAN row is built from, apart from the live cells.
-      function wanShape(w) {
-        const health = w.health || {};
-        const target = w.egress_target || {};
-        return [w.unused, w.key, w.name, w.interface, w.wan_id, w.egress_id, w.ipv6_mode, w.ipv6_prefix, target.ipv6 && target.ipv6.status,
-          w.tier, w.weight, w.probe_mode, w.probe_targets, health.override_mode || 'auto', wanRecords.some(function (r) { return r.key === w.key; })];
+          ['wrap', null, null, 'wrap', 'wrap', null, 'actions'],
+          rows.map(function (w) { return w.key; })
+        )]);
       }
 
       // The smoothed RTT is a float: one decimal below 100 ms, whole above.
@@ -1514,14 +1512,16 @@
         return text === prefix + code ? String(code) : text;
       }
 
-      function fillWanLive(live, w) {
+      // What the status says about a WAN: its share, health and traffic cells.
+      function wanLive(w) {
         if (w.unused) {
-          redraw(live.share, [document.createTextNode('-')]);
-          redraw(live.health, statusRead
-            ? [pill(T('state.unused'), 'error'), h('span', { className: 'mwan-sub' }, [T('state.unusedHint')])]
-            : [pill(T('state.unread'), 'off')]);
-          redraw(live.traffic, [document.createTextNode('-')]);
-          return;
+          return {
+            share: '-',
+            health: statusRead
+              ? [pill(T('state.unused'), 'error'), h('span', { className: 'mwan-sub' }, [T('state.unusedHint')])]
+              : [pill(T('state.unread'), 'off')],
+            traffic: ['-']
+          };
         }
         const health = w.health || {};
         const target = w.egress_target || {};
@@ -1531,20 +1531,22 @@
         const tone = w.role === 'active' ? 'ok' : w.role === 'standby' ? 'warn' : w.role === 'down' ? 'error' : 'off';
         const rtt = health.ewma_rtt_ms != null ? rttText(health.ewma_rtt_ms) : (health.last_rtt_ms != null ? rttText(health.last_rtt_ms) : '-');
         const ov = health.override_mode || 'auto';
-        redraw(live.share, [document.createTextNode(String(w.share_percent || 0) + '%')]);
-        redraw(live.health, [
-          // Drained by hand is no fault of the line.
-          ov === 'down' && w.role !== 'disabled' ? pill(T('state.drained'), 'off') : pill(ov === 'up' ? T('state.forced', { state: badge }) : badge, tone),
-          h('span', { className: 'mwan-sub' }, ['RTT: ' + rtt + (health.last_error ? ' · ' + health.last_error : '')]),
-          latencyLine(w.tcp_latency)
-        ].filter(Boolean));
         // The host counts per line only while its traffic counters are on;
         // without them a busy line has zeros too.
         const up = Number(target.bytes_in) || 0;
         const down = Number(target.bytes_out) || 0;
-        redraw(live.traffic, up || down
-          ? [h('span', null, ['↑ ' + formatBytes(up)]), h('span', null, ['↓ ' + formatBytes(down)])]
-          : [document.createTextNode('- '), F.tip ? F.tip(T('traffic.none')) : h('span', { className: 'veer-tip', text: '?', title: T('traffic.none') })]);
+        return {
+          share: String(w.share_percent || 0) + '%',
+          health: [
+            // Drained by hand is no fault of the line.
+            ov === 'down' && w.role !== 'disabled' ? pill(T('state.drained'), 'off') : pill(ov === 'up' ? T('state.forced', { state: badge }) : badge, tone),
+            h('span', { className: 'mwan-sub' }, ['RTT: ' + rtt + (health.last_error ? ' · ' + health.last_error : '')]),
+            latencyLine(w.tcp_latency)
+          ].filter(Boolean),
+          traffic: up || down
+            ? [h('span', null, ['↑ ' + formatBytes(up)]), h('span', null, ['↓ ' + formatBytes(down)])]
+            : ['- ', F.tip ? F.tip(T('traffic.none')) : h('span', { className: 'veer-tip', text: '?', title: T('traffic.none') })]
+        };
       }
 
       function renderRules() {
@@ -1552,15 +1554,14 @@
         const shape = JSON.stringify([F.locale || '', readOnly(), ruleRecords]);
         if (shape === rulesShape) return;
         rulesShape = shape;
-        rulesBody.textContent = '';
         if (!ruleRecords.length) {
-          rulesBody.appendChild(h('p', { className: 'veer-empty' }, [T('rules.empty')]));
+          redraw(rulesBody, [h('p', { className: 'veer-empty' }, [T('rules.empty')])]);
           return;
         }
         const sorted = ruleRecords.slice().sort(function (a, b) {
           return Number((a.data && a.data.priority) || 100) - Number((b.data && b.data.priority) || 100);
         });
-        rulesBody.appendChild(table(
+        redraw(rulesBody, [table(
           [T('col.rule'), T('col.match'), T('col.target'), T('col.state'), T('col.actions')],
           sorted.map(function (rec) {
             const d = rec.data || {};
@@ -1584,8 +1585,9 @@
               ])
             ];
           }),
-          ['wrap', 'wrap', 'wrap', 'status', 'actions']
-        ));
+          ['wrap', 'wrap', 'wrap', 'status', 'actions'],
+          sorted.map(function (rec) { return rec.key; })
+        )]);
       }
 
       function renderEvents() {
@@ -1604,7 +1606,8 @@
               String(ev.detail || '-')
             ];
           }),
-          [null, null, 'wrap', 'wrap']
+          [null, null, 'wrap', 'wrap'],
+          evs.map(function (ev) { return [ev.at, ev.kind, ev.wan].join(' '); })
         )]);
       }
 
@@ -1658,6 +1661,7 @@
       }
 
       async function loadAll() {
+        const saves = settingsSaves;
         try {
           const [settingsRes, wansRes, rulesRes, statusRes] = await Promise.all([
             F.data.list('settings', { limit: 1 }),
@@ -1671,7 +1675,7 @@
           // Unsaved settings stay in the form across refreshes and other saves;
           // what was typed over the defaults before the first read does not.
           if (!recordsRead) setDirty('settings', false);
-          if (!settingsDirty) fillSettingsForm(rec ? rec.data : {});
+          if (!settingsDirty && saves === settingsSaves) fillSettingsForm(rec ? rec.data : {});
           wanRecords = (wansRes && wansRes.records) || [];
           ruleRecords = (rulesRes && rulesRes.records) || [];
           recordsRead = true;
@@ -1732,11 +1736,8 @@
         F.headerActions([refreshBtn, saveSettingsBtn]);
       }
 
-      F.onReadOnlyChange(function () { wansShape = ''; rulesShape = ''; syncButtons(); renderAll(); });
+      F.onReadOnlyChange(function () { renderAll(); });
       F.onLocaleChange(function () {
-        wansShape = '';
-        rulesShape = '';
-        roShape = '';
         textBindings.forEach(function (b) { b.el.textContent = T(b.key, b.params); });
         attrBindings.forEach(function (b) { b.el.setAttribute(b.attr, T(b.key)); });
         syncTitles();

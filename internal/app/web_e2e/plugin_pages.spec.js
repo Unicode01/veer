@@ -1496,7 +1496,7 @@ test('DDNS page keeps many long profiles readable and guards unsaved edits when 
   await expect(result).toBeHidden();
 
   // Delete names its button; cancelling writes nothing.
-  await rows.first().getByRole('button', { name: text('删除', 'Delete'), exact: true }).click();
+  await clickFar(rows.first().getByRole('button', { name: text('删除', 'Delete'), exact: true }));
   await expect(page.locator('#confirmSubmitBtn')).toHaveText(text('删除', 'Delete'));
   await page.locator('#confirmCancelBtn').click();
   expect(writes).toEqual([]);
@@ -3485,7 +3485,7 @@ test('DNS page keeps long names, servers, rule sets and answers readable and gua
 });
 
 // Status polls rewrite what ticks in place: the row a person is on keeps its
-// buttons, its focus and a click in progress. A changed record rebuilds it.
+// buttons, its focus and a click in progress, also when the record changes.
 const keptAcrossPolls = (handle) => handle.evaluate((el) => el.isConnected && document.activeElement === el);
 
 test('Multi-WAN status polls update rows in place and back off when the status fails', async ({ page }, testInfo) => {
@@ -3524,10 +3524,10 @@ test('Multi-WAN status polls update rows in place and back off when the status f
   await expect(wanRows.first().locator('.mwan-sub').last()).toHaveText(/^RTT: \d+\.\d ms$/);
   expect(await keptAcrossPolls(edit)).toBe(true);
   expect(await ruleEdit.evaluate((el) => el.isConnected)).toBe(true);
-  // An override changes the row's buttons: the row is rebuilt.
+  // An override adds a button to the row; the others stay, with the focus.
   override = 'down';
   await expect(wanRows.first().getByRole('button', { name: text('恢复自动', 'Auto'), exact: true })).toBeVisible({ timeout: 12000 });
-  expect(await edit.evaluate((el) => el.isConnected)).toBe(false);
+  expect(await keptAcrossPolls(edit)).toBe(true);
   expect(await ruleEdit.evaluate((el) => el.isConnected)).toBe(true);
   // A failing status says so once, then polls less often.
   fail = true;
@@ -3819,7 +3819,8 @@ test('Firewall confirmation countdown ticks without replacing the Keep and Roll 
   const policies = [{ key: 'ssh', enabled: true, data: { name: 'ssh', protocol: 'tcp', ports: ['22'], default_action: 'drop', sources: [] } }];
   const status = () => ({ generation: 7, loaded: true, draft_changed: false, pending: { remaining_seconds: 120 - polls, installing }, interfaces: ['eth0'],
     policies: [{ key: 'ssh', counters: { pass: 100 + polls, drop: 5, trusted: 0 } }], sets: [], global: { established: 1000 + polls },
-    connection_tracking: { available: true, enabled: true }, attachments: { interfaces: [{ interface: 'eth0', attached: true, mode: 'tc', egress: true }] } });
+    connection_tracking: { available: true, enabled: true }, attachments: { interfaces: [{ interface: 'eth0', attached: true, mode: 'tc', egress: true }] },
+    drop_log: { logged: polls, lost: 0 } });
   const { frame } = await openPlugin(page, testInfo, 'firewall', ({ method, kind, name }) => {
     if (kind === 'actions') {
       if (name === 'status') {
@@ -3923,7 +3924,7 @@ test('VPN steering adds direct rule sets and shows what each one gave', async ({
   await expectCleanLayout(page, frame, 'direct rule sets');
 });
 
-test('VPN cards are not rebuilt by the starting poll while nothing changes', async ({ page }, testInfo) => {
+test('VPN cards are not rebuilt by the starting poll, nor when the exit is up', async ({ page }, testInfo) => {
   test.setTimeout(60000);
   const locale = localeOf(testInfo), zh = locale === 'zh-CN', text = (a, b) => zh ? a : b;
   let polls = 0, phase = 'starting';
@@ -3948,7 +3949,7 @@ test('VPN cards are not rebuilt by the starting poll while nothing changes', asy
   expect(await keptAcrossPolls(edit)).toBe(true);
   phase = 'applied';
   await expect(card).not.toContainText(text('启动中', 'Starting'), { timeout: 10000 });
-  expect(await edit.evaluate((el) => el.isConnected)).toBe(false);
+  expect(await keptAcrossPolls(edit)).toBe(true);
 });
 
 // A page whose records cannot be read shows its defaults. Saving or applying those would

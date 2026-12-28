@@ -144,6 +144,74 @@ test('a redraw in place keeps nodes, handlers, focus, selection and what a perso
   });
 });
 
+// A node taken out of the page and put back loses its selection and its scroll
+// position, so a list goes around the one a person is in.
+test('a redraw moves the other nodes, not the one a person reads or types in', async ({ page }, testInfo) => {
+  await openDashboard(page, testInfo);
+  await holdPolling(page);
+  const result = await page.evaluate(() => {
+    const app = window.VeerApp, out = {}, text = Array.from({ length: 80 }, (_, i) => '10.0.' + i + '.0/24').join('\n');
+    const box = document.createElement('div');
+    document.body.appendChild(box);
+    const plain = (key) => Object.assign(document.createElement('p'), { patchKey: key, textContent: key });
+    const card = (key, value) => {
+      const el = document.createElement('section'), area = document.createElement('textarea');
+      el.patchKey = key;
+      area.rows = 4;
+      area.textContent = value;
+      el.append(area);
+      return el;
+    };
+    const order = () => Array.from(box.children, (el) => el.patchKey).join(' ');
+
+    app.patchChildren(box, [card('text', text), plain('a'), plain('b'), plain('c')]);
+    const area = box.querySelector('textarea');
+    area.focus();
+    area.setSelectionRange(50, 90);
+    area.scrollTop = 200;
+    const top = area.scrollTop;
+    const place = () => [document.activeElement === area, area.selectionStart, area.selectionEnd, top > 0 && area.scrollTop === top].join(' ');
+    // The shortest way to this order takes the card out and puts it at the end.
+    app.patchChildren(box, [plain('a'), plain('b'), plain('c'), card('text', text)]);
+    out.moved = order() + ' ' + place();
+    app.patchChildren(box, [plain('c'), card('text', text), plain('d'), plain('a')]);
+    out.mixed = order() + ' ' + place();
+    // The text of a field nobody typed in is its value: another drawing leaves it, too.
+    app.patchChildren(box, [card('text', 'one line'), plain('a')]);
+    out.value = (area.value === text) + ' ' + place();
+    area.blur();
+    app.patchChildren(box, [card('text', 'one line'), plain('a')]);
+    out.blurred = area.value;
+
+    // The same with text selected on the page, outside of any field.
+    app.patchChildren(box, [plain('read'), plain('a'), plain('b')]);
+    getSelection().selectAllChildren(box.firstChild);
+    app.patchChildren(box, [plain('a'), plain('b'), plain('read')]);
+    out.selected = order() + ' ' + getSelection().toString().trim();
+
+    // The options of a list a person is in change around the chosen one.
+    const list = (values, value) => {
+      const el = document.createElement('select');
+      values.forEach((text) => el.append(Object.assign(document.createElement('option'), { value: text, textContent: text })));
+      el.value = value;
+      return el;
+    };
+    app.patchChildren(box, [list(['gone', 'one', 'two', 'three'], 'two')]);
+    box.firstChild.focus();
+    app.patchChildren(box, [list(['one', 'two', 'three'], 'two')]);
+    out.list = [document.activeElement === box.firstChild, box.firstChild.value].join(' ');
+    app.patchChildren(box, [list(['one', 'three'], 'one')]);
+    out.listWithout = box.firstChild.value;
+    box.remove();
+    return out;
+  });
+  expect(result).toEqual({
+    moved: 'a b c text true 50 90 true', mixed: 'c text d a true 50 90 true',
+    value: 'true true 50 90 true', blurred: 'one line', selected: 'a b read read',
+    list: 'true two', listWithout: 'one'
+  });
+});
+
 // One list per page of the panel: what the API answers, what a later tick
 // changes, and the controls in it.
 const common = { tag: 'prod', enabled: true, transparent: false, status: 'running', effective_engine: 'kernel', effective_kernel_engine: 'tc' };

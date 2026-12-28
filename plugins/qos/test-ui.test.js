@@ -16,7 +16,7 @@ function pageFunctions(from, to, names) {
   return new Function(source.slice(start, end) + '\nreturn {' + names.join(', ') + '};')();
 }
 
-const helpers = () => pageFunctions('// What the plugin accepts', 'const textBindings', ['kbpsFromMbit', 'mbitText', 'optionalInt', 'linesFromRows', 'sampleRates', 'LINKS']);
+const helpers = () => pageFunctions('// What the plugin accepts', 'const textBindings', ['kbpsFromMbit', 'mbitText', 'optionalInt', 'dropUnstored', 'linesFromRows', 'sampleRates', 'LINKS']);
 // `T` that shows the key and its parameters, so a test can tell the messages apart.
 const T = (key, params) => key + (params ? ' ' + JSON.stringify(params) : '');
 
@@ -91,6 +91,16 @@ test('QoS page builds the settings lines from the form rows', () => {
   assert.throws(() => linesFromRows([row({ wan: 'wan', upload: '8', link: 'raw', overhead: '8' })], T), /^Error: error\.raw/);
 });
 
+test('QoS page shows no line that was not stored', () => {
+  const { dropUnstored } = helpers();
+  const row = (fields) => Object.assign({ wan: '', interface: '', upload: '', download: '', link: 'auto' }, fields);
+  const blank = (item) => row({ wan: item.wan }), isLine = (key) => key !== 'gone';
+  const rows = [row({ wan: 'wan', upload: '19' }), row({ wan: 'wan2', link: 'atm', open: true }), row({ interface: 'eth1' }), row({ wan: 'gone' }), row({ interface: 'eth2', download: '95' })];
+  assert.equal(dropUnstored(rows, isLine, blank), true);
+  assert.deepEqual(rows, [row({ wan: 'wan', upload: '19' }), row({ wan: 'wan2', open: true }), row({ interface: 'eth2', download: '95' })]);
+  assert.equal(dropUnstored(rows, isLine, blank), false);
+});
+
 test('QoS page turns two stats readings into rates', () => {
   const { sampleRates } = helpers();
   const reading = (at, bytes, drops, marks) => ({
@@ -115,7 +125,7 @@ test('QoS page reads the counters every 2 s only while it is visible', () => {
 
 test('QoS page turns off its write buttons in read-only mode and keeps the queries', () => {
   assert.match(source, /function readOnly\(\) \{ return F\.readOnly === true; \}/);
-  assert.match(source, /F\.onReadOnlyChange\(function \(\) \{ syncButtons\(\); renderLines\(\); \}\)/);
+  assert.match(source, /F\.onReadOnlyChange\(function \(\) \{ syncButtons\(\); syncLines\(\); \}\)/);
   assert.match(source, /disabled: \(writes && readOnly\(\)\) \|\| /);
   for (const key of ['save', 'addLine']) {
     assert.match(source, new RegExp("buttonState\\(\\w+, 'action\\." + key + "', true\\);"), key);
@@ -130,7 +140,7 @@ test('QoS page turns off its write buttons in read-only mode and keeps the queri
 test('QoS page has the device limit switch and shows its ports apart from the shapers', () => {
   assert.match(source, /pace_limits: paceInput\.checked/);
   assert.match(source, /paceInput\.checked = data\.pace_limits;/);
-  assert.match(source, /paceInput\.disabled = readOnly\(\);/);
+  assert.match(source, /enabledInput\.disabled = paceInput\.disabled = readOnly\(\) \|\| firstLoad;/);
   assert.match(source, /function entries\(\) \{ return statusRows\(false\); \}/);
   assert.equal(register.resources.find((resource) => resource.id === 'settings').schema.properties.pace_limits.type, 'boolean');
   // The page's own words, not the setting's name.
