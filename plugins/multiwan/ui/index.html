@@ -280,7 +280,9 @@
           'error.ipv6Prefix': '请填写带长度的 IPv6 前缀，长度 /1 到 /64，例如 2001:db8:aa00::/56；要自动使用运营商分配的前缀，请留空。',
           'error.nptv6Source': 'NPTv6 需要线路的 IPv6 前缀：请填写前缀，或填写 wan_core 状态 ID 以自动使用运营商分配的前缀。',
           'error.targetWan': '动作选择“固定指定 WAN”时必须选择目标 WAN 成员。',
+          'error.keyTaken': '标识 {{key}} 已经在用。请换一个，或者在列表里编辑它。',
           'error.notLoaded': '没有读到当前配置，页面上显示的可能是默认值。重新加载成功之前不能保存。',
+          'error.stillLoading': '当前配置还没有加载完，请稍后再试。',
           'error.lanName': 'LAN 接口 {{name}} 的名称无效：最长 15 个字符，且不能是 lo。',
           'error.lanCount': '最多填写 8 个 LAN 接口。',
           'error.slotUsed': '出口槽位 {{slot}} 已被 WAN 成员 {{key}} 使用，请换一个。',
@@ -487,7 +489,9 @@
           'error.ipv6Prefix': 'Enter an IPv6 prefix with its length, /1 to /64, for example 2001:db8:aa00::/56; leave it blank to use the prefix the ISP delegates.',
           'error.nptv6Source': 'NPTv6 needs the IPv6 prefix of the line: enter it, or enter a wan_core status ID to use the prefix the ISP delegates.',
           'error.targetWan': 'Select a target WAN member when action is Pin to WAN.',
+          'error.keyTaken': '{{key}} is in use already. Choose another key, or edit that entry in the list.',
           'error.notLoaded': 'The current settings could not be read, so this page may show defaults. Nothing can be saved until it loads again.',
+          'error.stillLoading': 'The current settings are still loading. Try again in a moment.',
           'error.lanName': 'The LAN interface name {{name}} is not valid: at most 15 characters, and not lo.',
           'error.lanCount': 'Enter at most 8 LAN interfaces.',
           'error.slotUsed': 'Egress slot {{slot}} is taken by the WAN member {{key}}. Choose another one.',
@@ -796,6 +800,8 @@
       let wanRecords = [];
       let ruleRecords = [];
       let recordsRead = false;
+      let loadFailed = false;
+      function unreadText() { return T(loadFailed ? 'error.notLoaded' : 'error.stillLoading'); }
       // Whether the last status query was answered.
       let statusRead = false;
       // The records the status did not name when they were read: ones the
@@ -1067,22 +1073,52 @@
         [wanDirtyPill, ruleDirtyPill, settingsDirtyPill].forEach(function (node) { node.textContent = T('status.unsaved'); });
       }
 
-      async function openWanEditor(rec) {
+      // A slot may be free while the key with its number is not.
+      function freeKey(entries, prefix, n) {
+        while (entries.some(function (r) { return r.key === prefix + n; })) n += 1;
+        return prefix + n;
+      }
+      // Which entry an editor is for: the key of a stored one stays, a new one
+      // is offered a free one.
+      function setWanKey(key, offered) {
+        editingWanKey = key || null;
+        wanTitleSpec = key ? ['wans.edit', { key: key }] : ['wans.new'];
+        wKey.value = key || offered;
+        wKey.disabled = Boolean(key);
+        wKey.title = key ? T('hint.keyFixed') : '';
+      }
+      function setRuleKey(key, offered) {
+        editingRuleKey = key || null;
+        ruleTitleSpec = key ? ['rules.edit', { key: key }] : ['rules.new'];
+        rKey.value = key || offered;
+        rKey.disabled = Boolean(key);
+        rKey.title = key ? T('hint.keyFixed') : '';
+      }
+      function wanRecord(key) { return wanRecords.find(function (r) { return r.key === key; }); }
+
+      // key: the entry to edit as it is stored now, the row may be older.
+      // Without one it is a new entry.
+      async function openWanEditor(key) {
         if (readOnly() || wanEditor.inert) return;
-        if (rec && !wanEditor.hidden && editingWanKey === rec.key) {
+        if (key && !wanEditor.hidden && editingWanKey === key) {
           reveal(wanEditor, wName);
           return;
         }
+        // The rows come with the status, which may know a line stored since the
+        // lists were read.
+        if (key && !wanRecord(key)) {
+          await loadAll();
+          if (!wanRecord(key)) return;
+        }
         if (!wanEditor.hidden && !await discardOk(wanDirty, editingWanKey || wKey.value.trim() || T('wans.new'))) return;
-        editingWanKey = rec ? rec.key : null;
+        const rec = key && wanRecord(key);
+        if (key && !rec) return;
         const d = rec ? rec.data : {};
-        const usedSlots = new Set(wanRecords.map(function (r) { return Number(r.data && r.data.slot); }));
+        const lines = statusData.wans || [];
+        const usedSlots = new Set(wanRecords.map(function (r) { return r.data; }).concat(lines).map(function (line) { return Number(line && line.slot); }));
         let nextSlot = 1;
         while (usedSlots.has(nextSlot) && nextSlot < 16) nextSlot += 1;
-        wanTitleSpec = rec ? ['wans.edit', { key: rec.key }] : ['wans.new'];
-        wKey.value = rec ? rec.key : 'wan' + nextSlot;
-        wKey.disabled = Boolean(rec);
-        wKey.title = rec ? T('hint.keyFixed') : '';
+        setWanKey(key, freeKey(wanRecords.concat(lines), 'wan', nextSlot));
         wName.value = d.name || '';
         wEnabled.checked = d.enabled !== false;
         wIface.value = d.interface || '';
@@ -1118,21 +1154,17 @@
         F.requestResize();
       }
 
-      async function openRuleEditor(rec) {
+      async function openRuleEditor(key) {
         if (readOnly() || ruleEditor.inert) return;
-        if (rec && !ruleEditor.hidden && editingRuleKey === rec.key) {
+        if (key && !ruleEditor.hidden && editingRuleKey === key) {
           reveal(ruleEditor, rName);
           return;
         }
         if (!ruleEditor.hidden && !await discardOk(ruleDirty, editingRuleKey || rKey.value.trim() || T('rules.new'))) return;
-        editingRuleKey = rec ? rec.key : null;
+        const rec = key && ruleRecords.find(function (r) { return r.key === key; });
+        if (key && !rec) return;
         const d = rec ? rec.data : {};
-        let n = ruleRecords.length + 1;
-        while (ruleRecords.some(function (r) { return r.key === 'rule' + n; })) n += 1;
-        ruleTitleSpec = rec ? ['rules.edit', { key: rec.key }] : ['rules.new'];
-        rKey.value = rec ? rec.key : 'rule' + n;
-        rKey.disabled = Boolean(rec);
-        rKey.title = rec ? T('hint.keyFixed') : '';
+        setRuleKey(key, freeKey(ruleRecords, 'rule', ruleRecords.length + 1));
         rName.value = d.name || '';
         rEnabled.checked = d.enabled !== false;
         rPriority.value = String(d.priority || 100);
@@ -1195,7 +1227,7 @@
       // The host stores a record before the plugin hears of it, so what the
       // plugin would refuse is refused before. data null: its removal.
       async function checkRecord(resource, key, data) {
-        if (!recordsRead) throw new Error(T('error.notLoaded'));
+        if (!recordsRead) throw new Error(unreadText());
         try {
           await F.action('check_record', { resource: resource, key: key, data: data });
         } catch (err) {
@@ -1232,7 +1264,7 @@
           }, T);
           // Refused before the form or the count change: the reads under way
           // are the ones that fill it.
-          if (!recordsRead) throw new Error(T('error.notLoaded'));
+          if (!recordsRead) throw new Error(unreadText());
           // From here on the form shows the values as they are stored, and
           // what is typed into it is not part of this save.
           const edited = settingsDirty;
@@ -1246,13 +1278,71 @@
             // Without edits there is nothing to keep, and an answer left out
             // meanwhile may have had newer settings: they are read again. This
             // error is the one shown when that fails as well.
-            if (edited) setDirty('settings', true);
+            const answer = err && err.payload || {};
+            // Stored, but it could not be applied: nothing is left to save.
+            if (edited && !(answer.key === SETTINGS_KEY && answer.data)) setDirty('settings', true);
             else loadAll(true);
             throw err;
           }
           notify(T('toast.saved'));
           await loadAll();
         });
+      }
+
+      // A new entry does not take the place of a stored one.
+      function requireFree(records, key, editing) {
+        if (!editing && records.some(function (r) { return r.key === key; })) throw new Error(T('error.keyTaken', { key: key }));
+      }
+      // What a write stored is on the page at once: a row opened before the
+      // next list is in would bring the old values back. A list asked for
+      // before the write ended is not shown any more.
+      function stored(resource, key, rec) {
+        const next = (resource === 'wans' ? wanRecords : ruleRecords).slice();
+        const at = next.findIndex(function (r) { return r.key === key; });
+        next.splice.apply(next, [at < 0 ? next.length : at, at < 0 ? 0 : 1].concat(rec || []));
+        if (resource === 'wans') wanRecords = next;
+        else ruleRecords = next;
+        shownLoad = loads + 1;
+        otherWans = wanRecords.filter(function (rec) { return otherWans.some(function (r) { return r.key === rec.key; }); });
+        renderAll();
+      }
+      // Lines the status does not list are shown by their records.
+      function wansWithoutStatus() {
+        return wanRecords.filter(function (rec) { return !(statusData.wans || []).some(function (w) { return w.key === rec.key; }); });
+      }
+      // editing: the key of the entry in the editor, none for a new one. That
+      // is created, so one stored under its key meanwhile stays.
+      async function put(resource, key, data, editing) {
+        const options = { enabled: true };
+        try {
+          const rec = await (editing ? F.data.upsert(resource, key, data, options) : F.data.create(resource, data, Object.assign({ key: key }, options)));
+          stored(resource, key, Object.assign({ key: key, data: data, enabled: true }, rec));
+        } catch (err) {
+          const rec = err && err.payload || {};
+          if (rec.key === key && rec.data) {
+            // Stored, but it could not be applied: the editor is the one of
+            // that entry from here on.
+            stored(resource, key, rec);
+            otherWans = wansWithoutStatus();
+            renderWans();
+            (resource === 'wans' ? setWanKey : setRuleKey)(key);
+            syncTitles();
+          } else if (!editing && err.status === 409 && /already exists/.test(F.errorText(err))) {
+            loadAll(true);
+            throw new Error(T('error.keyTaken', { key: key }));
+          }
+          throw err;
+        }
+      }
+      async function drop(resource, key) {
+        try {
+          await F.data.delete(resource, key);
+        } catch (err) {
+          // Deleted, but that could not be applied.
+          if (!err || !err.payload || err.payload.status !== 'deleted') throw err;
+          notifyError(err);
+        }
+        stored(resource, key);
       }
 
       async function saveWan() {
@@ -1277,8 +1367,9 @@
             resolver_ip: wResolver.value,
             remark: wRemark.value
           }, T);
+          requireFree(wanRecords, built.key, editingWanKey);
           await checkRecord('wans', built.key, built.data);
-          await F.data.upsert('wans', built.key, built.data, { enabled: true });
+          await put('wans', built.key, built.data, editingWanKey);
           closeWanEditor();
           notify(T('toast.saved'));
           await loadAll();
@@ -1291,7 +1382,7 @@
         if (!ok) return;
         await withBusy(async function () {
           await checkRecord('wans', key, null);
-          await F.data.delete('wans', key);
+          await drop('wans', key);
           if (editingWanKey === key) closeWanEditor();
           notify(T('toast.deleted'));
           await loadAll();
@@ -1313,8 +1404,9 @@
             pool_wans: rPoolWans.value,
             remark: rRemark.value
           }, T);
+          requireFree(ruleRecords, built.key, editingRuleKey);
           await checkRecord('rules', built.key, built.data);
-          await F.data.upsert('rules', built.key, built.data, { enabled: true });
+          await put('rules', built.key, built.data, editingRuleKey);
           closeRuleEditor();
           notify(T('toast.saved'));
           await loadAll();
@@ -1326,7 +1418,7 @@
         const ok = await F.confirm({ title: T('confirm.deleteTitle'), message: T('confirm.deleteRule', { key: key }), confirmText: T('action.delete'), cancelText: T('action.cancel'), danger: true });
         if (!ok) return;
         await withBusy(async function () {
-          await F.data.delete('rules', key);
+          await drop('rules', key);
           if (editingRuleKey === key) closeRuleEditor();
           notify(T('toast.deleted'));
           await loadAll();
@@ -1468,11 +1560,7 @@
                 : rowBtn('action.drain', function () { runOverride(w.key, 'down'); }, true),
               rowBtn('action.evict', function () { runEvict(w.key); }, true)
             ]).concat([
-              // The record as it is now: the row may outlive a save.
-              rowBtn('action.edit', function () {
-                const rec = wanRecords.find(function (r) { return r.key === w.key; });
-                if (rec) openWanEditor(rec);
-              }, true),
+              rowBtn('action.edit', function () { openWanEditor(w.key); }, true),
               rowBtn('action.delete', function () { deleteWan(w.key); }, true, 'danger')
             ]);
             return [
@@ -1588,7 +1676,7 @@
               targetDesc,
               pill(on ? T('state.active') : T('state.disabled'), on ? 'ok' : 'off'),
               h('div', { className: 'mwan-row-actions' }, [
-                rowBtn('action.edit', function () { openRuleEditor(rec); }, true),
+                rowBtn('action.edit', function () { openRuleEditor(rec.key); }, true),
                 rowBtn('action.delete', function () { deleteRule(rec.key); }, true, 'danger')
               ])
             ];
@@ -1631,8 +1719,10 @@
         buttonState(probeAllBtn, 'action.probeAll', true, { disabled: wanRecords.length === 0, reason: T('hint.noWans') });
         buttonState(evictAllBtn, 'action.evictAll', true, { disabled: wanRecords.length === 0, reason: T('hint.noWans') });
         buttonState(resetHealthBtn, 'action.resetHealth', true);
-        buttonState(addWanBtn, 'action.addWan', true);
-        buttonState(addRuleBtn, 'action.addRule', true);
+        // Before the lists are read nobody knows which slot and key are free.
+        const unread = { disabled: !recordsRead, reason: unreadText() };
+        buttonState(addWanBtn, 'action.addWan', true, unread);
+        buttonState(addRuleBtn, 'action.addRule', true, unread);
         buttonState(saveSettingsBtn, 'action.saveSettings', true);
         buttonState(saveWanBtn, 'action.save', true);
         buttonState(cancelWanBtn, 'action.cancel', false);
@@ -1697,9 +1787,11 @@
           recordsRead = true;
           statusRead = !!statusRes;
           statusData = statusRes || statusData;
-          otherWans = wanRecords.filter(function (rec) { return !(statusData.wans || []).some(function (w) { return w.key === rec.key; }); });
+          otherWans = wansWithoutStatus();
           renderAll();
         } catch (err) {
+          loadFailed = true;
+          syncButtons();
           report(err);
         }
       }

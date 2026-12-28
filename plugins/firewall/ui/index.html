@@ -359,6 +359,19 @@
     if (!formDirty(slot) || forms[slot].target === next) return true;
     return F.confirm({title: t('discardTitle'), message: t('discardMessage'), confirmText: t('discard'), cancelText: t('cancel'), danger: true});
   }
+  // The form of a saved record closes, unless another one took its place.
+  function closeSaved(slot, editing, record) {
+    if (state[editing] === record) { state[editing] = null; dropForm(slot); }
+    F.notify(t('saved'), 4000, 'success');
+    render();
+    load().catch(F.notifyError);
+  }
+  // Why a save failed stands in its form, or in a notification once that is gone.
+  function saveFailed(line, e) {
+    if (!line.isConnected) { F.notifyError(e); return; }
+    line.textContent = F.errorText(e);
+    F.requestResize();
+  }
   // The editor opens above the list it was opened from: bring it into view.
   function revealCard(selector) {
     var card = root.querySelector(selector);
@@ -367,9 +380,18 @@
     var first = card.querySelector('input:not([disabled]):not([type=checkbox]), textarea:not([disabled])');
     if (first) first.focus({preventScroll: true});
   }
+  // The record of a row as it is stored now: the row may be older. A new one
+  // has no key yet.
+  function asStored(kind, record) {
+    return record.key ? state[kind].filter(function (item) { return item.key === record.key; })[0] : record;
+  }
   async function openPolicy(record) {
+    record = asStored('policies', record);
+    if (!record) return;
     if (state.editing !== record) {
       if (!(await leaveForm('policy', record))) return;
+      record = asStored('policies', record);
+      if (!record) return;
       dropForm('policy');
       state.editing = record;
       render();
@@ -377,8 +399,12 @@
     revealCard('.fw-policy-editor');
   }
   async function openSet(record) {
+    record = asStored('sets', record);
+    if (!record) return;
     if (state.editingSet !== record) {
       if (!(await leaveForm('set', record))) return;
+      record = asStored('sets', record);
+      if (!record) return;
       dropForm('set');
       state.editingSet = record;
       render();
@@ -415,8 +441,16 @@
 
   // Counts the saves of the settings: a load that began before one does not bring back the old ones.
   var settingsSaves = 0;
+  // The same for each list. What a write stored is on the page at once: a row
+  // opened before the next list is in would bring the old values back.
+  var writes = {policies: 0, sets: 0};
+  function byKey(records) { return records.sort(function (a, b) { return a.key < b.key ? -1 : 1; }); }
+  function stored(kind, key, record) {
+    writes[kind] += 1;
+    state[kind] = byKey(state[kind].filter(function (item) { return item.key !== key; }).concat(record || []));
+  }
   async function load() {
-    var saves = settingsSaves;
+    var saves = settingsSaves, before = {policies: writes.policies, sets: writes.sets};
     var results = await Promise.all([
       F.data.list('policies', {limit: 256}),
       F.data.list('settings', {limit: 1}),
@@ -425,9 +459,9 @@
       F.action('check', {}).catch(function () { return {}; }),
       F.action('bans', {limit: 100}).catch(function () { return {}; }),
       F.action('events', {limit: 100}).catch(function () { return {}; }),
-      F.data.list('sets', {limit: 256}).catch(function () { return {}; })
+      F.data.list('sets', {limit: 256}).catch(function () { return null; })
     ]);
-    state.policies = (results[0].records || []).sort(function (a, b) { return a.key < b.key ? -1 : 1; });
+    if (before.policies === writes.policies) state.policies = byKey(results[0].records || []);
     var s = (results[1].records || [])[0];
     if (saves === settingsSaves) state.settings = s ? s.data : {};
     state.status = results[2].result || null;
@@ -435,7 +469,8 @@
     state.check = results[4].result || null;
     state.bans = results[5].result || null;
     state.events = results[6].result || [];
-    state.sets = (results[7].records || []).sort(function (a, b) { return a.key < b.key ? -1 : 1; });
+    if (results[7] && before.sets === writes.sets) state.sets = byKey(results[7].records || []);
+    loaded = true;
     render();
   }
 
@@ -794,7 +829,9 @@
           if (!(await F.confirm({title: t('remove'), message: t('deleteConfirm', {name: d.name || record.key}), confirmText: t('remove'), cancelText: t('cancel'), danger: true}))) return;
           try {
             await F.data.delete('policies', record.key);
+            stored('policies', record.key);
             if (state.editing && state.editing.key === record.key) { state.editing = null; dropForm('policy'); }
+            render();
             await load();
           } catch (e) { F.notifyError(e); }
         }, true)
@@ -902,15 +939,13 @@
             ipv6_prefix: parseStrictInt(addPrefix.value, 32, 128, t('addPrefix'), 64)
           };
         }
-        if (record.key) await F.data.update('policies', record.key, data, {enabled: enabled.checked});
-        else await F.data.create('policies', data, {enabled: enabled.checked});
-        state.editing = null;
-        dropForm('policy');
-        F.notify(t('saved'), 4000, 'success');
-        await load();
+        var saved = record.key ? await F.data.update('policies', record.key, data, {enabled: enabled.checked})
+          : await F.data.create('policies', data, {enabled: enabled.checked});
+        saved = Object.assign({key: record.key, data: data, enabled: enabled.checked}, saved);
+        if (saved.key) stored('policies', saved.key, saved);
+        closeSaved('policy', 'editing', record);
       } catch (e) {
-        error.textContent = F.errorText(e);
-        F.requestResize();
+        saveFailed(error, e);
       }
     }, true);
     var card = F.card([
@@ -1029,7 +1064,9 @@
             if (!(await F.confirm({title: t('remove'), message: t('deleteSetConfirm', {name: record.key}), confirmText: t('remove'), cancelText: t('cancel'), danger: true}))) return;
             try {
               await F.data.delete('sets', record.key);
+              stored('sets', record.key);
               if (state.editingSet && state.editingSet.key === record.key) { state.editingSet = null; dropForm('set'); }
+              render();
               await load();
             } catch (e) { F.notifyError(e); }
           }, true)
@@ -1077,21 +1114,23 @@
       if (d.name) data.name = d.name;
       if (d.remark) data.remark = d.remark;
       try {
+        var newKey = record.key || key.value.trim(), on = record.enabled !== false, saved;
         if (record.key) {
-          await F.data.update('sets', record.key, data, {enabled: record.enabled !== false});
+          saved = await F.data.update('sets', record.key, data, {enabled: on});
         } else {
-          var newKey = key.value.trim();
           if (!validSetKey(newKey)) throw new Error(t('invalidSetKey'));
           if (state.sets.some(function (s) { return s.key === newKey; })) throw new Error(t('setExists', {name: newKey}));
-          await F.data.upsert('sets', newKey, data);
+          saved = await F.data.create('sets', data, {key: newKey}).catch(function (e) {
+            if (e.status !== 409 || !/already exists/.test(F.errorText(e))) throw e;
+            // Made on another page, or the list could not be read.
+            load().catch(F.notifyError);
+            throw new Error(t('setExists', {name: newKey}));
+          });
         }
-        state.editingSet = null;
-        dropForm('set');
-        F.notify(t('saved'), 4000, 'success');
-        await load();
+        stored('sets', newKey, Object.assign({key: newKey, data: data, enabled: on}, saved));
+        closeSaved('set', 'editingSet', record);
       } catch (e) {
-        error.textContent = F.errorText(e);
-        F.requestResize();
+        saveFailed(error, e);
       }
     }, true);
     return F.h('div', {className: C.stack}, [
@@ -1264,7 +1303,13 @@
   // a kept form is an element of it that no render moves.
   var stack = F.stack([]);
   var statusError = '';
+  // Before the lists were read once there is nothing to edit.
+  var loaded = false, loadError = null;
   function render() {
+    if (!loaded) {
+      if (loadError) showLoadError();
+      return;
+    }
     if (stack.parentNode !== root) root.replaceChildren(stack);
     redraw(stack, [
       keyed(statusCard(), 'status'),
@@ -1286,11 +1331,14 @@
   if (F.onReadOnlyChange) F.onReadOnlyChange(render);
   // A page whose lists cannot be read shows why, with a retry, until a load works;
   // what one action did or why it failed is a host notification.
+  function showLoadError() {
+    root.replaceChildren(notice([F.h('p', {text: t('loadFailed') + ': ' + F.errorText(loadError)}), F.h('div', {className: 'fw-row'}, [F.button(t('retry'), start, true)])], 'danger', 'fw-banner fw-load-error', false));
+    F.requestResize();
+  }
   function start() {
     load().catch(function (e) {
-      root.textContent = '';
-      root.appendChild(notice([F.h('p', {text: t('loadFailed') + ': ' + F.errorText(e)}), F.h('div', {className: 'fw-row'}, [F.button(t('retry'), start, true)])], 'danger', 'fw-banner fw-load-error', false));
-      F.requestResize();
+      loadError = e;
+      showLoadError();
     });
   }
   start();

@@ -674,7 +674,7 @@ test('QoS and Multi-WAN: nothing is saved before the stored settings are read', 
   const interval = rig.frame.getByLabel(text('默认探测间隔 (秒)', 'Default Probe Interval (s)'), { exact: true });
   await interval.fill('40');
   await clickFar(save);
-  await expect(page.locator('#toastStack')).toContainText(notLoaded);
+  await expect(page.locator('#toastStack')).toContainText(text('还没有加载完', 'still loading'));
   reading.off();
   await expect(interval).toHaveValue('25');
   expect(writes).toHaveLength(1);

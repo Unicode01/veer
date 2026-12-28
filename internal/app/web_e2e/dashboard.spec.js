@@ -2502,7 +2502,7 @@ test('Multi-WAN, DDNS and UPnP pages read query results and write through the ho
   await wanField('探测目标', 'Probe Targets').fill('1.1.1.1, 8.8.8.8');
   await wanEditor.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
   await expect.poll(() => writes.length).toBe(1);
-  expect(writes[0]).toMatchObject({ plugin: 'multiwan', method: 'PUT', resource: 'wans', key: 'wan2', body: { enabled: true, data: { name: 'wan2', enabled: true, interface: 'eth2', slot: 2, ipv6_mode: 'route', probe_mode: 'ping', probe_targets: ['1.1.1.1', '8.8.8.8'] } } });
+  expect(writes[0]).toMatchObject({ plugin: 'multiwan', method: 'POST', resource: 'wans', key: 'wan2', body: { enabled: true, data: { name: 'wan2', enabled: true, interface: 'eth2', slot: 2, ipv6_mode: 'route', probe_mode: 'ping', probe_targets: ['1.1.1.1', '8.8.8.8'] } } });
   await expect(wanEditor).toBeHidden();
   await mwan.getByRole('button', { name: text('立即全部探测', 'Probe All Now') }).click();
   await expect.poll(() => actions.length).toBe(1);
