@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 #include "../include/veer_plugin_helpers.h"
 
 #define BPF_MAP_TYPE_PERCPU_ARRAY 6

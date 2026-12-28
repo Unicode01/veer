@@ -41,7 +41,10 @@ boon = { path = "third_party/boon" }
 
 [workspace.package]
 edition = "2021"
-license = "MIT"
+# See "License" in docs/README.md. The plugin SDK crates (sdk/native/rust,
+# sdk/native/examples) stay MIT and say so themselves; the eBPF programs and
+# the kernel module, which are no crates, are GPL-2.0-only.
+license = "AGPL-3.0-only OR LicenseRef-Veer-Commercial"
 publish = false
 
 [workspace.dependencies]

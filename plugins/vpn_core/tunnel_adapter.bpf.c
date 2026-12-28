@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 #include "../include/veer_plugin_helpers.h"
 #ifdef VEER_KFUNCS
 #include "../include/veer_kfuncs.h"

@@ -688,7 +688,7 @@ For release builds prefer `release.sh`. The scripts above are only for developme
 
 After a `v*` tag is pushed, the [Release workflow](../.github/workflows/release.yml) builds with `VEER_KFUNCS_SUPPORT=1 bash release.sh amd64 arm64` and packs with `scripts/package-release.sh`. The results are:
 
-- `veer-linux-amd64.tar.gz`, `veer-linux-arm64.tar.gz`: the binary, `deploy.sh`, `config.example.json`, the plugin package, `LICENSE` and `VERSION`
+- `veer-linux-amd64.tar.gz`, `veer-linux-arm64.tar.gz`: the binary, `deploy.sh`, `config.example.json`, the plugin package, `VERSION`, `LICENSE` and the other license files
 - `veer-plugin-sdk.tar.gz`
 - `sha256sums.txt`
 
@@ -839,4 +839,15 @@ GitHub CI runs the Rust tests, clippy, cargo audit, vet and build of the Go blac
 
 ## License
 
-[MIT License](../LICENSE)
+Copyright (c) 2026 Unicode01. Veer is dual-licensed: under the [GNU Affero General Public License, version 3 only](../LICENSE), or under a separate [commercial license](../LICENSE-COMMERCIAL.md) (`unicode@un1c0de.com`). These parts have a license of their own:
+
+| Part | License |
+| --- | --- |
+| The kernel module `kernel/veer_kfuncs/` and its header `plugins/include/veer_kfuncs.h`; the eBPF programs in `internal/app/ebpf/` and `plugins/*/*.bpf.c`, and those written inside Rust files; the two test programs that include their headers, `scripts/verify-flow-time.c` and `scripts/verify-nat-probe.c` | [`GPL-2.0-only`](../LICENSES/GPL-2.0-only.txt) |
+| The plugin SDK, which is what `veer-plugin-sdk.tar.gz` contains apart from `veer_kfuncs.h`: `sdk/` without `sdk/native/worker/`, `plugins/include/veer_plugin_helpers.h` and the guides in it; also the files `veer plugin init` writes | [MIT](../LICENSES/MIT.txt) |
+| What comes from other projects: ported code, `third_party/` and the fonts | The license of that project, see [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md) |
+| Everything else: the daemon, the panel, the plugin worker and the bundled plugins | `AGPL-3.0-only`, or the commercial license |
+
+The kernel gives its GPL-only helpers and functions only to programs and modules with a GPL-compatible license, and the AGPL is not one of those it accepts. The eBPF programs and the module run in the kernel as programs of their own, so they stay under the GPL in both cases, and a commercial license does not change that.
+
+Everything published before this change, which includes every release up to v0.8.1, stays under the MIT license it came with.

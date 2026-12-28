@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef __FORWARD_BPF_HELPERS_H
 #define __FORWARD_BPF_HELPERS_H
 

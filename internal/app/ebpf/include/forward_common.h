@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Helpers shared by forward-tc-bpf.c and forward-xdp-bpf.c.
  *

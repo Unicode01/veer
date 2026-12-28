@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * Source filter for the interfaces it is bound to. Three entry points share
  * every map and the same code:

@@ -600,4 +600,4 @@ Search first, then read only the section: `grep -n '^##' "$SDK/docs/PLUGIN.md"`,
 | `net.*` arguments | PLUGIN.md, "Network administration permissions" and the sections after it |
 | eBPF hooks, policy, metadata | PLUGIN.md, "TC dataplane plugins", "Policy record ABI v1", "XDP dataplane plugins" |
 | publishing, signing | PLUGIN.md, "Publishing plugin packages" |
-| whole plugins (in the Veer repository, not in the SDK archive) | `plugins/ddns` (HTTP, secrets, workers), `plugins/qos` (page with settings), `plugins/upnp` (service thread, port forwards), `plugins/multiwan` (choosing uplinks), `plugins/firewall` (XDP) |
+| whole plugins (in the Veer repository, not in the SDK archive; AGPL-3.0-only, their eBPF programs GPL-2.0-only, so read them, do not copy them into a plugin with another license) | `plugins/ddns` (HTTP, secrets, workers), `plugins/qos` (page with settings), `plugins/upnp` (service thread, port forwards), `plugins/multiwan` (choosing uplinks), `plugins/firewall` (XDP) |

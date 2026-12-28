@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * Veer native plugin ABI, version 1.
  *

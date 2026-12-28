@@ -688,7 +688,7 @@ sh scripts/package-plugins.sh
 
 推送 `v*` tag 后，[Release 工作流](../.github/workflows/release.yml)以 `VEER_KFUNCS_SUPPORT=1 bash release.sh amd64 arm64` 构建，再由 `scripts/package-release.sh` 打包，产物如下：
 
-- `veer-linux-amd64.tar.gz`、`veer-linux-arm64.tar.gz`：内含二进制、`deploy.sh`、`config.example.json`、插件包、`LICENSE` 和 `VERSION`
+- `veer-linux-amd64.tar.gz`、`veer-linux-arm64.tar.gz`：内含二进制、`deploy.sh`、`config.example.json`、插件包、`VERSION`、`LICENSE` 和其他许可证文件
 - `veer-plugin-sdk.tar.gz`
 - `sha256sums.txt`
 
@@ -837,6 +837,17 @@ Veer 是宿主机网络控制面，核心进程需要修改接口、路由、TC/
 
 GitHub CI 执行 Rust 测试、clippy、cargo audit、Go 黑盒驱动（Go 基线的测试）的 vet 与构建、Node 单元测试、Playwright E2E、npm audit、PHP 语法、shellcheck、插件 SDK 合约与确定性打包，并以 root 运行插件特权集成测试与 PPPoE 黑盒（任何测试被跳过即失败）。任何安全门禁变更必须带回归测试，且不能通过静默降级换取通过。
 
-## License
+## 许可证
 
-[MIT License](../LICENSE)
+Copyright (c) 2026 Unicode01。Veer 采用双重许可：按 [GNU Affero 通用公共许可证第 3 版（仅此版本）](../LICENSE)使用，或另行取得[商业许可](../LICENSE-COMMERCIAL.md)（`unicode@un1c0de.com`）。以下部分有自己的许可证：
+
+| 部分 | 许可证 |
+| --- | --- |
+| 内核模块 `kernel/veer_kfuncs/` 及其头文件 `plugins/include/veer_kfuncs.h`；`internal/app/ebpf/` 和 `plugins/*/*.bpf.c` 里的 eBPF 程序，以及写在 Rust 文件里的 eBPF 程序；引用这些头文件的两个测试程序 `scripts/verify-flow-time.c` 和 `scripts/verify-nat-probe.c` | [`GPL-2.0-only`](../LICENSES/GPL-2.0-only.txt) |
+| 插件 SDK，即 `veer-plugin-sdk.tar.gz` 里除 `veer_kfuncs.h` 之外的内容：`sdk/`（不含 `sdk/native/worker/`）、`plugins/include/veer_plugin_helpers.h` 和其中的文档；还有 `veer plugin init` 生成的文件 | [MIT](../LICENSES/MIT.txt) |
+| 来自其他项目的内容：移植的代码、`third_party/` 和字体 | 该项目自己的许可证，见 [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md) |
+| 其余全部：守护进程、面板、插件 worker 和内置插件 | `AGPL-3.0-only`，或商业许可 |
+
+内核只把 GPL 专用的 helper 和函数开放给采用 GPL 兼容许可证的程序和模块，而 AGPL 不在它接受的范围内。eBPF 程序和内核模块作为独立的程序在内核里运行，所以两种情况下都保持 GPL，商业许可也不改变这一点。
+
+这次变更之前已发布的全部内容（包括 v0.8.1 及更早的所有版本）仍按当时附带的 MIT 许可证授权。

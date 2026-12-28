@@ -28,4 +28,8 @@ The panel is at `http://127.0.0.1:8080` by default. Sign in with the host's root
 
 An example configuration is in [config.example.json](config.example.json).
 
-[MIT License](LICENSE)
+## License
+
+Copyright (c) 2026 Unicode01.
+
+Veer is dual-licensed: use it under the [GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`), or under a separate [commercial license](LICENSE-COMMERCIAL.md), for which you write to `unicode@un1c0de.com`. Some parts have a license of their own: the kernel module and the eBPF programs are `GPL-2.0-only`, the plugin SDK is MIT; the [user guide](docs/README.md#license) lists them. Everything published before this change, which includes every release up to v0.8.1, stays under the MIT license it came with.

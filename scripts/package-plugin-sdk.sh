@@ -57,7 +57,9 @@ sources = [
     ("docs/KERNEL.md", root / "docs" / "KERNEL.md"),
     ("docs/KERNEL.zh-CN.md", root / "docs" / "KERNEL.zh-CN.md"),
     ("docs/plugins/vpn_core", root / "docs" / "plugins" / "vpn_core"),
-    ("LICENSE", root / "LICENSE"),
+    # The SDK is MIT, unlike Veer itself; only plugins/include/veer_kfuncs.h is GPL.
+    ("LICENSE", root / "LICENSES" / "MIT.txt"),
+    ("LICENSES/GPL-2.0-only.txt", root / "LICENSES" / "GPL-2.0-only.txt"),
     ("sdk/plugin", root / "sdk" / "plugin"),
     ("sdk/native/include", root / "sdk" / "native" / "include"),
     ("sdk/native/rust", root / "sdk" / "native" / "rust"),

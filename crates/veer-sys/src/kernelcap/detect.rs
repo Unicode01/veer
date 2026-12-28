@@ -211,7 +211,7 @@ fn detect_xdp_generic_attach_capability(program_check: &CapabilityCheck, link_li
     if lo.attrs.index <= 0 {
         return unavailable("XDP generic attach probe failed: loopback interface is invalid");
     }
-    let prog = match load_probe(bpf::BPF_PROG_TYPE_XDP, 0, &[bpf::mov_r0(2), bpf::exit()], "MIT", "forward_xdp_probe") {
+    let prog = match load_probe(bpf::BPF_PROG_TYPE_XDP, 0, &[bpf::mov_r0(2), bpf::exit()], "GPL", "forward_xdp_probe") {
         Ok(prog) => prog,
         Err(err) => return unavailable_capability("XDP generic attach program", &err),
     };
@@ -344,7 +344,7 @@ fn detect_tc_attach_capability(program_check: &CapabilityCheck, link_list_check:
         Ok(had) => had,
         Err(err) => return unavailable_capability("TC clsact qdisc inventory", &ProbeError::text(format!("{err:#}"))),
     };
-    let prog = match load_probe(bpf::BPF_PROG_TYPE_SCHED_CLS, 0, &[bpf::mov_r0(0), bpf::exit()], "MIT", "forward_tc_probe") {
+    let prog = match load_probe(bpf::BPF_PROG_TYPE_SCHED_CLS, 0, &[bpf::mov_r0(0), bpf::exit()], "GPL", "forward_tc_probe") {
         Ok(prog) => prog,
         Err(err) => return unavailable_capability("TC clsact attach program", &err),
     };

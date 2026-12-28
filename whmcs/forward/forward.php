@@ -17,7 +17,7 @@ function forward_config()
         'name' => 'Veer 管理',
         'description' => '对接 Veer 的规则接口，提供端口转发规则的后台与客户区管理。',
         'version' => '1.3.9',
-        'author' => 'OpenAI Codex',
+        'author' => 'Unicode01',
         'language' => 'chinese',
         'fields' => [
             'server_ip' => [

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef FORWARD_NAT_PROBE_H
 #define FORWARD_NAT_PROBE_H
 

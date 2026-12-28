@@ -28,4 +28,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/Unicode01/veer/refs/heads/ma
 
 配置示例见 [config.example.json](config.example.json)。
 
-[MIT License](LICENSE)
+## 许可证
+
+Copyright (c) 2026 Unicode01.
+
+Veer 采用双重许可：可以按 [GNU Affero 通用公共许可证第 3 版（仅此版本）](LICENSE)（`AGPL-3.0-only`）使用，也可以另行取得[商业许可](LICENSE-COMMERCIAL.md)，联系 `unicode@un1c0de.com`。部分组件有自己的许可证：内核模块和 eBPF 程序是 `GPL-2.0-only`，插件 SDK 是 MIT，清单见[使用手册](docs/README.zh-CN.md#许可证)。这次变更之前已发布的全部内容（包括 v0.8.1 及更早的所有版本）仍按当时附带的 MIT 许可证授权。

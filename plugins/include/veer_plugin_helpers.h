@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 #ifndef VEER_PLUGIN_HELPERS_H
 #define VEER_PLUGIN_HELPERS_H
 

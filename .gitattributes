@@ -33,3 +33,6 @@ crates/veer-app/src/plugin_developer_cli/scaffold/* text eol=lf
 *.zip binary
 # Embedded in veer and served byte for byte (the API fixture corpus hashes it).
 internal/app/web/fonts/LICENSE.txt text eol=lf
+# The license texts go into the release archives as they are.
+LICENSE text eol=lf
+LICENSES/*.txt text eol=lf

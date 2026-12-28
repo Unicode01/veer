@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef __FORWARD_BPF_ENDIAN_H
 #define __FORWARD_BPF_ENDIAN_H
 

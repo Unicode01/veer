@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef FORWARD_FLOW_TIME_H
 #define FORWARD_FLOW_TIME_H
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 #include "../../../plugins/include/veer_plugin_helpers.h"
 #include "../../../plugins/include/veer_kfuncs.h"
 /* ifindex 0 names no device: a module with the kfunc answers -ENODEV. */

@@ -1701,7 +1701,9 @@ PPPoE tunnel 自愈按接口名重新解析 ifindex，并核对 veth 配对、�
 
 ## 插件包发布
 
-正式发布同时提供独立的 `veer-plugin-sdk.tar.gz`。归档保留 `sdk/plugin/`、`plugins/include/veer_plugin_helpers.h`、本指南（英文和中文）和许可证，并带逐文件 SHA256 的 `sdk-manifest.json`；第三方插件不需要克隆 Veer 主仓库即可获得 TypeScript 契约、测试宿主、ABI fixture、eBPF helper 和 CI 模板。SDK 自带的 GitHub Actions 模板通过 `VEER_REPOSITORY` 和 `VEER_REF` 检出 Veer 源码，再构建匹配的 Veer 二进制和 SDK；生产插件应把 `VEER_REF` 固定到已发布 tag 或明确 commit，避免跟随浮动分支产生未经审核的契约变化。`scripts/package-plugin-sdk.sh` 使用固定成员顺序、时间戳和权限生成确定性归档，发布门禁会生成两次比较字节，并覆盖从归档初始化、验收到打包 `pipeline`、`control` 和 `ui` 三类插件；`pipeline` 还会执行 eBPF object 构建。
+正式发布同时提供独立的 `veer-plugin-sdk.tar.gz`。归档保留 `sdk/plugin/`、`plugins/include/veer_plugin_helpers.h`、本指南（英文和中文）和它自己的许可证（MIT，与 Veer 本体不同；只有可选内核模块的头文件 `plugins/include/veer_kfuncs.h` 是 GPL-2.0-only），并带逐文件 SHA256 的 `sdk-manifest.json`；第三方插件不需要克隆 Veer 主仓库即可获得 TypeScript 契约、测试宿主、ABI fixture、eBPF helper 和 CI 模板。SDK 自带的 GitHub Actions 模板通过 `VEER_REPOSITORY` 和 `VEER_REF` 检出 Veer 源码，再构建匹配的 Veer 二进制和 SDK；生产插件应把 `VEER_REF` 固定到已发布 tag 或明确 commit，避免跟随浮动分支产生未经审核的契约变化。`scripts/package-plugin-sdk.sh` 使用固定成员顺序、时间戳和权限生成确定性归档，发布门禁会生成两次比较字节，并覆盖从归档初始化、验收到打包 `pipeline`、`control` 和 `ui` 三类插件；`pipeline` 还会执行 eBPF object 构建。
+
+SDK 和 `veer plugin init` 生成的文件采用 MIT：只要求保留其声明，插件用什么许可证由你决定。Veer 本体（包括加载插件的 worker）是 AGPL-3.0-only 或商业许可。eBPF 程序在 `SEC("license")` 里写明自己的许可证；只有写的是内核认可的 GPL 兼容许可证（例如 `GPL` 或 `Dual MIT/GPL`），内核才允许它使用 GPL 专用的 helper 和 `veer_kfuncs` 的函数。
 
 Veer 可执行文件内置与服务端安装器共用格式和安全边界的打包工具：
 

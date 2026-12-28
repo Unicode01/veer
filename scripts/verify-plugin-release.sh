@@ -603,6 +603,8 @@ run_portable_checks() {
 	test -f "$sdk_extract/veer-plugin-sdk/sdk/native/include/veer_plugin.h" || fail "plugin SDK C ABI header is missing"
 	test -f "$sdk_extract/veer-plugin-sdk/sdk/native/rust/veer-plugin/Cargo.toml" || fail "plugin SDK Rust crate is missing"
 	test -f "$sdk_extract/veer-plugin-sdk/sdk/native/build-plugin.sh" || fail "plugin SDK library build script is missing"
+	grep -q "^MIT License" "$sdk_extract/veer-plugin-sdk/LICENSE" || fail "plugin SDK does not carry its own MIT license"
+	test -f "$sdk_extract/veer-plugin-sdk/LICENSES/GPL-2.0-only.txt" || fail "plugin SDK lacks the license of veer_kfuncs.h"
 	for document in AGENTS.md docs/PLUGIN-AI.md docs/PLUGIN.md docs/PLUGIN.zh-CN.md; do
 		test -f "$sdk_extract/veer-plugin-sdk/$document" || fail "plugin SDK document is missing: $document"
 	done

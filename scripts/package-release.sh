@@ -15,7 +15,7 @@ esac
 shift
 [ "$#" -gt 0 ] || set -- amd64 arm64
 
-for required in veer-plugins.tar.gz veer-plugin-sdk.tar.gz deploy.sh config.example.json LICENSE; do
+for required in veer-plugins.tar.gz veer-plugin-sdk.tar.gz deploy.sh config.example.json LICENSE LICENSE-COMMERCIAL.md THIRD-PARTY-NOTICES.md; do
 	[ -f "$ROOT_DIR/$required" ] || { echo "missing $ROOT_DIR/$required; run release.sh first" >&2; exit 1; }
 done
 
@@ -38,7 +38,10 @@ for arch do
 	mkdir -p "$dir"
 	install -m 0755 "$ROOT_DIR/$name" "$dir/$name"
 	install -m 0755 "$ROOT_DIR/deploy.sh" "$dir/deploy.sh"
-	install -m 0644 "$ROOT_DIR/config.example.json" "$ROOT_DIR/LICENSE" "$ROOT_DIR/veer-plugins.tar.gz" "$dir/"
+	install -m 0644 "$ROOT_DIR/config.example.json" "$ROOT_DIR/veer-plugins.tar.gz" "$dir/"
+	install -m 0644 "$ROOT_DIR/LICENSE" "$ROOT_DIR/LICENSE-COMMERCIAL.md" "$ROOT_DIR/THIRD-PARTY-NOTICES.md" "$dir/"
+	mkdir -p "$dir/LICENSES"
+	install -m 0644 "$ROOT_DIR"/LICENSES/*.txt "$dir/LICENSES/"
 	printf '%s\n' "$version" >"$dir/VERSION"
 	chmod 0644 "$dir/VERSION"
 	tar -C "$stage" --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" -cf - "$name" |

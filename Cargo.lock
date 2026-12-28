@@ -2827,7 +2827,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-packet-observer"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "veer-plugin",
 ]
