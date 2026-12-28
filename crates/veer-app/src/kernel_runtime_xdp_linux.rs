@@ -62,6 +62,7 @@ use crate::kernel_flow_purge_retry_linux::{
 use crate::kernel_local_nets_linux::{kernel_egress_nat_local_inventory_parts, sync_kernel_egress_nat_local_maps};
 use crate::kernel_map_abi_linux::{validate_present_kernel_map_abi_contracts, xdp_kernel_map_abi_contracts};
 use crate::kernel_nat_port_window_linux::effective_kernel_nat_port_window;
+use crate::kernel_old_banks_linux::KernelOldBanks;
 use crate::kernel_prepared_rule::{build_kernel_prepared_forward_rule_spec, kernel_prepared_addr_from_ipv4_uint32, KernelPreparedAddr, KernelPreparedRuleSpec};
 use crate::kernel_runtime::{
     KernelReconcileGate, KernelReconcileProgressRuntime, KernelRuleApplyResult, KernelRuleApplyResults, KernelRuleRuntime, KernelRuleStats,
@@ -368,6 +369,7 @@ pub struct XdpRuntimeState {
     pub deferred_flows: KernelDeferredFlowRules<PreparedXDPKernelRule>,
     pub flow_prune_state: KernelFlowPruneState,
     pub old_flow_prune_state: KernelFlowPruneState,
+    pub old_banks: KernelOldBanks,
     pub nat_prune_state: KernelNATPruneState,
     pub runtime_map_counts: KernelRuntimeMapCountSnapshot,
 }
@@ -572,6 +574,7 @@ impl XdpKernelRuleRuntime {
         let mut flow_prune_state = st.flow_prune_state.clone();
         let mut old_flow_prune_state = st.old_flow_prune_state.clone();
         let mut nat_prune_state = st.nat_prune_state.clone();
+        let old_banks = st.old_banks;
         let mut stats_correction = st.stats_correction.clone();
         drop(st);
 
@@ -586,8 +589,11 @@ impl XdpKernelRuleRuntime {
                 (false, false) => (0, 0),
             }
         };
-        let (v4_active_budget, v4_old_budget) = split_family_budget(v4_budget, refs.flows_v4.is_some(), refs.flows_old_v4.is_some());
-        let (v6_active_budget, v6_old_budget) = split_family_budget(v6_budget, refs.flows_v6.is_some(), refs.flows_old_v6.is_some());
+        // An old bank out of use holds no flow and takes no budget.
+        let flows_old_v4 = refs.flows_old_v4.filter(|_| old_banks.in_use(XDP_FLOW_MIGRATION_FLAG_V4_OLD));
+        let flows_old_v6 = refs.flows_old_v6.filter(|_| old_banks.in_use(XDP_FLOW_MIGRATION_FLAG_V6_OLD));
+        let (v4_active_budget, v4_old_budget) = split_family_budget(v4_budget, refs.flows_v4.is_some(), flows_old_v4.is_some());
+        let (v6_active_budget, v6_old_budget) = split_family_budget(v6_budget, refs.flows_v6.is_some(), flows_old_v6.is_some());
         let mut corrections: BTreeMap<u32, KernelRuleStats> = BTreeMap::new();
         let mut prune_metrics = KernelFlowPruneMetrics { deleted: pending_flow_purge_deleted, ..Default::default() };
         let mut full_success = true;
@@ -596,9 +602,9 @@ impl XdpKernelRuleRuntime {
         let maintain_err: Option<anyhow::Error> = 'done: {
             let banks = [
                 (refs.flows_v4, refs.nat_bank_v4(), false, v4_active_budget, false),
-                (refs.flows_old_v4, refs.nat_old_bank_v4(), true, v4_old_budget, false),
+                (flows_old_v4, refs.nat_old_bank_v4(), true, v4_old_budget, false),
                 (refs.flows_v6, refs.nat_bank_v6(), false, v6_active_budget, true),
-                (refs.flows_old_v6, refs.nat_old_bank_v6(), true, v6_old_budget, true),
+                (flows_old_v6, refs.nat_old_bank_v6(), true, v6_old_budget, true),
             ];
             for (flows_map, nat, old, budget, v6) in banks {
                 let Some(flows_map) = flows_map else { continue };
@@ -709,6 +715,9 @@ impl XdpKernelRuleRuntime {
         st.old_flow_prune_state = old_flow_prune_state;
         st.nat_prune_state = nat_prune_state;
         st.stats_correction = stats_correction;
+        if let Some(coll) = &source {
+            st.old_banks.settle(coll, KERNEL_XDP_FLOW_MIGRATION_STATE_MAP_NAME, "xdp dataplane");
+        }
         if run_full {
             st.maintenance_state.observe_full(scan_all, full_success, drift_detected);
         }
@@ -1129,12 +1138,17 @@ impl XdpRuntimeState {
         }
         let (current_counts, use_nat_maps) = self.rebuild_counts_locked(&prepared);
         let current_nat_entries = current_counts.nat_entries;
+        let capacities_for = |counts: &KernelRuntimeMapCountSnapshot| self.unheld_map_capacities_locked(&prepared, counts, use_nat_maps);
+        let mut desired_capacities = capacities_for(&current_counts);
+        if self.coll.is_none() {
+            desired_capacities = kernel_hot_restart_map_capacities(KERNEL_ENGINE_XDP, desired_capacities, &hotrestart::spec_layout_fits(&spec), &capacities_for);
+        }
         // A growth the memory does not give waits (not in Go).
         let desired_capacities = kernel_runtime_rebuild_map_capacities(
             "xdp dataplane reconcile",
             self.coll.as_deref(),
             &self.current_map_capacities_locked(),
-            self.unheld_map_capacities_locked(&prepared, &current_counts, use_nat_maps),
+            desired_capacities,
             use_nat_maps,
             &spec,
         );
@@ -1331,19 +1345,31 @@ impl XdpRuntimeState {
                         );
                     }
                 } else {
-                    if present(KERNEL_FLOWS_MAP_NAME_V4) {
-                        plan.live_replacements.push((KERNEL_XDP_FLOWS_OLD_MAP_NAME_V4, KERNEL_FLOWS_MAP_NAME_V4));
-                        plan.flow_migration_flags |= XDP_FLOW_MIGRATION_FLAG_V4_OLD;
-                    }
-                    if present(KERNEL_FLOWS_MAP_NAME_V6) {
-                        plan.live_replacements.push((KERNEL_XDP_FLOWS_OLD_MAP_NAME_V6, KERNEL_FLOWS_MAP_NAME_V6));
-                        plan.flow_migration_flags |= XDP_FLOW_MIGRATION_FLAG_V6_OLD;
-                    }
-                    if current_nat_entries > 0 {
-                        replace(&mut plan, KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V4, KERNEL_NAT_PORTS_MAP_NAME_V4);
-                        replace(&mut plan, KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V6, KERNEL_NAT_PORTS_MAP_NAME_V6);
-                        replace(&mut plan, KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V4, KERNEL_NAT_PEERS_MAP_NAME_V4);
-                        replace(&mut plan, KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V6, KERNEL_NAT_PEERS_MAP_NAME_V6);
+                    // The active maps stay or become the old bank (see the
+                    // TC engine). NAT maps without an entry do not decide:
+                    // they stay when they fit, for what the old programs
+                    // still add until they are replaced, else the new
+                    // collection has its own.
+                    let fits = hotrestart::spec_fits(&spec);
+                    for banks in &hotrestart::FAMILY_BANKS {
+                        let active = &banks.active;
+                        let flows = coll_map(old, active.flows);
+                        if flows.is_none() {
+                            continue;
+                        }
+                        let nat_maps = [active.nat_ports, active.nat_peers].map(|name| (name, coll_map(old, name)));
+                        let nat_stays = plan.use_nat_maps && hotrestart::bank_stays(&nat_maps, &fits);
+                        let stays = hotrestart::bank_stays(&[(active.flows, flows)], &fits) && (nat_stays || current_nat_entries == 0);
+                        let names = if stays { active } else { &banks.old };
+                        replace(&mut plan, names.flows, active.flows);
+                        let take_nat = if stays { nat_stays } else { current_nat_entries > 0 };
+                        if take_nat {
+                            replace(&mut plan, names.nat_ports, active.nat_ports);
+                            replace(&mut plan, names.nat_peers, active.nat_peers);
+                        }
+                        if !stays {
+                            plan.flow_migration_flags |= banks.old_flag;
+                        }
                     }
                 }
             }
@@ -1370,7 +1396,7 @@ impl XdpRuntimeState {
                 }
                 Ok(object_hash) => {
                     let options = kernel_xdp_hot_restart_validation_options(&object_hash, conf.prepare_options.enable_traffic_stats);
-                    match load_xdp_kernel_hot_restart_state(&desired_capacities, &options) {
+                    match load_xdp_kernel_hot_restart_state(&desired_capacities, &options, &hotrestart::spec_fits(&spec)) {
                         Err(err) => {
                             if is_kernel_hot_restart_incompatible(&err) {
                                 log::printf!(
@@ -1695,6 +1721,7 @@ impl XdpRuntimeState {
         };
         self.flow_prune_state.reset();
         self.old_flow_prune_state.reset();
+        self.old_banks = KernelOldBanks::loaded(plan.flow_migration_flags);
         self.nat_prune_state = KernelNATPruneState::default();
         self.last_reconcile_mode = "rebuild".into();
         self.maintenance_state.request_full();
@@ -1822,6 +1849,7 @@ impl XdpRuntimeState {
         self.deferred_flows.reset();
         self.flow_prune_state = KernelFlowPruneState::default();
         self.old_flow_prune_state = KernelFlowPruneState::default();
+        self.old_banks = KernelOldBanks::default();
         self.maintenance_state.reset();
         self.invalidate_runtime_map_count_cache_locked();
         self.invalidate_pressure_state_locked();
@@ -3613,8 +3641,8 @@ pub mod pending {
     };
     pub use crate::kernel_runtime_hotrestart_linux::{
         cleanup_orphan_xdp_kernel_runtime_state, cleanup_stale_xdp_kernel_hot_restart_state, kernel_hot_restart_xdp_metadata_for_hot_restart,
-        kernel_xdp_hot_restart_object_hash, kernel_xdp_hot_restart_validation_options, load_xdp_kernel_hot_restart_state,
-        validate_kernel_hot_restart_map_replacements, KERNEL_NAT_MAP_NAMES, KERNEL_XDP_OBJECT_NAME,
+        kernel_hot_restart_map_capacities, kernel_xdp_hot_restart_object_hash, kernel_xdp_hot_restart_validation_options,
+        load_xdp_kernel_hot_restart_state, validate_kernel_hot_restart_map_replacements, KERNEL_NAT_MAP_NAMES, KERNEL_XDP_OBJECT_NAME,
     };
     pub use crate::kernel_runtime_recovery_linux::xdp_attachment_delete_count;
     pub use crate::kernel_runtime_retry::{same_prepared_xdp_kernel_rule_dataplane, same_prepared_xdp_kernel_rule_flow_continuity};

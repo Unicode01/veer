@@ -2,8 +2,9 @@
 //! kernel_runtime_hotrestart_linux.go, kernel_tc_tcx_linux.go pins): where
 //! a predecessor pins its maps, tail-call holders, programs and tcx links;
 //! the successor's metadata check; which pinned maps a TC or XDP successor
-//! adopts under which names (active banks become `*_old_*` banks when the
-//! predecessor had no old bank); and the map-by-map check against the
+//! adopts under which names (without an old bank in use, an active bank
+//! stays where it is when the successor would create the same maps, else it
+//! becomes the `*_old_*` bank); and the map-by-map check against the
 //! successor's spec, with the flexible-capacity and layout-copy rules.
 //!
 //! Paths, names and rules are the Go daemon's, so a Rust successor adopts
@@ -393,6 +394,65 @@ pub const FLEXIBLE_CAPACITY_MAPS: &[&str] = &[
     NAT_PEERS_OLD_V6,
 ];
 
+/// The maps of one bank of an address family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BankMaps {
+    pub flows: &'static str,
+    pub nat_ports: &'static str,
+    pub nat_peers: &'static str,
+}
+
+/// An address family's active bank, and the old bank those maps become when
+/// a new collection does not keep them ([`bank_stays`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FamilyBanks {
+    pub active: BankMaps,
+    pub old: BankMaps,
+    /// The migration flag of the old bank.
+    pub old_flag: u32,
+}
+
+pub const FAMILY_BANKS: [FamilyBanks; 2] = [
+    FamilyBanks {
+        active: BankMaps { flows: FLOWS_V4, nat_ports: NAT_PORTS_V4, nat_peers: NAT_PEERS_V4 },
+        old: BankMaps { flows: FLOWS_OLD_V4, nat_ports: NAT_PORTS_OLD_V4, nat_peers: NAT_PEERS_OLD_V4 },
+        old_flag: FLOW_MIGRATION_FLAG_V4_OLD,
+    },
+    FamilyBanks {
+        active: BankMaps { flows: FLOWS_V6, nat_ports: NAT_PORTS_V6, nat_peers: NAT_PEERS_V6 },
+        old: BankMaps { flows: FLOWS_OLD_V6, nat_ports: NAT_PORTS_OLD_V6, nat_peers: NAT_PEERS_OLD_V6 },
+        old_flag: FLOW_MIGRATION_FLAG_V6_OLD,
+    },
+];
+
+/// Whether a loaded map is the one a new collection would create under this
+/// name. Not in Go, where an active bank always became the old one.
+pub type MapFits<'a> = &'a dyn Fn(&str, &MapDescriptor) -> bool;
+
+/// The [`MapFits`] of a collection made from `spec` as it stands, with the
+/// capacities and allocation flags the engine gave it.
+pub fn spec_fits(spec: &CollectionSpec) -> impl Fn(&str, &MapDescriptor) -> bool + '_ {
+    |name, actual| spec.maps.get(name).is_some_and(|map| map.descriptor() == *actual)
+}
+
+/// The [`MapFits`] that goes by the layout of the maps in `spec` alone, for
+/// who does not know the capacities the engine will ask for.
+pub fn spec_layout_fits(spec: &CollectionSpec) -> impl Fn(&str, &MapDescriptor) -> bool + '_ {
+    |name, actual| {
+        spec.maps.get(name).is_some_and(|map| {
+            let map = map.descriptor();
+            let flags = layout_flags(map.flags) | actual.flags & ALLOCATION_FLAGS;
+            MapDescriptor { max_entries: actual.max_entries, flags, ..map } == *actual
+        })
+    }
+}
+
+/// How full a map may be, in percent, for its bank to stay: beyond that a
+/// new active bank gives new connections room, as it always did. The
+/// adaptive capacities leave the same room (veer_sys::kernelcap,
+/// ADAPTIVE_MAP_TARGET_USAGE_PCT).
+pub const KEPT_BANK_MAX_USAGE_PCT: u64 = 75;
+
 /// kernelMapLayoutRule: older value sizes that are a prefix of the current
 /// layout, and the successor's maps holding entries under the same keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -653,14 +713,68 @@ mod linux {
         Ok(true)
     }
 
+    /// Whether these maps of one family's active bank stay the active bank
+    /// of the next collection: each is there, is the map that collection
+    /// would create (`fits`), and has room left
+    /// ([`KEPT_BANK_MAX_USAGE_PCT`]). The connections then stay on the fast
+    /// path and no second set of maps is made; the programs of both
+    /// collections use the same maps until the last one is replaced. A map
+    /// that cannot be read does not stay. Not in Go.
+    pub fn bank_stays(maps: &[(&str, Option<&Map>)], fits: MapFits<'_>) -> bool {
+        let has_room = |map: &Map| map.holds_more_than(map.max_entries() as u64 * KEPT_BANK_MAX_USAGE_PCT / 100).is_ok_and(|full| !full);
+        maps.iter().all(|(name, map)| map.is_some_and(|map| fits(name, &map.descriptor())))
+            && maps.iter().all(|(_, map)| map.is_some_and(has_room))
+    }
+
+    /// [`bank_stays`] for the maps of a bank that a predecessor preserved,
+    /// as `find` has them. An XDP predecessor preserves its NAT maps only
+    /// while they hold entries, so they count only when there.
+    pub fn preserved_bank_stays<'a>(bank: &BankMaps, find: &dyn Fn(&str) -> Option<&'a Map>, fits: MapFits<'_>) -> bool {
+        let mut names = vec![bank.flows];
+        if find(bank.nat_ports).is_some() {
+            names.extend([bank.nat_ports, bank.nat_peers]);
+        }
+        let maps: Vec<(&str, Option<&Map>)> = names.into_iter().map(|name| (name, find(name))).collect();
+        bank_stays(&maps, fits)
+    }
+
+    /// Places a family's preserved active maps while no old bank is in use:
+    /// under their own names when the bank stays, else as the successor's
+    /// old bank, whose flag it returns.
+    fn place_active_bank(
+        banks: &FamilyBanks,
+        fits: MapFits<'_>,
+        pinned: &mut BTreeMap<&'static str, Map>,
+        peers: &mut BTreeMap<&'static str, Map>,
+        replacements: &mut BTreeMap<String, Map>,
+    ) -> u32 {
+        let active = &banks.active;
+        let Some(flows) = pinned.remove(active.flows) else { return 0 };
+        let nat_ports = pinned.remove(active.nat_ports);
+        let nat_peers = if nat_ports.is_some() { peers.remove(active.nat_peers) } else { None };
+        let found = [(active.flows, Some(&flows)), (active.nat_ports, nat_ports.as_ref()), (active.nat_peers, nat_peers.as_ref())];
+        let stays = preserved_bank_stays(active, &|name| found.iter().find(|(found, _)| *found == name)?.1, fits);
+        let names = if stays { active } else { &banks.old };
+        for (name, map) in [(names.flows, Some(flows)), (names.nat_ports, nat_ports), (names.nat_peers, nat_peers)] {
+            if let Some(map) = map {
+                replacements.insert(name.to_string(), map);
+            }
+        }
+        if stays {
+            0
+        } else {
+            banks.old_flag
+        }
+    }
+
     /// The active IPv6 banks a successor does not adopt as they are, while
     /// the predecessor's old IPv6 bank holds nothing (`old_v6` false).
     /// Without IPv6 maps wanted (`desired.ipv6` false) and nothing in them,
     /// the successor takes its own placeholders instead, so an upgrade
     /// frees large empty maps without a cold restart. With IPv6 maps wanted
     /// and the predecessor's one-entry placeholders, while its IPv4 banks
-    /// still drain (`draining`), they move to the old IPv6 bank as a
-    /// predecessor's active banks do when nothing drains, and the
+    /// still drain (`draining`), they move to the old IPv6 bank as an
+    /// active bank that does not fit does when nothing drains, and the
     /// successor's active IPv6 banks start empty at full size. True when
     /// the placeholders moved.
     fn settle_active_ipv6_banks(
@@ -729,7 +843,9 @@ mod linux {
 
     /// buildTCKernelHotRestartMapState. None: nothing was preserved; a
     /// HotRestartIncompatible error: the successor starts with fresh maps.
-    pub fn build_tc_state(desired: MapCapacities, source: &dyn MapSource, skip_stats: bool) -> Result<Option<MapState>> {
+    /// `fits`: the maps the successor would create itself (`desired` are
+    /// their capacities).
+    pub fn build_tc_state(desired: MapCapacities, source: &dyn MapSource, skip_stats: bool, fits: MapFits<'_>) -> Result<Option<MapState>> {
         let mut state = MapState { actual: desired, ..MapState::default() };
         let mut loaded_any = false;
         let mut pinned: BTreeMap<&'static str, Map> = BTreeMap::new();
@@ -784,26 +900,13 @@ mod linux {
             state.tc_flow_migration_flags |= FLOW_MIGRATION_FLAG_V6_OLD;
         }
         if !draining {
-            // The predecessor's active banks become the successor's old
-            // banks; the successor starts its active banks empty.
+            // A family's active maps stay, or become the successor's old
+            // bank while its active one starts empty.
             for name in [NAT_PEERS_V4, NAT_PEERS_V6, NAT_PEERS_OLD_V4, NAT_PEERS_OLD_V6] {
                 state.replacements.remove(name);
             }
-            if let (Some(flows), Some(nat)) = (pinned.remove(FLOWS_V4), pinned.remove(NAT_PORTS_V4)) {
-                state.replacements.insert(FLOWS_OLD_V4.into(), flows);
-                state.replacements.insert(NAT_PORTS_OLD_V4.into(), nat);
-                if let Some(peer) = peers.remove(NAT_PEERS_V4) {
-                    state.replacements.insert(NAT_PEERS_OLD_V4.into(), peer);
-                }
-                state.tc_flow_migration_flags |= FLOW_MIGRATION_FLAG_V4_OLD;
-            }
-            if let (Some(flows), Some(nat)) = (pinned.remove(FLOWS_V6), pinned.remove(NAT_PORTS_V6)) {
-                state.replacements.insert(FLOWS_OLD_V6.into(), flows);
-                state.replacements.insert(NAT_PORTS_OLD_V6.into(), nat);
-                if let Some(peer) = peers.remove(NAT_PEERS_V6) {
-                    state.replacements.insert(NAT_PEERS_OLD_V6.into(), peer);
-                }
-                state.tc_flow_migration_flags |= FLOW_MIGRATION_FLAG_V6_OLD;
+            for banks in &FAMILY_BANKS {
+                state.tc_flow_migration_flags |= place_active_bank(banks, fits, &mut pinned, &mut peers, &mut state.replacements);
             }
             // Unused peer maps close here.
         } else {
@@ -823,9 +926,6 @@ mod linux {
             }
         }
         let have_stats = skip_stats || state.old_stats_map.is_some() || state.replacements.contains_key(STATS_V4);
-        if state.tc_flow_migration_flags == 0 {
-            return Err(incompatible("preserved tc map set is incomplete: no flow/nat maps available for migration".into()));
-        }
         if !have_stats {
             return Err(incompatible(format!(
                 "preserved tc map set is incomplete: flows={flows_v4} nat={nat_v4} stats={have_stats}"
@@ -834,8 +934,8 @@ mod linux {
         Ok(Some(state))
     }
 
-    /// buildXDPKernelHotRestartMapState.
-    pub fn build_xdp_state(desired: MapCapacities, source: &dyn MapSource, skip_stats: bool) -> Result<Option<MapState>> {
+    /// buildXDPKernelHotRestartMapState; `fits` as in [`build_tc_state`].
+    pub fn build_xdp_state(desired: MapCapacities, source: &dyn MapSource, skip_stats: bool, fits: MapFits<'_>) -> Result<Option<MapState>> {
         let mut state = MapState { actual: desired, ..MapState::default() };
         let mut loaded_any = false;
         let mut pinned: BTreeMap<&'static str, Map> = BTreeMap::new();
@@ -890,25 +990,8 @@ mod linux {
             for name in [NAT_PEERS_V4, NAT_PEERS_V6, NAT_PEERS_OLD_V4, NAT_PEERS_OLD_V6] {
                 state.replacements.remove(name);
             }
-            if let Some(flows) = pinned.remove(FLOWS_V4) {
-                state.replacements.insert(FLOWS_OLD_V4.into(), flows);
-                state.xdp_flow_migration_flags |= FLOW_MIGRATION_FLAG_V4_OLD;
-                if let Some(nat) = pinned.remove(NAT_PORTS_V4) {
-                    state.replacements.insert(NAT_PORTS_OLD_V4.into(), nat);
-                    if let Some(peer) = peers.remove(NAT_PEERS_V4) {
-                        state.replacements.insert(NAT_PEERS_OLD_V4.into(), peer);
-                    }
-                }
-            }
-            if let Some(flows) = pinned.remove(FLOWS_V6) {
-                state.replacements.insert(FLOWS_OLD_V6.into(), flows);
-                state.xdp_flow_migration_flags |= FLOW_MIGRATION_FLAG_V6_OLD;
-                if let Some(nat) = pinned.remove(NAT_PORTS_V6) {
-                    state.replacements.insert(NAT_PORTS_OLD_V6.into(), nat);
-                    if let Some(peer) = peers.remove(NAT_PEERS_V6) {
-                        state.replacements.insert(NAT_PEERS_OLD_V6.into(), peer);
-                    }
-                }
+            for banks in &FAMILY_BANKS {
+                state.xdp_flow_migration_flags |= place_active_bank(banks, fits, &mut pinned, &mut peers, &mut state.replacements);
             }
         } else {
             if ipv6_placeholder(pinned.get(FLOWS_V6)) {
@@ -1100,17 +1183,8 @@ mod tests {
         assert!(rule.copies(&d(64, 10), &no_prealloc(104, 20)) && rule.copies(&no_prealloc(64, 10), &d(104, 20)));
     }
 
-    #[test]
-    fn replacement_specs_take_the_preserved_size_and_allocation() {
-        let mut spec = CollectionSpec {
-            maps: BTreeMap::new(),
-            programs: BTreeMap::new(),
-            variables: BTreeMap::new(),
-            btf: None,
-            refs: Default::default(),
-            localized_functions: Vec::new(),
-        };
-        let map = |name: &str, flags| crate::spec::MapSpec {
+    fn hash_map(name: &str, flags: u32) -> crate::spec::MapSpec {
+        crate::spec::MapSpec {
             name: name.into(),
             map_type: MapType::HASH,
             key_size: 20,
@@ -1120,9 +1194,35 @@ mod tests {
             pinning: crate::types::PinType::NONE,
             contents: None,
             section: crate::spec::MapSection::Maps,
-        };
-        spec.maps.insert("flows_v4".into(), map("flows_v4", ALLOCATION_FLAGS));
-        spec.maps.insert("nat_ports_v4".into(), map("nat_ports_v4", 0));
+        }
+    }
+
+    #[test]
+    fn a_map_fits_the_spec_that_would_create_it() {
+        let spec = CollectionSpec::of_maps([hash_map("flows_v4", ALLOCATION_FLAGS)]);
+        let own = spec.maps["flows_v4"].descriptor();
+        let (fits, layout_fits) = (spec_fits(&spec), spec_layout_fits(&spec));
+        assert!(fits("flows_v4", &own) && layout_fits("flows_v4", &own));
+        // Another capacity or allocation is another map of the same layout.
+        for other in [MapDescriptor { max_entries: 8192, ..own }, MapDescriptor { flags: 0, ..own }] {
+            assert!(!fits("flows_v4", &other), "{other:?}");
+            assert!(layout_fits("flows_v4", &other), "{other:?}");
+        }
+        let strangers = [
+            MapDescriptor { value_size: 72, ..own },
+            MapDescriptor { key_size: 24, ..own },
+            MapDescriptor { map_type: MapType::LRU_HASH, ..own },
+            MapDescriptor { flags: own.flags | 2, ..own },
+        ];
+        for other in strangers {
+            assert!(!fits("flows_v4", &other) && !layout_fits("flows_v4", &other), "{other:?}");
+        }
+        assert!(!fits("flows_v6", &own) && !layout_fits("flows_v6", &own), "a name the spec lacks");
+    }
+
+    #[test]
+    fn replacement_specs_take_the_preserved_size_and_allocation() {
+        let spec = CollectionSpec::of_maps([hash_map("flows_v4", ALLOCATION_FLAGS), hash_map("nat_ports_v4", 0)]);
         let preserved: BTreeMap<String, MapDescriptor> = [
             ("flows_v4".to_string(), MapDescriptor { map_type: MapType::HASH, key_size: 20, value_size: 104, max_entries: 65536, flags: 0 }),
             ("nat_ports_v4".to_string(), MapDescriptor { map_type: MapType::HASH, key_size: 20, value_size: 104, max_entries: 8, flags: ALLOCATION_FLAGS }),

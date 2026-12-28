@@ -382,12 +382,18 @@ mod linux {
         /// its IPv6 maps, so every preserved IPv6 map is checked and
         /// reported (a successor without IPv6 rules may take its own
         /// placeholders instead of empty ones, which never makes it cold).
+        /// The capacities it will want depend on its config, its rules and
+        /// the host, so an active bank that differs in its capacities alone
+        /// is reported as kept; it may become the old bank instead, which is
+        /// no colder.
         fn build_state(&self, source: &dyn MapSource) -> Result<Option<KernelHotRestartMapState>> {
             let desired = KernelMapCapacities { ipv6: true, ..Default::default() };
+            let spec = self.spec.as_ref().ok_or_else(|| anyhow!("collection spec is missing"))?;
+            let fits = hotrestart::spec_layout_fits(spec);
             if self.engine == KERNEL_ENGINE_XDP {
-                return build_xdp_kernel_hot_restart_map_state(&desired, source, self.skip_stats);
+                return build_xdp_kernel_hot_restart_map_state(&desired, source, self.skip_stats, &fits);
             }
-            build_tc_kernel_hot_restart_map_state(&desired, source, self.skip_stats)
+            build_tc_kernel_hot_restart_map_state(&desired, source, self.skip_stats, &fits)
         }
 
         /// Go `layoutRules`: TC copies grown flow values, XDP none.
@@ -661,7 +667,7 @@ mod linux {
 
     /// Go `resolveHotRestartLiveMaps`: which of an engine's live maps plays
     /// which role. A map keeps the name it was created with, and a
-    /// successor adopts the active banks it inherits as its old banks, so
+    /// successor may adopt an active bank it inherits as its old bank, so
     /// after a hot restart both maps of a bank pair can carry the active
     /// name. The newer map, with the higher id, is then the active bank: an
     /// old bank is always a former active bank or a placeholder named as an

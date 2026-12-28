@@ -936,6 +936,14 @@ Entry: `reconcileWithPluginCatalog` (`kernel_runtime_linux.go:903-1776`).
   at their current capacity (`:1171-1242`). `stats_v4` is reused if large
   enough, else copied (`:1269-1283`). Without a collection, the hot-restart
   state is loaded instead (section 6.5).
+- Rust, since 2026-12-28: with no migration in progress, a family's active
+  maps stay the active maps of the new collection when that would create the
+  same ones (`bank_stays`, `crates/veer-ebpf/src/hotrestart.rs`): each map
+  has the descriptor of the sized spec, capacity and `BPF_F_NO_PREALLOC`
+  included, and is at most 75 % full. Both generations of programs then use
+  the same maps while the attachments are switched. Only a family that does
+  not fit becomes the old bank. The XDP engine decides by the flow map alone
+  while no NAT entry exists.
 - Rust, since 2026-12-28: a rebuild starts over with empty maps to grow them
   only while no flow exists (`kernel_runtime_can_grow_maps_when_idle`). Go
   asked only the map that was to grow, so larger NAT maps without an entry
@@ -959,6 +967,13 @@ Entry: `reconcileWithPluginCatalog` (`kernel_runtime_linux.go:903-1776`).
   old bank that pruning emptied is simply ignored at the next rebuild/hot
   restart (`tcOldFlowMigrationFlagsFromRuntimeMapRefs` counts entries,
   `kernel_runtime_linux.go:3837-3858`).
+- Rust, since 2026-12-28: the maintenance clears a family's flag after two
+  passes in a row found its old flow bank empty (`KernelOldBanks::settle`,
+  `kernel_old_banks_linux.rs`). That is safe because the programs add to an
+  old bank only for a flow they just found there. Entries are never moved
+  from an old bank to the active one: BPF has no compare-and-swap on the
+  entry between the two lookups, and a flow's front, reply, `nat_peers` and
+  `nat_ports` entries would have to move together.
 - When adopted banks are smaller than desired the runtime is "degraded"
   (`hot_restart` or `live_preserve`, `kernel_runtime_degraded_linux.go:17-21`;
   set at `kernel_runtime_linux.go:1748-1754`); an idle degraded runtime is
@@ -1282,7 +1297,12 @@ state, load with fresh maps (`kernel_runtime_linux.go:1293-1323,1388-1404`).
      (`:1482-1500`);
    - if it **had** an old bank, both banks are adopted under their own names
      at their preserved capacities (`:1501-1512`), runtime marked degraded if
-     smaller than desired.
+     smaller than desired;
+   - Rust, since 2026-12-28: without an old bank, the active maps of a family
+     are adopted under their own names when they fit (5.2), also by the XDP
+     engine. The desired capacities are those for the predecessor's live
+     counts when its maps grew to just that size
+     (`kernel_hot_restart_map_capacities`).
    - predecessor attachments from `tc_attachments`: cls_bpf positions become
      filter keys; tcx positions are opened from their link pins
      (`kernelAttachmentsFromHotRestartMetadata`, `:173-196`;

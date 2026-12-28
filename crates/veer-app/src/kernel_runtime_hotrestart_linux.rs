@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Result};
 use sha2::{Digest, Sha256};
-use veer_ebpf::hotrestart::{self, LayoutRule, MapSource, TcPosition};
+use veer_ebpf::hotrestart::{self, LayoutRule, MapFits, MapSource, TcPosition};
 use veer_ebpf::layout_copy::LayoutCopy;
 use veer_ebpf::netlink as tcnl;
 use veer_ebpf::{CollectionSpec, Map, MapDescriptor};
@@ -45,6 +45,10 @@ use crate::kernel_runtime_linux::{
     KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V6, KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V4, KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V6,
 };
 use crate::kernel_runtime_log::{kernel_rule_log_kind, kernel_rule_log_owner_id};
+use crate::kernel_runtime_view_linux::{
+    count_kernel_runtime_flow_entries_exact, count_kernel_runtime_nat_entries_exact, kernel_runtime_map_refs_by_name, KernelRuntimeMapCountSnapshot,
+    KernelRuntimeMapEngine,
+};
 use crate::kernel_tc_tcx_linux::{close_kernel_tcx_attachments, detach_kernel_tcx_predecessor_links, load_kernel_tcx_predecessor_attachment};
 use crate::kernel_runtime_xdp_linux::{detach_xdp_attachment, XdpAttachment, XdpRuntimeState, EMBEDDED_FORWARD_XDP_OBJECT};
 use crate::model::{KernelHotRestartCandidateRule, KernelHotRestartFlowPurgeDescriptor, KernelHotRestartMetadata, KernelHotRestartTCAttachment, KernelHotRestartXDPAttachment, Rule};
@@ -964,25 +968,85 @@ fn loader_capacities(c: &KernelMapCapacities) -> veer_ebpf::capacity::MapCapacit
 }
 
 /// Go `buildTCKernelHotRestartMapState` (veer-ebpf's `build_tc_state`).
-pub fn build_tc_kernel_hot_restart_map_state(desired: &KernelMapCapacities, source: &dyn MapSource, skip_stats: bool) -> Result<Option<KernelHotRestartMapState>> {
-    Ok(hotrestart::build_tc_state(loader_capacities(desired), source, skip_stats)?.map(KernelHotRestartMapState::from_map_state))
+/// `fits`: the maps the successor would create itself, which it takes over
+/// under their own names (not in Go).
+pub fn build_tc_kernel_hot_restart_map_state(
+    desired: &KernelMapCapacities,
+    source: &dyn MapSource,
+    skip_stats: bool,
+    fits: MapFits<'_>,
+) -> Result<Option<KernelHotRestartMapState>> {
+    Ok(hotrestart::build_tc_state(loader_capacities(desired), source, skip_stats, fits)?.map(KernelHotRestartMapState::from_map_state))
 }
 
-/// Go `buildXDPKernelHotRestartMapState` (veer-ebpf's `build_xdp_state`).
-pub fn build_xdp_kernel_hot_restart_map_state(desired: &KernelMapCapacities, source: &dyn MapSource, skip_stats: bool) -> Result<Option<KernelHotRestartMapState>> {
-    Ok(hotrestart::build_xdp_state(loader_capacities(desired), source, skip_stats)?.map(KernelHotRestartMapState::from_map_state))
+/// Go `buildXDPKernelHotRestartMapState` (veer-ebpf's `build_xdp_state`);
+/// `fits` as in [`build_tc_kernel_hot_restart_map_state`].
+pub fn build_xdp_kernel_hot_restart_map_state(
+    desired: &KernelMapCapacities,
+    source: &dyn MapSource,
+    skip_stats: bool,
+    fits: MapFits<'_>,
+) -> Result<Option<KernelHotRestartMapState>> {
+    Ok(hotrestart::build_xdp_state(loader_capacities(desired), source, skip_stats, fits)?.map(KernelHotRestartMapState::from_map_state))
+}
+
+/// The capacities a successor gives its maps. It has no maps to count, so
+/// `desired` is what the engine wants without a connection. When the maps
+/// its predecessor left are larger, and the engine would give maps with
+/// their connections (`for_counts`) just that size, they grew under load
+/// and still need it: the successor then wants that size too, and keeps
+/// them. Otherwise the busiest engines would go back to small maps at every
+/// hot restart, with all their connections in the old bank. Maps it could
+/// not keep (`fits` goes by their layout) are no reason for that size: they
+/// stay beside the new ones, which then start small and grow when needed,
+/// if the memory is there. Not in Go.
+pub fn kernel_hot_restart_map_capacities(
+    engine: &str,
+    desired: KernelMapCapacities,
+    fits: MapFits<'_>,
+    for_counts: &dyn Fn(&KernelRuntimeMapCountSnapshot) -> KernelMapCapacities,
+) -> KernelMapCapacities {
+    if !kernel_hot_restart_state_exists(engine) {
+        return desired;
+    }
+    let source = pinned_kernel_hot_restart_map_source(engine);
+    // The flow and NAT maps of both banks and families.
+    let maps: BTreeMap<&str, Map> =
+        hotrestart::FLEXIBLE_CAPACITY_MAPS.iter().filter_map(|name| Some((*name, source.load(name).ok().flatten()?))).collect();
+    let capacity = |name: &str| maps.get(name).map(|m| m.max_entries() as i64);
+    let active = &hotrestart::FAMILY_BANKS[0].active;
+    let (flows, nat) = (capacity(active.flows).unwrap_or(0), capacity(active.nat_ports));
+    if flows <= desired.flows && nat.unwrap_or(0) <= desired.nat_ports {
+        return desired;
+    }
+    let refs = kernel_runtime_map_refs_by_name(KernelRuntimeMapEngine::Unknown, &|name| maps.get(name));
+    let (Ok(flows_entries), Ok(nat_entries)) = (count_kernel_runtime_flow_entries_exact(&refs), count_kernel_runtime_nat_entries_exact(&refs)) else {
+        return desired;
+    };
+    let grown = for_counts(&KernelRuntimeMapCountSnapshot { flows_entries, nat_entries, ..Default::default() });
+    let same_size = grown.flows == flows && nat.is_none_or(|nat| nat == grown.nat_ports);
+    if same_size && hotrestart::preserved_bank_stays(active, &|name| maps.get(name), fits) {
+        grown
+    } else {
+        desired
+    }
 }
 
 /// Go `loadTCKernelHotRestartState`: the pinned TC handoff, validated; None
-/// when there is none.
-pub fn load_tc_kernel_hot_restart_state(desired: &KernelMapCapacities, opts: &KernelHotRestartValidationOptions) -> Result<Option<KernelHotRestartMapState>> {
+/// when there is none. `fits` as in
+/// [`build_tc_kernel_hot_restart_map_state`].
+pub fn load_tc_kernel_hot_restart_state(
+    desired: &KernelMapCapacities,
+    opts: &KernelHotRestartValidationOptions,
+    fits: MapFits<'_>,
+) -> Result<Option<KernelHotRestartMapState>> {
     if !kernel_hot_restart_state_exists(KERNEL_ENGINE_TC) {
         return Ok(None);
     }
     let meta = read_kernel_hot_restart_metadata(KERNEL_ENGINE_TC).map_err(|err| err.context("read tc hot restart metadata"))?;
     validate_kernel_hot_restart_metadata_with_options(&meta, opts).map_err(|err| err.context("validate tc hot restart metadata"))?;
     let skip_stats = kernel_hot_restart_skip_stats_requested();
-    let Some(mut state) = build_tc_kernel_hot_restart_map_state(desired, &pinned_kernel_hot_restart_map_source(KERNEL_ENGINE_TC), skip_stats)? else {
+    let Some(mut state) = build_tc_kernel_hot_restart_map_state(desired, &pinned_kernel_hot_restart_map_source(KERNEL_ENGINE_TC), skip_stats, fits)? else {
         return Ok(None);
     };
     state.predecessor_attachments = kernel_attachments_from_hot_restart_metadata(meta.tc_attachments.as_slice());
@@ -994,15 +1058,20 @@ pub fn load_tc_kernel_hot_restart_state(desired: &KernelMapCapacities, opts: &Ke
     Ok(Some(state))
 }
 
-/// Go `loadXDPKernelHotRestartState`.
-pub fn load_xdp_kernel_hot_restart_state(desired: &KernelMapCapacities, opts: &KernelHotRestartValidationOptions) -> Result<Option<KernelHotRestartMapState>> {
+/// Go `loadXDPKernelHotRestartState`; `fits` as in
+/// [`load_tc_kernel_hot_restart_state`].
+pub fn load_xdp_kernel_hot_restart_state(
+    desired: &KernelMapCapacities,
+    opts: &KernelHotRestartValidationOptions,
+    fits: MapFits<'_>,
+) -> Result<Option<KernelHotRestartMapState>> {
     if !kernel_hot_restart_state_exists(KERNEL_ENGINE_XDP) {
         return Ok(None);
     }
     let meta = read_kernel_hot_restart_metadata(KERNEL_ENGINE_XDP).map_err(|err| err.context("read xdp hot restart metadata"))?;
     validate_kernel_hot_restart_metadata_with_options(&meta, opts).map_err(|err| err.context("validate xdp hot restart metadata"))?;
     let skip_stats = kernel_hot_restart_skip_stats_requested();
-    let Some(state) = build_xdp_kernel_hot_restart_map_state(desired, &pinned_kernel_hot_restart_map_source(KERNEL_ENGINE_XDP), skip_stats)? else {
+    let Some(state) = build_xdp_kernel_hot_restart_map_state(desired, &pinned_kernel_hot_restart_map_source(KERNEL_ENGINE_XDP), skip_stats, fits)? else {
         return Ok(None);
     };
     if skip_stats {

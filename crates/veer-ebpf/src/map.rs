@@ -437,6 +437,26 @@ impl Map {
         }
     }
 
+    /// Whether the map holds more than `limit` entries; reads no further.
+    /// Not in cilium. In a hash map the kernel starts over when the entry it
+    /// goes on from was just deleted, so the answer may then be yes early.
+    pub fn holds_more_than(&self, limit: u64) -> Result<bool> {
+        let (mut key, mut next) = (vec![0u8; self.key_size as usize], vec![0u8; self.key_size as usize]);
+        let mut count = 0;
+        loop {
+            match self.next_key_raw((count > 0).then_some(key.as_slice()), &mut next) {
+                Ok(()) => {}
+                Err(err) if err.is_key_not_exist() => return Ok(false),
+                Err(err) => return Err(err),
+            }
+            count += 1;
+            if count > limit {
+                return Ok(true);
+            }
+            std::mem::swap(&mut key, &mut next);
+        }
+    }
+
     fn is_fd_map(&self) -> bool {
         matches!(
             self.map_type,

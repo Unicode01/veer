@@ -95,7 +95,7 @@ The dataplane list also names other points the loader has to reproduce exactly:
 - Objects are compiled with `-mcpu=v1`; maps use the old 20-byte `SEC("maps")` definition; one `SEC("xdp")` contains several programs.
 - Besides folding the settings, all calls of `ktime_get_ns` in the TC programs are replaced by `ktime_get_coarse_ns`.
 - The kfunc relocations of the veer_kfuncs module have to be handled: the BTF ids come from the module's BTF and are passed in through fd_array.
-- Replacing maps must be able to give any fd to a map of any name. In a hot restart, the flows, nat_ports and nat_peers the predecessor is using are taken over as the old bank under names of the form `*_old_*`, with a migration flag and an override of the capacity.
+- Replacing maps must be able to give any fd to a map of any name. In a hot restart, the flows, nat_ports and nat_peers the predecessor is using are taken over under their own names when they are the maps the successor would create, else as the old bank under names of the form `*_old_*`, with a migration flag and an override of the capacity.
 - The handover of attachments must not interrupt traffic:
   - cls_bpf filters are replaced in place on the same ifindex, parent, priority (forward 20/21, reply 10/11), handle (forward 10/11, reply 20/21) and protocol;
   - tcx links are pinned and updated in place by their priority anchors;

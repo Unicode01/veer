@@ -708,7 +708,8 @@ mod linux {
         hotrestart::validate_metadata(&meta, engine, "", hotrestart::tc_compat_token(stats))?;
         let skip_stats = hotrestart::skip_stats_requested();
         let source = PinnedSource::new(engine);
-        let mut state = hotrestart::build_tc_state(desired, &source, skip_stats)?.ok_or_else(|| err!("nothing preserved"))?;
+        // Always through the old bank: what this measures.
+        let mut state = hotrestart::build_tc_state(desired, &source, skip_stats, &|_, _| false)?.ok_or_else(|| err!("nothing preserved"))?;
         println!(
             "ADOPT plan migration_flags={:#x} actual_flows={} actual_nat={} old_stats_map={} replacements={:?}",
             state.tc_flow_migration_flags,

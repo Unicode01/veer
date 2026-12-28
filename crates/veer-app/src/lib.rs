@@ -113,6 +113,8 @@ pub mod kernel_nat_port_window_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_nptv6_linux;
 #[cfg(target_os = "linux")]
+pub mod kernel_old_banks_linux;
+#[cfg(target_os = "linux")]
 pub mod kernel_tcp_latency_linux;
 #[cfg(target_os = "linux")]
 pub mod kernel_prepared_rule;
@@ -300,6 +302,9 @@ mod kernel_ipv6_maps_root_tests;
 mod kernel_idle_reply_root_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod kernel_map_growth_root_tests;
+/// What a rebuild does with the flow and NAT maps, on both engines.
+#[cfg(all(test, target_os = "linux"))]
+mod kernel_old_banks_root_tests;
 /// The firewall plugin program tests: BPF_PROG_TEST_RUN against
 /// plugins/firewall's firewall.o (group 4f).
 #[cfg(all(test, target_os = "linux"))]

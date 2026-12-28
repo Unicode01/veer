@@ -116,7 +116,9 @@ fn root_ipv6_maps_are_placeholders_until_an_ipv6_rule_sizes_them_live() {
     client.wait_ready();
     std::thread::sleep(Duration::from_secs(1));
 
+    let flows_v4 = map_id(&rt, KERNEL_FLOWS_MAP_NAME_V4);
     reconcile(&rt, &[v4.clone(), v6.clone()], "IPv4 and IPv6");
+    assert_eq!(map_id(&rt, KERNEL_FLOWS_MAP_NAME_V4), flows_v4, "the IPv4 maps, whose size stays, go on");
     let sizes = ipv6_map_sizes(&rt);
     assert!(sizes.iter().all(|size| *size > 1), "IPv6 maps with an IPv6 rule: {IPV6_MAPS:?} = {sizes:?}, want sized");
     let view = rt.snapshot_runtime_view_with_force(true);
@@ -162,13 +164,16 @@ fn root_ipv6_maps_are_sized_while_the_ipv4_banks_drain() {
     client.wait_ready();
     std::thread::sleep(Duration::from_secs(1));
 
-    // A rules map that must grow rebuilds the collection: the active IPv4
-    // banks become old banks that drain, the IPv6 maps stay placeholders.
+    // A rules map that must grow rebuilds the collection. Its flow maps have
+    // another size, so the active IPv4 banks become old banks that drain;
+    // the IPv6 maps stay placeholders.
     let rules_capacity = rt.coll().maps[KERNEL_RULES_MAP_NAME].max_entries() as i64;
+    let flows_capacity = rt.coll().maps[KERNEL_FLOWS_MAP_NAME_V4].max_entries() as i64;
     {
         let mut st = rt.0.state.lock();
         let mut conf = (*st.conf).clone();
         conf.rules_map_limit = rules_capacity * 2;
+        conf.flows_map_limit = flows_capacity / 2;
         st.conf = Arc::new(conf);
     }
     reconcile(&rt, &[v4.clone(), v4_other.clone()], "two IPv4 rules, larger rules map");
@@ -178,6 +183,7 @@ fn root_ipv6_maps_are_sized_while_the_ipv4_banks_drain() {
     assert_eq!(ipv6_map_sizes(&rt), vec![1; 4], "IPv6 maps after an IPv4 rebuild: {IPV6_MAPS:?}");
     assert!(!view.ipv6_maps && !view.degraded, "view = {view:?}, want placeholders and not degraded");
     let (flows_v4, flows_old_v4) = (map_id(&rt, KERNEL_FLOWS_MAP_NAME_V4), map_id(&rt, KERNEL_TC_FLOWS_OLD_MAP_NAME_V4));
+    assert_eq!(rt.coll().maps[KERNEL_TC_FLOWS_OLD_MAP_NAME_V4].max_entries() as i64, flows_capacity, "the IPv4 connection's maps are the old bank");
     let placeholder_v6 = map_id(&rt, KERNEL_FLOWS_MAP_NAME_V6);
     std::thread::sleep(Duration::from_secs(1));
 

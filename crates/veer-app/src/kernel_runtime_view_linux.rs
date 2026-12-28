@@ -1592,9 +1592,13 @@ pub fn kernel_runtime_map_engine_from_names(has_map: &dyn Fn(&str) -> bool, has_
 /// they are placeholders ([`KernelRuntimeMapRefs::without_ipv6_placeholders`]).
 pub fn kernel_runtime_map_refs_from_collection(coll: Option<&Collection>) -> KernelRuntimeMapRefs<'_> {
     let Some(c) = coll else { return KernelRuntimeMapRefs::default() };
-    let m = |name: &str| c.maps.get(name);
-    let refs = KernelRuntimeMapRefs {
-        engine: kernel_runtime_map_engine_from_collection(coll),
+    kernel_runtime_map_refs_by_name(kernel_runtime_map_engine_from_collection(coll), &|name| c.maps.get(name)).without_ipv6_placeholders()
+}
+
+/// The refs to the maps `m` finds by name.
+pub fn kernel_runtime_map_refs_by_name<'a>(engine: KernelRuntimeMapEngine, m: &dyn Fn(&str) -> Option<&'a Map>) -> KernelRuntimeMapRefs<'a> {
+    KernelRuntimeMapRefs {
+        engine,
         rules_v4: m(KERNEL_RULES_MAP_NAME_V4),
         rules_v6: m(KERNEL_RULES_MAP_NAME_V6),
         flows_v4: m(KERNEL_FLOWS_MAP_NAME_V4),
@@ -1612,8 +1616,7 @@ pub fn kernel_runtime_map_refs_from_collection(coll: Option<&Collection>) -> Ker
         occupancy: m(KERNEL_OCCUPANCY_MAP_NAME),
         tc_flow_migration_state: m(KERNEL_TC_FLOW_MIGRATION_STATE_MAP_NAME),
         xdp_flow_migration_state: m(KERNEL_XDP_FLOW_MIGRATION_STATE_MAP_NAME),
-    };
-    refs.without_ipv6_placeholders()
+    }
 }
 
 /// Whether the collection's IPv6 rule, flow and NAT maps are sized for

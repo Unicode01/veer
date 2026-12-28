@@ -95,7 +95,7 @@ aya 的高层加载器是一条固定流水线，前两项都不支持。libbpf-
 - 对象用 `-mcpu=v1` 编译；map 用旧式的 20 字节 `SEC("maps")` 定义；一个 `SEC("xdp")` 里有多个程序。
 - 除了设置值折叠，TC 程序里所有 `ktime_get_ns` 调用都要换成 `ktime_get_coarse_ns`。
 - 要处理 veer_kfuncs 模块的 kfunc 重定位：BTF id 来自模块 BTF，通过 fd_array 传入。
-- map 替换要能把任意 fd 交给任意名字的 map。热重启时，前任正在用的 flows、nat_ports、nat_peers 会以 `*_old_*` 的名字接管为旧 bank，并带有迁移标志和容量覆盖。
+- map 替换要能把任意 fd 交给任意名字的 map。热重启时，前任正在用的 flows、nat_ports、nat_peers 如果正是新进程要建的 map，就按原名接管，否则以 `*_old_*` 的名字接管为旧 bank，并带有迁移标志和容量覆盖。
 - 挂载交接要做到不断流：
   - cls_bpf 过滤器在同一 ifindex、parent、优先级（转发 20/21，回包 10/11）、handle（转发 10/11，回包 20/21）和协议上原地替换；
   - tcx link 是 pin 住的，按优先级锚点原地更新；

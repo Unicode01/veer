@@ -20,9 +20,16 @@ use crate::kernel_runtime_linux::{
 };
 use crate::kernel_runtime_xdp_linux::{load_embedded_xdp_collection_spec, new_xdp_kernel_rule_runtime, PreparedXDPKernelRule, XDP_FLOW_MIGRATION_FLAG_V6_OLD};
 
-fn smoke_spec(mut spec: CollectionSpec) -> CollectionSpec {
-    veer_ebpf::capacity::apply_map_capacities(&mut spec, veer_ebpf::capacity::MapCapacities::SMOKE, true, &veer_ebpf::capacity::MapNames::kernel())
-        .expect("size the maps");
+use veer_ebpf::capacity::MapCapacities;
+
+fn smoke_spec(spec: CollectionSpec) -> CollectionSpec {
+    sized_spec(spec, MapCapacities::SMOKE.flows)
+}
+
+/// The smoke capacities with this many flows.
+fn sized_spec(mut spec: CollectionSpec, flows: i64) -> CollectionSpec {
+    let capacities = MapCapacities { flows, ..MapCapacities::SMOKE };
+    veer_ebpf::capacity::apply_map_capacities(&mut spec, capacities, true, &veer_ebpf::capacity::MapNames::kernel()).expect("size the maps");
     spec
 }
 
@@ -89,8 +96,8 @@ fn root_tc_runtime_hands_off_its_maps_and_a_successor_adopts_them() {
     let checks_with_table = new_hot_restart_engine_checks(with_table, false).unwrap();
     let live_with_table = checks_with_table[0].run(&mut |pid| daemons.discover(pid));
     assert_eq!(live_with_table.verdict, HOT_RESTART_VERDICT_HOT, "{live_with_table:?}");
-    let flows = live.maps.iter().find(|m| m.name == KERNEL_TC_FLOWS_OLD_MAP_NAME_V4).expect("flows_v4 adopted as the old bank");
-    assert_eq!(flows.from, KERNEL_FLOWS_MAP_NAME);
+    let flows = live.maps.iter().find(|m| m.name == KERNEL_FLOWS_MAP_NAME).expect("flows_v4 stays the active bank");
+    assert!(flows.compatible && flows.from.is_empty(), "{flows:?}");
     drop(daemons);
 
     // The close with the marker hands off.
@@ -121,27 +128,38 @@ fn root_tc_runtime_hands_off_its_maps_and_a_successor_adopts_them() {
     let pinned = checks[0].run(&mut |_| panic!("no daemon runs"));
     assert_eq!((pinned.source.as_str(), pinned.verdict.as_str()), (HOT_RESTART_SOURCE_PINNED, HOT_RESTART_VERDICT_HOT), "{pinned:?}");
 
-    // The successor adopts the predecessor's active banks as its old banks
-    // and finds the flow there.
+    // A successor that wants the same maps goes on with the predecessor's
+    // active banks; one that wants more flows adopts them as its old banks.
+    // Both find the flow.
     assert_eq!(
         read_kernel_hot_restart_flow_purge_targets(KERNEL_ENGINE_TC),
         [KernelFlowPurgeTarget { rule_id: 5, rule_revision: 9, if_index: 0 }].into()
     );
-    let desired = KernelMapCapacities { rules: 64, flows: 128, nat_ports: 64, ipv6: true };
-    let mut state =
-        load_tc_kernel_hot_restart_state(&desired, &kernel_tc_hot_restart_validation_options("other", false)).unwrap().expect("a handoff");
-    assert_eq!(state.tc_flow_migration_flags & TC_FLOW_MIGRATION_FLAG_V4_OLD, TC_FLOW_MIGRATION_FLAG_V4_OLD);
-    assert_eq!(state.predecessor_attachments.len(), 1);
-    state.plan_layout_copies(&spec, hotrestart::FLEXIBLE_CAPACITY_MAPS, &hotrestart::tc_layout_rule).unwrap();
-    assert!(state.layout_copies.is_empty(), "the same layout is adopted, not copied");
-    let replacements: HashMap<String, &Map> = state.replacements.iter().map(|(name, m)| (name.clone(), m)).collect();
-    let load_spec = hotrestart::spec_with_replacement_capacities(&spec, &state.capacity_sources(&replacements)).unwrap();
-    let successor = Collection::new_with_options(&load_spec, &CollectionOptions::kernel(replacements)).expect("load with the adopted maps");
-    let adopted: TcFlowValueV4 = successor.maps[KERNEL_TC_FLOWS_OLD_MAP_NAME_V4].lookup(&flow_key()).unwrap();
-    assert_eq!((adopted.rule_id, adopted.nat_port), (7, 20001));
-    assert!(successor.maps[KERNEL_FLOWS_MAP_NAME].lookup::<TcFlowKeyV4, TcFlowValueV4>(&flow_key()).unwrap_err().is_key_not_exist());
-    drop(successor);
-    state.close();
+    let same = KernelMapCapacities { rules: 64, flows: 128, nat_ports: 64, ipv6: true };
+    let old_banks = TC_FLOW_MIGRATION_FLAG_V4_OLD | TC_FLOW_MIGRATION_FLAG_V6_OLD;
+    for (desired, flags, holder, empty) in [
+        (same, 0, KERNEL_FLOWS_MAP_NAME, KERNEL_TC_FLOWS_OLD_MAP_NAME_V4),
+        (KernelMapCapacities { flows: 256, ..same }, old_banks, KERNEL_TC_FLOWS_OLD_MAP_NAME_V4, KERNEL_FLOWS_MAP_NAME),
+    ] {
+        let spec = sized_spec(load_embedded_kernel_collection_spec(false).unwrap(), desired.flows);
+        let mut state = load_tc_kernel_hot_restart_state(&desired, &kernel_tc_hot_restart_validation_options("other", false), &hotrestart::spec_fits(&spec))
+            .unwrap()
+            .expect("a handoff");
+        assert_eq!(state.tc_flow_migration_flags, flags, "{desired:?}");
+        assert_eq!(state.predecessor_attachments.len(), 1);
+        state.plan_layout_copies(&spec, hotrestart::FLEXIBLE_CAPACITY_MAPS, &hotrestart::tc_layout_rule).unwrap();
+        assert!(state.layout_copies.is_empty(), "the same layout is adopted, not copied");
+        let replacements: HashMap<String, &Map> = state.replacements.iter().map(|(name, m)| (name.clone(), m)).collect();
+        let load_spec = hotrestart::spec_with_replacement_capacities(&spec, &state.capacity_sources(&replacements)).unwrap();
+        let successor = Collection::new_with_options(&load_spec, &CollectionOptions::kernel(replacements)).expect("load with the adopted maps");
+        let adopted: TcFlowValueV4 = successor.maps[holder].lookup(&flow_key()).unwrap();
+        assert_eq!((adopted.rule_id, adopted.nat_port), (7, 20001), "{desired:?}");
+        assert!(successor.maps[empty].lookup::<TcFlowKeyV4, TcFlowValueV4>(&flow_key()).unwrap_err().is_key_not_exist(), "{desired:?}");
+        assert_eq!(successor.maps[KERNEL_FLOWS_MAP_NAME].max_entries() as i64, desired.flows);
+        assert_eq!(successor.maps[KERNEL_TC_FLOWS_OLD_MAP_NAME_V4].max_entries(), if flags == 0 { 1 } else { 128 }, "{desired:?}");
+        drop(successor);
+        state.close();
+    }
 
     // Dropping the handoff detaches the (never made) filter and clears the
     // state.
@@ -187,20 +205,27 @@ fn root_xdp_runtime_hands_off_its_maps_and_a_successor_adopts_them() {
     let pinned = checks[1].run(&mut |_| panic!("no daemon runs"));
     assert_eq!((pinned.source.as_str(), pinned.verdict.as_str()), (HOT_RESTART_SOURCE_PINNED, HOT_RESTART_VERDICT_HOT), "{pinned:?}");
 
-    let desired = KernelMapCapacities { rules: 64, flows: 128, nat_ports: 0, ipv6: true };
-    let mut state =
-        load_xdp_kernel_hot_restart_state(&desired, &kernel_xdp_hot_restart_validation_options("other", false)).unwrap().expect("a handoff");
-    // Both active banks (flows_v6 is pinned whenever the object has it)
-    // become old banks.
-    assert_eq!(state.xdp_flow_migration_flags, XDP_FLOW_MIGRATION_FLAG_V4_OLD | XDP_FLOW_MIGRATION_FLAG_V6_OLD);
-    validate_kernel_hot_restart_map_replacements(&spec, &state.replacements, hotrestart::FLEXIBLE_CAPACITY_MAPS).unwrap();
-    let replacements: HashMap<String, &Map> = state.replacements.iter().map(|(name, m)| (name.clone(), m)).collect();
-    let load_spec = hotrestart::spec_with_replacement_capacities(&spec, &state.capacity_sources(&replacements)).unwrap();
-    let successor = Collection::new_with_options(&load_spec, &CollectionOptions::kernel(replacements)).expect("load with the adopted maps");
-    let adopted: XdpFlowValueV4 = successor.maps[KERNEL_XDP_FLOWS_OLD_MAP_NAME_V4].lookup(&flow_key()).unwrap();
-    assert_eq!((adopted.rule_id, adopted.nat_port), (3, 20002));
-    drop(successor);
-    state.close();
+    // Both active banks (flows_v6 is pinned whenever the object has it) stay
+    // for a successor that wants the same maps, else they become old banks.
+    let same = KernelMapCapacities { rules: 64, flows: 128, nat_ports: 0, ipv6: true };
+    let old_banks = XDP_FLOW_MIGRATION_FLAG_V4_OLD | XDP_FLOW_MIGRATION_FLAG_V6_OLD;
+    for (desired, flags, holder) in
+        [(same, 0, KERNEL_FLOWS_MAP_NAME), (KernelMapCapacities { flows: 256, ..same }, old_banks, KERNEL_XDP_FLOWS_OLD_MAP_NAME_V4)]
+    {
+        let spec = sized_spec(load_embedded_xdp_collection_spec(false).unwrap(), desired.flows);
+        let mut state = load_xdp_kernel_hot_restart_state(&desired, &kernel_xdp_hot_restart_validation_options("other", false), &hotrestart::spec_fits(&spec))
+            .unwrap()
+            .expect("a handoff");
+        assert_eq!(state.xdp_flow_migration_flags, flags, "{desired:?}");
+        validate_kernel_hot_restart_map_replacements(&spec, &state.replacements, hotrestart::FLEXIBLE_CAPACITY_MAPS).unwrap();
+        let replacements: HashMap<String, &Map> = state.replacements.iter().map(|(name, m)| (name.clone(), m)).collect();
+        let load_spec = hotrestart::spec_with_replacement_capacities(&spec, &state.capacity_sources(&replacements)).unwrap();
+        let successor = Collection::new_with_options(&load_spec, &CollectionOptions::kernel(replacements)).expect("load with the adopted maps");
+        let adopted: XdpFlowValueV4 = successor.maps[holder].lookup(&flow_key()).unwrap();
+        assert_eq!((adopted.rule_id, adopted.nat_port), (3, 20002), "{desired:?}");
+        drop(successor);
+        state.close();
+    }
 
     cleanup_stale_xdp_kernel_hot_restart_state().unwrap();
     assert!(!kernel_hot_restart_state_exists(KERNEL_ENGINE_XDP));
@@ -233,7 +258,7 @@ fn root_hot_restart_interop_with_go() {
                 [KernelFlowPurgeTarget { rule_id: 6, rule_revision: 11, if_index: 2 }].into()
             );
             let desired = KernelMapCapacities { rules: 64, flows: 128, nat_ports: 64, ipv6: true };
-            let mut state = load_tc_kernel_hot_restart_state(&desired, &kernel_tc_hot_restart_validation_options(&hash, false))
+            let mut state = load_tc_kernel_hot_restart_state(&desired, &kernel_tc_hot_restart_validation_options(&hash, false), &hotrestart::spec_fits(&spec))
                 .unwrap()
                 .expect("the Go handoff");
             assert_eq!(state.tc_flow_migration_flags, TC_FLOW_MIGRATION_FLAG_V4_OLD);

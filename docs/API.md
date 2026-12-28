@@ -1095,7 +1095,7 @@ It also has many debugging fields, for example:
 
 - the capacity and fill of maps
 - `degraded` / `degraded_reason`: the degraded state, and its reason, when a map's capacity is lower than expected
-- `flows_map_old_capacity_v4/v6`, `nat_map_old_capacity_v4/v6`: the capacity of the old map bank that is still kept and counted during a migration; not being zero is not a leak
+- `flows_map_old_capacity_v4/v6`, `nat_map_old_capacity_v4/v6`: the capacity of the old map bank that is still kept and counted during a migration; not being zero is not a leak, and it returns to 0 once the last connection of the bank has ended
 - `nat_map_entries`, `nat_map_entries_v4/v6`: the number of kernel NAT mappings, that is exclusive ports (full cone, and connections made before ports were shared) plus the mappings on shared ports; `nat_map_peer_entries` is the number of mappings on shared ports, and `nat_map_shared_ports` the number of shared ports (including those being reclaimed), which are not counted as mappings. Symmetric egress NAT and non-transparent port forwards share ports by peer, see `kernel_nat_port_min` / `kernel_nat_port_max` in the README
 - the attach mode and the health of attachments
 - retry / self-heal / cooldown / backoff
@@ -1105,7 +1105,7 @@ It also has many debugging fields, for example:
 - the configured mode of the idle timeout of established TCP connections, with the value and auto level in effect for TC and XDP
 - information on the latest reconcile / maintain / prune; `last_reconcile_preserved` is the number of existing items kept to preserve connections
 
-A hot restart or a live update keeps active connections first and may therefore use old maps with a smaller capacity for a while. The engine then says through `degraded` and `degraded_reason` that the capacity is below what is expected. The runtime heals itself once the old flows have drained; if you need the larger capacity at once, do a cold restart. `*_old_capacity_*` not being zero means that the old bank still counts during the migration.
+A hot restart or a live update keeps active connections first and may therefore use old maps with a smaller capacity for a while. The engine then says through `degraded` and `degraded_reason` that the capacity is below what is expected. The runtime heals itself once the old flows have drained; if you need the larger capacity at once, do a cold restart. `*_old_capacity_*` not being zero means that the old bank still counts during the migration; [KERNEL.md](KERNEL.md#when-the-flow-and-nat-maps-stay-in-use) says when a restart makes one.
 
 The monitoring loop checks for this every 30 seconds: when an engine is degraded and there are no entries in the flow and NAT maps (including the old bank), it is rebuilt once even without a change of rules and gets new maps with the expected capacity (log: `degraded runtime is idle and eligible for fresh map growth`; afterwards `last_reconcile_mode` of the engine is `rebuild` and `degraded` is gone). When the capacity is still too small after such a rebuild (the kernel refused the larger map, for example, and the existing programs and maps keep running), `map_growth_backoff` of the engine is `true` and no rebuild is made for more capacity for 10 minutes; rebuilds caused by changed rules are not affected. The field is left out otherwise.
 

@@ -163,11 +163,19 @@ PPPoE 保留 live session 的非秘密准备参数。恢复时若模式变化，
 
 ## 热更新预检
 
-热更新时旧进程把 flow、NAT 和 stats map pin 到 `/sys/fs/bpf/forward/hot-restart/<engine>`，新进程用自己的对象逐个比对。任一 map 的类型、key/value 大小或 flags 与新对象不同，或兼容 token 不一致（`kernel_traffic_stats` 开关变化），新进程就放弃交接、改用新 map，日志记为 `... (cold restart)`，内核 NAT 连接和规则计数随之丢失。容量不影响结果：flow/NAT bank 按保留时的大小接管，stats 容量不足时复制内容。
+热更新时旧进程把 flow、NAT 和 stats map pin 到 `/sys/fs/bpf/forward/hot-restart/<engine>`，新进程用自己的对象逐个比对。任一 map 的类型、key/value 大小或 flags 与新对象不同，或兼容 token 不一致（`kernel_traffic_stats` 开关变化），新进程就放弃交接、改用新 map，日志记为 `... (cold restart)`，内核 NAT 连接和规则计数随之丢失。容量不影响结果：flow/NAT map 按保留时的大小接管（以什么身份接管见下一节），stats 容量不足时复制内容。
 
 `device_table`（终端表）开关不进兼容 token，开或关都不改变结论：连接表布局不变，连接照常接管；开关只进对象哈希，新进程重新加载程序。终端表的三张 map 不 pin、不交接，新进程按数据库里保存的编号重新写入，旧连接在一秒内对上终端（见 [DEVICES.md](DEVICES.zh-CN.md) 第 3.1、3.3 节）。`tcp_latency`（握手时延）也是这样，它的 map 同样不交接，从空的开始。
 
 value 只在末尾追加了字段时例外：旧 value 是新布局的前缀，新进程不接管这个 map，而是建一个新布局的 map，把条目逐个复制过去，追加部分填零，日志记为 `copied pinned tc maps: ...`。目前有 TC 的两种连接表项：`flow_value_v4` 在 64 字节之后追加了 40 字节的连接缓存记录（d9041cb），`flow_value_v6` 在 112 字节之后追加了 56 字节的 IPv6 连接缓存记录。从更早的版本升级时，旧进程的 `flows_v4`、`flows_v6` 按此复制进新进程的 old bank，连接不断。复制在新集合加载后做一次，此时旧程序仍在旧 map 上处理包；新程序挂载后再对一遍，补上这段时间旧程序新建、更新和关闭的条目，新程序已经改过的条目不覆盖。允许复制的 map 和旧 value 大小列在 `tc_layout_rule`（`crates/veer-ebpf/src/hotrestart.rs`）。以后再扩展保留 map 的 value，只能在末尾追加、零值表示“未设置”的字段，并把原大小加入该表；其他改动仍然冷重启。
+
+### flow 和 NAT map 何时继续使用
+
+热重启和运行中的引擎重建时，如果某个地址族现有的 flow、NAT map 正好就是引擎此刻要建的 map，就继续使用：布局、容量和分配方式（按条目分配或预先分配）都相同，而且没有一张用到 75% 以上。连接因此留在 active map 里，连接缓存对它们照常有效，也不会再建一套 map。切换 `kernel_tc_prepared_l2` 之类的实验功能后重启、换上 map 布局相同的新版本，都属于这种情况。
+
+否则这些 map 转为该地址族的 old bank，引擎另建新的 active map：改了 `kernel_flows_map_limit` 或 `kernel_nat_ports_map_limit`、map 需要扩容、布局变了，或者有一张 map 用到 75% 以上（要给新连接留出空间）。新连接只用新 map。old bank 里的连接，其数据包走完整路径，先查新 map、再查 old bank，不会从连接缓存直接发出；不属于任何已知连接的数据包（例如路由器自身的流量）同样要查两套。old bank 排空期间，下一次热重启或重建会把两套 map 原样接管。
+
+old bank 随其中的连接关闭或超时而排空（空闲 TCP 连接的超时见 `kernel_tcp_established_idle_timeout_seconds`）。维护连续两次发现它为空后（通常在最后一条连接结束后两分钟内），程序就不再查它（日志 `the old IPv4 flow bank is empty`），`flows_map_old_capacity_v4` 和 `nat_map_old_capacity_v4` 回到 0；空 map 本身在下一次热重启或重建时释放。连接不会从 old bank 搬到新 map：一条连接最多有四个必须保持一致的条目，程序随时会修改它们，用户态没有锁可用，搬动时可能丢掉连接结束的标记，NAT 端口也就收不回来。
 
 ### IPv6 map 按需建立
 
@@ -175,12 +183,12 @@ value 只在末尾追加了字段时例外：旧 value 是新布局的前缀，�
 
 第一条 IPv6 规则到来时，引擎不在原地写入占位 map，而是重建一次（与 map 扩容同一条路径），日志和运行时视图的 `last_reconcile_mode` 为 `rebuild`，之后引擎的 `ipv6_maps` 为 `true`：
 
-- 旧 bank 空闲时（没有迁移中的 old bank），和每次重建一样，当前的 flow/NAT map 转为 old bank，新的 active map 按容量建好；IPv4 连接在 old bank 里继续命中，不断开。
+- 旧 bank 空闲时（没有迁移中的 old bank），占位 map 转为 IPv6 old bank，IPv6 map 按容量建好；IPv4 map 符合条件就继续使用（见上一节），否则转为 IPv4 old bank。两种情况下 IPv4 连接都继续命中，不断开。
 - 旧 bank 仍在排空时，IPv4 map 原样保留；IPv6 old bank 空闲就把占位 map 移入 IPv6 old bank、新建按容量的 IPv6 map（日志 `sizing the IPv6 maps for IPv6 rules while the IPv4 banks drain`）。IPv6 old bank 也被占用时（只发生在先缩回占位又立即需要 IPv6 的情况）保留占位 map，引擎显示降级（`live_preserve`）；IPv6 old bank 排空后引擎视图的 `ipv6_maps_growth_ready` 变为 `true`，监控循环每 30 秒检查一次并触发重建（日志 `old IPv6 bank is empty and its IPv6 maps can be sized`），不必等 IPv4 bank 空闲，规则没有变化也会重建。这样的重建之后 IPv6 map 仍是占位时，引擎视图的 `map_growth_backoff` 为 `true`，10 分钟内不再为此重建。
 
 运行中的 map 从不原地缩小：最后一条 IPv6 规则删除后，IPv6 map 保持原样，直到下次因其他原因重建时才换回占位 map（旧的进入 old bank 排空）。
 
-热重启时容量仍不影响兼容结论。新进程没有 IPv6 规则、前任的 IPv6 flow/NAT map 都为空时，新进程建自己的占位 map，不接管前任的空 map（无论前任是占位还是按容量）；不为空时照常接管（转入 old bank，或在 old bank 排空中原样保留）。新进程需要按容量的 IPv6 map 而前任留下占位 map 时，占位 map 转入 old bank（old bank 排空中且 IPv6 old bank 空闲时同样移入），新进程按容量新建；IPv6 old bank 被占用时保留占位 map 并显示降级，old bank 排空后同样由监控循环触发重建补上。`hot-restart check` 按需要 IPv6 map 的新进程比对，列出所有保留的 IPv6 map。
+热重启时容量仍不影响兼容结论。新进程没有 IPv6 规则、前任的 IPv6 flow/NAT map 都为空时，新进程建自己的占位 map，不接管前任的空 map（无论前任是占位还是按容量）；不为空时照常接管（转入 old bank，或在 old bank 排空中原样保留）。新进程需要按容量的 IPv6 map 而前任留下占位 map 时，占位 map 转入 old bank（old bank 排空中且 IPv6 old bank 空闲时同样移入），新进程按容量新建；IPv6 old bank 被占用时保留占位 map 并显示降级，old bank 排空后同样由监控循环触发重建补上。`hot-restart check` 按需要 IPv6 map 的新进程比对，列出所有保留的 IPv6 map。它不知道新进程会要多大的容量，所以除容量以外没有别的原因妨碍继续使用时，flow、NAT map 就按原名列出；容量不同时它们转入 old bank，连接同样保留。
 
 重启前用即将安装的二进制预检：
 

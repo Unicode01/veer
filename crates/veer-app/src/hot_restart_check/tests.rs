@@ -445,13 +445,31 @@ fn report_map<'a>(report: &'a crate::model::HotRestartEngineReport, name: &str) 
 fn root_hot_restart_engine_check_live_same_layout_is_hot() {
     let report = run_live_check(check_test_spec(104), &check_test_maps(104), kernel_tc_hot_restart_compat_token(false));
     assert_eq!((report.source.as_str(), report.verdict.as_str()), (HOT_RESTART_SOURCE_RUNNING, HOT_RESTART_VERDICT_HOT), "{report:?}");
-    // Without a draining migration the successor adopts the active banks as
-    // its old banks.
+    // Without a draining migration a predecessor that keeps no NAT peers
+    // has its active banks adopted as old banks.
     let flows = report_map(&report, KERNEL_TC_FLOWS_OLD_MAP_NAME_V4);
     assert!(flows.from == KERNEL_FLOWS_MAP_NAME && flows.compatible && flows.preserved.as_ref().unwrap().max_entries == 64, "{flows:?}");
     let stats = report_map(&report, KERNEL_STATS_MAP_NAME);
     assert!(stats.compatible && stats.from.is_empty(), "capacity does not decide: {stats:?}");
     assert_eq!(report.maps.len(), 3);
+}
+
+// Not in Go: active banks of this version's layout go on under their own
+// names, whatever their capacity.
+#[test]
+#[ignore = "needs root"]
+fn root_hot_restart_engine_check_live_banks_of_this_version_keep_their_names() {
+    let mut spec = check_test_spec(104);
+    for name in [KERNEL_NAT_PEERS_MAP_NAME_V4, KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V4] {
+        let peers = MapSpec { name: name.into(), key_size: 20, ..spec.maps[KERNEL_NAT_PORTS_MAP_NAME].clone() };
+        spec.maps.insert(name.into(), peers);
+    }
+    let maps = create_check_test_maps(&spec);
+    let report = run_live_check(spec, &maps, kernel_tc_hot_restart_compat_token(false));
+    assert_eq!(report.verdict, HOT_RESTART_VERDICT_HOT, "{report:?}");
+    let names: Vec<&str> = report.maps.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, [KERNEL_FLOWS_MAP_NAME, KERNEL_NAT_PEERS_MAP_NAME_V4, KERNEL_NAT_PORTS_MAP_NAME, KERNEL_STATS_MAP_NAME]);
+    assert!(report.maps.iter().all(|m| m.compatible && m.from.is_empty()), "{report:?}");
 }
 
 // Not in Go: from Linux 6.6 on the daemon's flow and NAT maps allocate per

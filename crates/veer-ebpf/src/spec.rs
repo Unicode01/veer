@@ -305,6 +305,21 @@ fn map_section(kind: EbpfSectionKind) -> MapSection {
     }
 }
 
+#[cfg(test)]
+impl CollectionSpec {
+    /// A collection of these maps alone.
+    pub(crate) fn of_maps(maps: impl IntoIterator<Item = MapSpec>) -> CollectionSpec {
+        CollectionSpec {
+            maps: maps.into_iter().map(|map| (map.name.clone(), map)).collect(),
+            programs: BTreeMap::new(),
+            variables: BTreeMap::new(),
+            btf: None,
+            refs: Default::default(),
+            localized_functions: Vec::new(),
+        }
+    }
+}
+
 impl CollectionSpec {
     /// ebpf.LoadCollectionSpecFromReader.
     pub fn from_bytes(data: &[u8]) -> Result<CollectionSpec> {

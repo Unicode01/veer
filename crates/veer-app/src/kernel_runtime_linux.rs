@@ -66,6 +66,7 @@ use crate::ip_family::{
 };
 use crate::kernel_capacity::{normalize_kernel_flows_map_limit, normalize_kernel_nat_map_limit};
 use crate::kernel_load_settings_linux::KernelLoadSettings;
+use crate::kernel_old_banks_linux::KernelOldBanks;
 use crate::kernel_runtime::{
     KernelReconcileGate, KernelReconcileProgressRuntime, KernelRuleApplyResult,
     KernelRuleApplyResults, KernelRuleRuntime, KernelRuleRuntimeWithPluginCatalog, KernelRuleStats, KernelRuleStatsSnapshot,
@@ -934,6 +935,7 @@ pub struct TcRuntimeState {
     pub last_path_hold_log: BTreeSet<String>,
     pub flow_prune_state: KernelFlowPruneState,
     pub old_flow_prune_state: KernelFlowPruneState,
+    pub old_banks: KernelOldBanks,
     pub nat_prune_state: KernelNATPruneState,
     pub runtime_map_counts: KernelRuntimeMapCountSnapshot,
     pub plugin_pipeline_active: bool,
@@ -1305,6 +1307,7 @@ impl LinuxKernelRuleRuntime {
         let mut flow_prune_state = st.flow_prune_state.clone();
         let mut old_flow_prune_state = st.old_flow_prune_state.clone();
         let mut nat_prune_state = st.nat_prune_state.clone();
+        let old_banks = st.old_banks;
         let mut stats_correction = st.stats_correction.clone();
         let check_replies = run_full && !st.unplanned_replies.is_empty();
         drop(st);
@@ -1326,8 +1329,11 @@ impl LinuxKernelRuleRuntime {
                 (false, false) => (0, 0),
             }
         };
-        let (v4_active_budget, v4_old_budget) = split_bank_budget(v4_budget, refs.flows_v4.is_some(), refs.flows_old_v4.is_some());
-        let (v6_active_budget, v6_old_budget) = split_bank_budget(v6_budget, refs.flows_v6.is_some(), refs.flows_old_v6.is_some());
+        // An old bank out of use holds no flow and takes no budget.
+        let flows_old_v4 = refs.flows_old_v4.filter(|_| old_banks.in_use(TC_FLOW_MIGRATION_FLAG_V4_OLD));
+        let flows_old_v6 = refs.flows_old_v6.filter(|_| old_banks.in_use(TC_FLOW_MIGRATION_FLAG_V6_OLD));
+        let (v4_active_budget, v4_old_budget) = split_bank_budget(v4_budget, refs.flows_v4.is_some(), flows_old_v4.is_some());
+        let (v6_active_budget, v6_old_budget) = split_bank_budget(v6_budget, refs.flows_v6.is_some(), flows_old_v6.is_some());
         let mut corrections: BTreeMap<u32, KernelRuleStats> = BTreeMap::new();
         let mut prune_metrics = KernelFlowPruneMetrics { deleted: pending_flow_purge_deleted, ..Default::default() };
         let mut full_success = true;
@@ -1336,9 +1342,9 @@ impl LinuxKernelRuleRuntime {
         let maintain_err: Option<anyhow::Error> = 'done: {
             let banks: [(Option<&Map>, Option<&Map>, KernelNATBankMaps<'_>, bool, i64, bool); 4] = [
                 (refs.rules_v4, refs.flows_v4, refs.nat_bank_v4(), false, v4_active_budget, false),
-                (refs.rules_v4, refs.flows_old_v4, refs.nat_old_bank_v4(), true, v4_old_budget, false),
+                (refs.rules_v4, flows_old_v4, refs.nat_old_bank_v4(), true, v4_old_budget, false),
                 (refs.rules_v6, refs.flows_v6, refs.nat_bank_v6(), false, v6_active_budget, true),
-                (refs.rules_v6, refs.flows_old_v6, refs.nat_old_bank_v6(), true, v6_old_budget, true),
+                (refs.rules_v6, flows_old_v6, refs.nat_old_bank_v6(), true, v6_old_budget, true),
             ];
             for (rules_map, flows_map, nat, old, budget, v6) in banks {
                 let Some(flows_map) = flows_map else { continue };
@@ -1457,6 +1463,9 @@ impl LinuxKernelRuleRuntime {
         st.old_flow_prune_state = old_flow_prune_state;
         st.nat_prune_state = nat_prune_state;
         st.stats_correction = stats_correction;
+        if let Some(coll) = &source {
+            st.old_banks.settle(coll, KERNEL_TC_FLOW_MIGRATION_STATE_MAP_NAME, "kernel dataplane");
+        }
         if let Some(used) = &reply_interfaces {
             st.detach_idle_replies_after_maintenance_locked(used);
         }
@@ -2137,17 +2146,23 @@ impl TcRuntimeState {
             return self.fail_reconcile_locked(results, rules, msg, format!("kernel dataplane reconcile: object validation failed: {msg}"));
         }
         let (rules_map_limit, flows_map_limit, nat_map_limit) = limits;
-        let desired_capacities = desired_kernel_map_capacities_with_occupancy(
-            rules_map_limit,
-            flows_map_limit,
-            nat_map_limit,
-            plan.prepared.len() as i64,
-            to_kernel_cap_count_snapshot(current_counts),
-            true,
-            normalize_kernel_flows_map_limit(conf.flows_map_limit) == 0,
-            normalize_kernel_nat_map_limit(conf.nat_map_limit) == 0,
-            plan.desired_capacities.ipv6,
-        );
+        let capacities_for = |counts: &KernelRuntimeMapCountSnapshot| {
+            desired_kernel_map_capacities_with_occupancy(
+                rules_map_limit,
+                flows_map_limit,
+                nat_map_limit,
+                plan.prepared.len() as i64,
+                to_kernel_cap_count_snapshot(counts),
+                true,
+                normalize_kernel_flows_map_limit(conf.flows_map_limit) == 0,
+                normalize_kernel_nat_map_limit(conf.nat_map_limit) == 0,
+                plan.desired_capacities.ipv6,
+            )
+        };
+        let mut desired_capacities = capacities_for(current_counts);
+        if self.coll.is_none() {
+            desired_capacities = kernel_hot_restart_map_capacities(KERNEL_ENGINE_TC, desired_capacities, &hotrestart::spec_layout_fits(&spec), &capacities_for);
+        }
         // A growth the memory does not give waits (not in Go).
         let desired_capacities = kernel_runtime_rebuild_map_capacities(
             "kernel dataplane reconcile",
@@ -2203,9 +2218,10 @@ impl TcRuntimeState {
             };
             if existing_migration_flags != 0 {
                 // IPv6 placeholders while IPv6 rules now need sized maps: with
-                // the old IPv6 bank free they take it, as active banks do
-                // when nothing drains, and the new active IPv6 banks start
-                // empty at full size. The IPv4 banks keep draining.
+                // the old IPv6 bank free they take it, as an active bank
+                // that does not fit does when nothing drains, and the new
+                // active IPv6 banks start empty at full size. The IPv4
+                // banks keep draining.
                 let grow_v6 = desired_capacities.ipv6
                     && existing_migration_flags & TC_FLOW_MIGRATION_FLAG_V6_OLD == 0
                     && coll_map(old, names::FLOWS_V6).is_some_and(|m| kernel_map_is_placeholder(m.max_entries()))
@@ -2275,23 +2291,25 @@ impl TcRuntimeState {
                     );
                 }
             } else {
-                if coll_map(old, KERNEL_FLOWS_MAP_NAME).is_some() {
-                    live_replacements.push((KERNEL_TC_FLOWS_OLD_MAP_NAME_V4, KERNEL_FLOWS_MAP_NAME));
-                    plan.tc_flow_migration_flags |= TC_FLOW_MIGRATION_FLAG_V4_OLD;
-                }
-                if coll_map(old, KERNEL_NAT_PORTS_MAP_NAME).is_some() {
-                    live_replacements.push((KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V4, KERNEL_NAT_PORTS_MAP_NAME));
-                }
-                if coll_map(old, names::NAT_PEERS_V4).is_some() {
-                    live_replacements.push((KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V4, names::NAT_PEERS_V4));
-                }
-                if coll_map(old, names::FLOWS_V6).is_some() && coll_map(old, names::NAT_PORTS_V6).is_some() {
-                    live_replacements.push((KERNEL_TC_FLOWS_OLD_MAP_NAME_V6, names::FLOWS_V6));
-                    live_replacements.push((KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V6, names::NAT_PORTS_V6));
-                    if coll_map(old, names::NAT_PEERS_V6).is_some() {
-                        live_replacements.push((KERNEL_TC_NAT_PEERS_OLD_MAP_NAME_V6, names::NAT_PEERS_V6));
+                // A family's active maps stay when the new collection would
+                // create the same ones; else they become its old bank (Go
+                // always took this way).
+                for banks in &hotrestart::FAMILY_BANKS {
+                    let active = &banks.active;
+                    if coll_map(old, active.flows).is_none() {
+                        continue;
                     }
-                    plan.tc_flow_migration_flags |= TC_FLOW_MIGRATION_FLAG_V6_OLD;
+                    let maps = [active.flows, active.nat_ports, active.nat_peers].map(|name| (name, coll_map(old, name)));
+                    let stays = hotrestart::bank_stays(&maps, &hotrestart::spec_fits(&spec));
+                    let names = if stays { active } else { &banks.old };
+                    for (target, source) in [names.flows, names.nat_ports, names.nat_peers].into_iter().zip(maps) {
+                        if source.1.is_some() {
+                            live_replacements.push((target, source.0));
+                        }
+                    }
+                    if !stays {
+                        plan.tc_flow_migration_flags |= banks.old_flag;
+                    }
                 }
             }
             // The terminal table carries over too: its devices, limits and
@@ -2324,7 +2342,7 @@ impl TcRuntimeState {
                 }
                 Ok(object_hash) => {
                     let options = kernel_tc_hot_restart_validation_options(&object_hash, conf.enable_traffic_stats);
-                    match load_tc_kernel_hot_restart_state(&desired_capacities, &options) {
+                    match load_tc_kernel_hot_restart_state(&desired_capacities, &options, &hotrestart::spec_fits(&spec)) {
                         Err(err) => {
                             if is_kernel_hot_restart_incompatible(&err) {
                                 log::printf!(
@@ -2813,6 +2831,7 @@ impl TcRuntimeState {
         };
         self.flow_prune_state.reset();
         self.old_flow_prune_state.reset();
+        self.old_banks = KernelOldBanks::loaded(plan.tc_flow_migration_flags);
         self.nat_prune_state = KernelNATPruneState::default();
         self.last_reconcile_mode = "rebuild".into();
         self.maintenance_state.request_full();
@@ -3333,6 +3352,7 @@ impl TcRuntimeState {
         self.path_holds = KernelFlowRevisionSet::default();
         self.flow_prune_state = KernelFlowPruneState::default();
         self.old_flow_prune_state = KernelFlowPruneState::default();
+        self.old_banks = KernelOldBanks::default();
         self.maintenance_state.reset();
         self.invalidate_runtime_map_count_cache_locked();
         self.invalidate_pressure_state_locked();
@@ -6115,8 +6135,8 @@ pub mod pending {
     };
     pub use crate::kernel_runtime_hotrestart_linux::{
         cleanup_orphan_tc_kernel_runtime_state, cleanup_stale_tc_kernel_hot_restart_state, clear_kernel_runtime_metadata,
-        is_kernel_hot_restart_incompatible, kernel_hot_restart_incompatibility_reason, kernel_hot_restart_tc_metadata_for_hot_restart,
-        kernel_tc_hot_restart_object_hash, kernel_tc_hot_restart_validation_options, load_tc_kernel_hot_restart_state,
+        is_kernel_hot_restart_incompatible, kernel_hot_restart_incompatibility_reason, kernel_hot_restart_map_capacities,
+        kernel_hot_restart_tc_metadata_for_hot_restart, kernel_tc_hot_restart_object_hash, kernel_tc_hot_restart_validation_options, load_tc_kernel_hot_restart_state,
         read_kernel_hot_restart_flow_purge_targets, write_kernel_hot_restart_metadata, write_kernel_runtime_metadata, KernelHotRestartMapState,
         KernelHotRestartValidationOptions, KERNEL_TC_OBJECT_NAME,
     };

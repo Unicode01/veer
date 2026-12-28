@@ -659,7 +659,7 @@ fn root_load_tc_kernel_hot_restart_state_promotes_active_maps_to_old_bank() {
     write_kernel_hot_restart_metadata(KERNEL_ENGINE_TC, &meta).unwrap();
 
     let desired = KernelMapCapacities { rules: 128, flows: 128, nat_ports: 128, ipv6: true };
-    let mut state = load_tc_kernel_hot_restart_state(&desired, &kernel_tc_hot_restart_validation_options("new-object", false))
+    let mut state = load_tc_kernel_hot_restart_state(&desired, &kernel_tc_hot_restart_validation_options("new-object", false), &|_, _| false)
         .unwrap()
         .expect("promoted old-bank state");
     assert_eq!(state.tc_flow_migration_flags, TC_FLOW_MIGRATION_FLAG_V4_OLD);
@@ -697,7 +697,7 @@ fn root_load_tc_kernel_hot_restart_state_keeps_existing_tc_banks() {
     write_kernel_hot_restart_metadata(KERNEL_ENGINE_TC, &meta).unwrap();
 
     let desired = KernelMapCapacities { rules: 128, flows: 128, nat_ports: 128, ipv6: true };
-    let mut state = load_tc_kernel_hot_restart_state(&desired, &kernel_tc_hot_restart_validation_options("new-object", false))
+    let mut state = load_tc_kernel_hot_restart_state(&desired, &kernel_tc_hot_restart_validation_options("new-object", false), &|_, _| false)
         .unwrap()
         .expect("preserved dual-bank state");
     assert_eq!(state.tc_flow_migration_flags, TC_FLOW_MIGRATION_FLAG_V4_OLD);
@@ -708,9 +708,56 @@ fn root_load_tc_kernel_hot_restart_state_keeps_existing_tc_banks() {
     state.close();
 
     // A successor of another traffic-stats setting is cold.
-    let err = load_tc_kernel_hot_restart_state(&desired, &kernel_tc_hot_restart_validation_options("new-object", true)).unwrap_err();
+    let err = load_tc_kernel_hot_restart_state(&desired, &kernel_tc_hot_restart_validation_options("new-object", true), &|_, _| false).unwrap_err();
     assert_incompatible(&err);
     assert!(format!("{err:#}").starts_with("validate tc hot restart metadata: metadata compat token=tc:base:v1"));
+}
+
+// A successor sizes its maps as if it held its predecessor's connections
+// when the predecessor's maps grew for them (not in Go).
+#[test]
+#[ignore = "needs root"]
+fn root_a_successor_wants_the_size_its_predecessor_grew_to() {
+    let _lock = ENV_LOCK.lock();
+    let Some(bpf) = test_bpf_state_root("tc-grown") else { return };
+    let _env = HotRestartTestEnv::new(&bpf, &temp_dir("tc-grown"));
+    let sized = |flows, nat_ports| KernelMapCapacities { rules: 128, flows, nat_ports, ipv6: false };
+    let wanted = |desired, for_counts: &dyn Fn(&KernelRuntimeMapCountSnapshot) -> KernelMapCapacities| {
+        kernel_hot_restart_map_capacities(KERNEL_ENGINE_TC, desired, &|_, _| true, for_counts)
+    };
+    let not_asked = |_: &KernelRuntimeMapCountSnapshot| -> KernelMapCapacities { panic!("nothing to count") };
+    assert_eq!(wanted(sized(64, 64), &not_asked), sized(64, 64), "no predecessor");
+
+    let mut flows = new_test_map(KERNEL_FLOWS_MAP_NAME, MapType::HASH, size::<TcFlowKeyV4>(), size::<TcFlowValueV4>(), 256);
+    let mut nat = new_test_map(KERNEL_NAT_PORTS_MAP_NAME, MapType::HASH, size::<TcNATPortKeyV4>(), size::<TcNATPortValue>(), 128);
+    for port in 0..100 {
+        flows.put(&TcFlowKeyV4 { src_port: port, ..Default::default() }, &TcFlowValueV4::default()).unwrap();
+    }
+    for port in 0..50 {
+        nat.put(&TcNATPortKeyV4 { nat_port: port, ..Default::default() }, &TcNATPortValue::default()).unwrap();
+    }
+    let mut peers = new_test_map(KERNEL_NAT_PEERS_MAP_NAME_V4, MapType::HASH, 20, 16, 128);
+    pin(KERNEL_ENGINE_TC, &mut [(KERNEL_FLOWS_MAP_NAME, &mut flows), (KERNEL_NAT_PORTS_MAP_NAME, &mut nat), (KERNEL_NAT_PEERS_MAP_NAME_V4, &mut peers)]);
+    let for_counts = |counts: &KernelRuntimeMapCountSnapshot| {
+        assert_eq!((counts.flows_entries, counts.nat_entries), (100, 50));
+        sized(256, 128)
+    };
+    assert_eq!(wanted(sized(64, 64), &for_counts), sized(256, 128), "both maps grew");
+    assert_eq!(wanted(sized(64, 128), &for_counts), sized(256, 128), "the flow map grew");
+    assert_eq!(wanted(sized(256, 128), &not_asked), sized(256, 128), "wanted anyway");
+    assert_eq!(wanted(sized(512, 512), &not_asked), sized(512, 512), "larger ones wanted");
+    // The connections need less than the maps have by now, or more.
+    for grown in [sized(128, 128), sized(256, 64), sized(512, 128)] {
+        assert_eq!(wanted(sized(64, 64), &|_| grown), sized(64, 64), "maps of another size than {grown:?}");
+    }
+    // Maps that will not stay are no reason for a second set of their size.
+    let other_layout = kernel_hot_restart_map_capacities(KERNEL_ENGINE_TC, sized(64, 64), &|name, _| name != KERNEL_FLOWS_MAP_NAME, &for_counts);
+    assert_eq!(other_layout, sized(64, 64), "a flow map of another layout");
+    for port in 100..193 {
+        flows.put(&TcFlowKeyV4 { src_port: port, ..Default::default() }, &TcFlowValueV4::default()).unwrap();
+    }
+    assert_eq!(wanted(sized(64, 64), &|_| sized(256, 128)), sized(64, 64), "a flow map more than three quarters full");
+    clear_kernel_hot_restart_state(KERNEL_ENGINE_TC);
 }
 
 // The successor's IPv6 maps follow what it wants (not in Go): a successor
@@ -871,7 +918,7 @@ fn root_load_tc_kernel_hot_restart_state_settles_the_ipv6_maps() {
         write_kernel_hot_restart_metadata(KERNEL_ENGINE_TC, &meta).unwrap();
 
         let desired = KernelMapCapacities { rules: 128, flows: 64, nat_ports: 64, ipv6: case.ipv6 };
-        let mut state = load_tc_kernel_hot_restart_state(&desired, &kernel_tc_hot_restart_validation_options("new-object", false))
+        let mut state = load_tc_kernel_hot_restart_state(&desired, &kernel_tc_hot_restart_validation_options("new-object", false), &|_, _| false)
             .unwrap_or_else(|err| panic!("{}: {err:#}", case.name))
             .unwrap_or_else(|| panic!("{}: no preserved state", case.name));
         let names = state.replacement_map_names();
@@ -1030,7 +1077,7 @@ fn root_load_xdp_kernel_hot_restart_state_adopts_and_rejects_like_go() {
     pin(KERNEL_ENGINE_XDP, &mut [(KERNEL_FLOWS_MAP_NAME, &mut flows), (KERNEL_STATS_MAP_NAME, &mut stats_map)]);
     write_meta();
     let desired = KernelMapCapacities { rules: 128, flows: 128, nat_ports: 0, ipv6: true };
-    let mut state = load_xdp_kernel_hot_restart_state(&desired, &options).unwrap().expect("promoted state");
+    let mut state = load_xdp_kernel_hot_restart_state(&desired, &options, &|_, _| false).unwrap().expect("promoted state");
     assert_eq!(state.xdp_flow_migration_flags, XDP_FLOW_MIGRATION_FLAG_V4_OLD);
     assert!(state.replacements.contains_key(KERNEL_XDP_FLOWS_OLD_MAP_NAME_V4) && !state.replacements.contains_key(KERNEL_FLOWS_MAP_NAME));
     assert!(state.replacements.contains_key(KERNEL_STATS_MAP_NAME));
@@ -1048,7 +1095,7 @@ fn root_load_xdp_kernel_hot_restart_state_adopts_and_rejects_like_go() {
     );
     write_meta();
     let desired = KernelMapCapacities { rules: 128, flows: 128, nat_ports: 128, ipv6: true };
-    let mut state = load_xdp_kernel_hot_restart_state(&desired, &options).unwrap().expect("promoted IPv6 state");
+    let mut state = load_xdp_kernel_hot_restart_state(&desired, &options, &|_, _| false).unwrap().expect("promoted IPv6 state");
     assert_eq!(state.xdp_flow_migration_flags, XDP_FLOW_MIGRATION_FLAG_V6_OLD);
     assert!(state.replacements.contains_key(KERNEL_XDP_FLOWS_OLD_MAP_NAME_V6) && state.replacements.contains_key(KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V6));
     assert!(!state.replacements.contains_key(KERNEL_FLOWS_MAP_NAME_V6));
@@ -1062,7 +1109,7 @@ fn root_load_xdp_kernel_hot_restart_state_adopts_and_rejects_like_go() {
     pin(KERNEL_ENGINE_XDP, &mut [(KERNEL_FLOWS_MAP_NAME, &mut flows), (KERNEL_XDP_FLOWS_OLD_MAP_NAME_V4, &mut flows_old), (KERNEL_STATS_MAP_NAME, &mut stats_map)]);
     write_meta();
     let desired = KernelMapCapacities { rules: 128, flows: 128, nat_ports: 0, ipv6: true };
-    let mut state = load_xdp_kernel_hot_restart_state(&desired, &options).unwrap().expect("dual-bank state");
+    let mut state = load_xdp_kernel_hot_restart_state(&desired, &options, &|_, _| false).unwrap().expect("dual-bank state");
     assert_eq!(state.xdp_flow_migration_flags, XDP_FLOW_MIGRATION_FLAG_V4_OLD);
     for name in [KERNEL_FLOWS_MAP_NAME, KERNEL_XDP_FLOWS_OLD_MAP_NAME_V4, KERNEL_STATS_MAP_NAME] {
         assert!(state.replacements.contains_key(name), "lacks {name}");
@@ -1076,7 +1123,7 @@ fn root_load_xdp_kernel_hot_restart_state_adopts_and_rejects_like_go() {
     let mut nat_old = new_test_map(KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V4, MapType::HASH, size::<TcNATPortKeyV4>(), size::<TcNATPortValue>(), 32);
     pin(KERNEL_ENGINE_XDP, &mut [(KERNEL_FLOWS_MAP_NAME, &mut flows), (KERNEL_TC_NAT_PORTS_OLD_MAP_NAME_V4, &mut nat_old)]);
     write_meta();
-    assert_incompatible(&load_xdp_kernel_hot_restart_state(&desired, &options).unwrap_err());
+    assert_incompatible(&load_xdp_kernel_hot_restart_state(&desired, &options, &|_, _| false).unwrap_err());
     clear_kernel_hot_restart_state(KERNEL_ENGINE_XDP);
 }
 

@@ -18,7 +18,7 @@ use crate::map::{Map, MapBatchCursor, UpdateFlags};
 use crate::netlink::{self, BpfFilter, Qdisc};
 use crate::program::Program;
 use crate::ringbuf;
-use crate::spec::{MapSection, MapSpec, ProgramSpec, BPF_F_NO_PREALLOC};
+use crate::spec::{CollectionSpec, MapSection, MapSpec, ProgramSpec, BPF_F_NO_PREALLOC};
 use crate::types::{AttachType, MapType, PinType, ProgramType};
 use crate::{features, sys};
 
@@ -72,6 +72,7 @@ fn map_operations_follow_cilium() {
     assert!(m.delete(&3u32).unwrap_err().is_key_not_exist());
     assert_eq!(m.lookup_and_delete::<u32, u64>(&1).unwrap(), 10);
     m.delete(&2u32).unwrap();
+    assert!(!m.holds_more_than(0).unwrap(), "an empty map");
     // Batch update, lookup with a cursor, delete.
     let keys: Vec<u32> = (0..10).collect();
     let values: Vec<u64> = keys.iter().map(|k| *k as u64 * 3).collect();
@@ -306,14 +307,19 @@ fn layout_copy_two_passes() {
     copy.close();
 }
 
+/// The key and value sizes the tests give a map of the engines.
+fn flow_map_sizes(name: &str) -> (u32, u32) {
+    match name {
+        n if n.starts_with("flows") => (20, 104),
+        n if n.starts_with("nat_ports") => (12, 16),
+        n if n.starts_with("nat_peers") => (20, 16),
+        _ => (4, 48),
+    }
+}
+
 fn flow_maps(source: &mut HashMap<String, Map>, names: &[&str], max: u32) {
     for name in names {
-        let (key, value) = match *name {
-            n if n.starts_with("flows") => (20, 104),
-            n if n.starts_with("nat_ports") => (12, 16),
-            n if n.starts_with("nat_peers") => (20, 16),
-            _ => (4, 48),
-        };
+        let (key, value) = flow_map_sizes(name);
         let map_type = if *name == STATS_V4 { MapType::PER_CPU_HASH } else { MapType::HASH };
         source.insert(name.to_string(), Map::new(&spec(name, map_type, key, value, max)).unwrap());
     }
@@ -327,7 +333,7 @@ fn hot_restart_states_follow_go() {
     // No old bank: active banks become the successor's old banks.
     let mut source = HashMap::new();
     flow_maps(&mut source, &[FLOWS_V4, NAT_PORTS_V4, NAT_PEERS_V4, FLOWS_V6, NAT_PORTS_V6, STATS_V4], 100);
-    let state = hotrestart::build_tc_state(desired, &source, false).unwrap().unwrap();
+    let state = hotrestart::build_tc_state(desired, &source, false, &|_, _| false).unwrap().unwrap();
     assert_eq!(state.tc_flow_migration_flags, 0x3);
     assert_eq!(
         state.replacements.keys().map(String::as_str).collect::<Vec<_>>(),
@@ -338,30 +344,130 @@ fn hot_restart_states_follow_go() {
     let mut source = HashMap::new();
     flow_maps(&mut source, &[FLOWS_V4, NAT_PORTS_V4, FLOWS_OLD_V4, NAT_PORTS_OLD_V4], 100);
     flow_maps(&mut source, &[STATS_V4], 10);
-    let state = hotrestart::build_tc_state(desired, &source, false).unwrap().unwrap();
+    let state = hotrestart::build_tc_state(desired, &source, false, &|_, _| false).unwrap().unwrap();
     assert_eq!(state.tc_flow_migration_flags, 0x1);
     assert_eq!((state.actual.flows, state.actual.nat_ports), (100, 64));
     assert!(state.old_stats_map.is_some(), "a stats map below the rules capacity is copied, not adopted");
     // Incomplete sets are incompatible.
     let mut source = HashMap::new();
     flow_maps(&mut source, &[FLOWS_V4, STATS_V4], 100);
-    let err = hotrestart::build_tc_state(desired, &source, false).unwrap_err();
+    let err = hotrestart::build_tc_state(desired, &source, false, &|_, _| false).unwrap_err();
     assert!(err.is_hot_restart_incompatible());
     assert_eq!(err.to_string(), "preserved tc active map set is incomplete: flows=true nat=false");
-    assert!(hotrestart::build_tc_state(desired, &HashMap::new(), false).unwrap().is_none());
+    assert!(hotrestart::build_tc_state(desired, &HashMap::new(), false, &|_, _| false).unwrap().is_none());
     // XDP: NAT maps follow their flows into the old bank.
     let mut source = HashMap::new();
     flow_maps(&mut source, &[FLOWS_V4, NAT_PORTS_V4, STATS_V4], 100);
-    let state = hotrestart::build_xdp_state(desired, &source, false).unwrap().unwrap();
+    let state = hotrestart::build_xdp_state(desired, &source, false, &|_, _| false).unwrap().unwrap();
     assert_eq!(state.xdp_flow_migration_flags, 0x1);
     assert_eq!(state.replacements.keys().map(String::as_str).collect::<Vec<_>>(), vec!["flows_old_v4", "nat_ports_old_v4", "stats_v4"]);
     let mut source = HashMap::new();
     flow_maps(&mut source, &[NAT_PORTS_V4, STATS_V4], 100);
-    let err = hotrestart::build_xdp_state(desired, &source, false).unwrap_err();
+    let err = hotrestart::build_xdp_state(desired, &source, false, &|_, _| false).unwrap_err();
     assert_eq!(err.to_string(), "preserved xdp active IPv4 nat map is present without active IPv4 flow bank");
     let mut source = HashMap::new();
     flow_maps(&mut source, &[FLOWS_V4], 100);
-    assert!(hotrestart::build_xdp_state(desired, &source, true).unwrap().is_some(), "skip-stats needs no stats map");
+    assert!(hotrestart::build_xdp_state(desired, &source, true, &|_, _| false).unwrap().is_some(), "skip-stats needs no stats map");
+}
+
+/// Without an old bank in use, a family's active maps keep their names when
+/// they are the maps the successor would create and at most three quarters
+/// full; else they become its old bank.
+#[test]
+#[ignore = "needs root"]
+fn hot_restart_keeps_an_active_bank_that_fits() {
+    let _ = features::remove_memlock();
+    const V4: [&str; 3] = [FLOWS_V4, NAT_PORTS_V4, NAT_PEERS_V4];
+    const V4_OLD: [&str; 3] = [FLOWS_OLD_V4, NAT_PORTS_OLD_V4, NAT_PEERS_OLD_V4];
+    const V6: [&str; 3] = [FLOWS_V6, NAT_PORTS_V6, NAT_PEERS_V6];
+    let desired = MapCapacities { rules: 64, flows: 100, nat_ports: 100, ipv6: true };
+    let wanted: Vec<&str> = V4.into_iter().chain(V6).collect();
+    // The successor's own spec, all maps at 100 entries.
+    let spec_with = |change: &dyn Fn(&mut MapSpec)| {
+        CollectionSpec::of_maps(wanted.iter().map(|name| {
+            let (key, value) = flow_map_sizes(name);
+            let mut map = spec(name, MapType::HASH, key, value, 100);
+            change(&mut map);
+            map
+        }))
+    };
+    let own = spec_with(&|_| {});
+    type Build = fn(MapCapacities, &dyn hotrestart::MapSource, bool, hotrestart::MapFits<'_>) -> crate::Result<Option<hotrestart::MapState>>;
+    let engines: [(&str, Build, fn(&hotrestart::MapState) -> u32); 2] = [
+        ("tc", hotrestart::build_tc_state, |state| state.tc_flow_migration_flags),
+        ("xdp", hotrestart::build_xdp_state, |state| state.xdp_flow_migration_flags),
+    ];
+    let fill = |map: &Map, entries: u32| {
+        for i in 0..entries {
+            let mut key = vec![0u8; map.key_size() as usize];
+            key[..4].copy_from_slice(&i.to_ne_bytes());
+            map.put_raw(&key, &vec![0u8; map.value_size() as usize]).unwrap();
+        }
+    };
+    let names = |state: &hotrestart::MapState| state.replacements.keys().cloned().collect::<Vec<String>>();
+    for (engine, build, flags) in engines {
+        let run = |source: &HashMap<String, Map>, spec: &CollectionSpec| {
+            let state = build(desired, source, true, &hotrestart::spec_fits(spec)).unwrap().unwrap();
+            (flags(&state), state)
+        };
+        // Both families fit: nothing becomes an old bank, the maps are the
+        // predecessor's, the peers among them.
+        let mut source = HashMap::new();
+        flow_maps(&mut source, &wanted, 100);
+        fill(&source[FLOWS_V4], 75);
+        fill(&source[NAT_PEERS_V4], 75);
+        let (got, state) = run(&source, &own);
+        assert_eq!(got, 0, "{engine}: at three quarters");
+        assert_eq!(names(&state).iter().map(String::as_str).collect::<Vec<_>>(), [FLOWS_V4, FLOWS_V6, NAT_PEERS_V4, NAT_PEERS_V6, NAT_PORTS_V4, NAT_PORTS_V6]);
+        for name in &wanted {
+            assert_eq!(state.replacements[*name].id().unwrap(), source[*name].id().unwrap(), "{engine}: {name}");
+        }
+        assert_eq!((state.actual.flows, state.actual.nat_ports), (100, 100), "{engine}");
+        // One entry more in any of a family's maps: its bank drains, the
+        // other family's stays.
+        for map in V4 {
+            let mut source = HashMap::new();
+            flow_maps(&mut source, &wanted, 100);
+            fill(&source[map], 76);
+            assert!(source[map].holds_more_than(75).unwrap() && !source[map].holds_more_than(76).unwrap());
+            let (got, state) = run(&source, &own);
+            assert_eq!(got, hotrestart::FLOW_MIGRATION_FLAG_V4_OLD, "{engine}: {map} over three quarters");
+            for (active, old) in V4.into_iter().zip(V4_OLD) {
+                assert_eq!(state.replacements[old].id().unwrap(), source[active].id().unwrap(), "{engine}: {map}: {active}");
+                assert!(!state.replacements.contains_key(active), "{engine}: {map}: {active}");
+            }
+            for name in V6 {
+                assert_eq!(state.replacements[name].id().unwrap(), source[name].id().unwrap(), "{engine}: {map}: {name}");
+            }
+        }
+        // Another capacity, allocation or layout of one map.
+        let mut source = HashMap::new();
+        flow_maps(&mut source, &wanted, 100);
+        for (what, change) in [
+            ("capacity", (|map| map.max_entries = 200) as fn(&mut MapSpec)),
+            ("allocation", |map| map.flags = BPF_F_NO_PREALLOC),
+            ("layout", |map| map.value_size += 8),
+        ] {
+            for name in V4 {
+                let other = spec_with(&|map| {
+                    if map.name == name {
+                        change(map);
+                    }
+                });
+                assert_eq!(run(&source, &other).0, hotrestart::FLOW_MIGRATION_FLAG_V4_OLD, "{engine}: other {what} of {name}");
+            }
+        }
+        // NAT ports without their peers, as an older predecessor leaves them.
+        source.remove(NAT_PEERS_V4);
+        let (got, state) = run(&source, &own);
+        assert_eq!(got, hotrestart::FLOW_MIGRATION_FLAG_V4_OLD, "{engine}: no peers");
+        assert!(state.replacements.contains_key(NAT_PORTS_OLD_V4) && !state.replacements.contains_key(NAT_PEERS_OLD_V4), "{engine}: {:?}", names(&state));
+    }
+    // An XDP predecessor leaves its NAT maps out while they are empty.
+    let mut source = HashMap::new();
+    flow_maps(&mut source, &[FLOWS_V4], 100);
+    let state = hotrestart::build_xdp_state(desired, &source, true, &hotrestart::spec_fits(&own)).unwrap().unwrap();
+    assert_eq!((state.xdp_flow_migration_flags, names(&state)), (0, vec![FLOWS_V4.to_string()]));
 }
 
 #[test]
@@ -379,7 +485,7 @@ fn hot_restart_pins_round_trip() {
     // Pinning again (a stale pin) replaces it.
     hotrestart::pin_maps("tc", &mut refs).unwrap();
     drop(maps);
-    let state = hotrestart::build_tc_state(MapCapacities { rules: 64, flows: 128, nat_ports: 64, ipv6: true }, &PinnedSource::new("tc"), false)
+    let state = hotrestart::build_tc_state(MapCapacities { rules: 64, flows: 128, nat_ports: 64, ipv6: true }, &PinnedSource::new("tc"), false, &|_, _| false)
         .unwrap()
         .unwrap();
     assert_eq!(state.replacements["flows_old_v4"].id().unwrap(), ids["flows_v4"]);

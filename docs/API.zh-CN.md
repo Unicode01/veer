@@ -1095,7 +1095,7 @@ native XDP 取决于每块网卡的驱动，单独放在 `kernel_xdp_native`：L
 
 - map 容量与占用
 - `degraded` / `degraded_reason`：当前 map 容量低于期望容量时的降级状态和原因
-- `flows_map_old_capacity_v4/v6`、`nat_map_old_capacity_v4/v6`：迁移期间仍保留并计入的旧 map bank 容量；非零不代表泄漏
+- `flows_map_old_capacity_v4/v6`、`nat_map_old_capacity_v4/v6`：迁移期间仍保留并计入的旧 map bank 容量；非零不代表泄漏，旧 bank 里最后一条连接结束后回到 0
 - `nat_map_entries`、`nat_map_entries_v4/v6`：内核 NAT 映射数，即独占端口（Full Cone 和共享端口之前建立的连接）加共享端口上的映射；`nat_map_peer_entries` 是其中共享端口上的映射数，`nat_map_shared_ports` 是被共享的端口数（含回收中的端口），后者不计入映射数。对称型 Egress NAT 和非透明端口转发按对端共享端口，见 README 的 `kernel_nat_port_min` / `kernel_nat_port_max`
 - attach mode 与 attachment health
 - retry / self-heal / cooldown / backoff
@@ -1105,7 +1105,7 @@ native XDP 取决于每块网卡的驱动，单独放在 `kernel_xdp_native`：L
 - 已建立 TCP idle timeout 的配置模式，以及 TC/XDP 各自当前生效值和 auto 档位
 - 最近一次 reconcile / maintain / prune 信息；`last_reconcile_preserved` 表示为保活而保留的既有项数
 
-热重启或实时更新会优先保留活动连接，因此可能暂时沿用容量较小的旧 map。此时 engine 会通过 `degraded` 和 `degraded_reason` 提示容量未达到当前期望值；旧 flow 排空后运行时可自愈，若需要立即扩容则应执行冷重启。`*_old_capacity_*` 非零表示迁移期旧 bank 仍参与容量统计。
+热重启或实时更新会优先保留活动连接，因此可能暂时沿用容量较小的旧 map。此时 engine 会通过 `degraded` 和 `degraded_reason` 提示容量未达到当前期望值；旧 flow 排空后运行时可自愈，若需要立即扩容则应执行冷重启。`*_old_capacity_*` 非零表示迁移期旧 bank 仍参与容量统计；重启时什么情况会产生旧 bank，见 [KERNEL.zh-CN.md](KERNEL.zh-CN.md#flow-和-nat-map-何时继续使用)。
 
 自愈由监控循环每 30 秒检查一次：引擎处于降级、flow 和 NAT map（含 old bank）里都没有条目时，规则没有变化也会重建一次，换上期望容量的新 map（日志 `degraded runtime is idle and eligible for fresh map growth`，随后引擎的 `last_reconcile_mode` 为 `rebuild`、`degraded` 消失）。这样的重建之后容量仍然不足时（例如内核拒绝了更大的 map，原有程序和 map 继续运行），引擎的 `map_growth_backoff` 为 `true`，10 分钟内不再为扩容而重建，规则变化引起的重建不受影响；其他时候该字段省略。
 
