@@ -1211,7 +1211,8 @@
         }
       }
 
-      // Counts the saves of the settings: an older answer does not fill the form.
+      // Counts the saves of the settings, from their first step on: an answer
+      // from before one does not fill the form.
       let settingsSaves = 0;
       async function saveSettings() {
         await withBusy(async function () {
@@ -1229,17 +1230,24 @@
             probe_rise: fRise.value,
             probe_fall: fFall.value
           }, T);
+          // Refused before the form or the count change: the reads under way
+          // are the ones that fill it.
+          if (!recordsRead) throw new Error(T('error.notLoaded'));
           // From here on the form shows the values as they are stored, and
           // what is typed into it is not part of this save.
           const edited = settingsDirty;
           fillSettingsForm(payload);
           setDirty('settings', false);
+          settingsSaves += 1;
           try {
             await checkRecord('settings', SETTINGS_KEY, payload);
-            settingsSaves += 1;
             await F.data.upsert('settings', SETTINGS_KEY, payload, { enabled: true });
           } catch (err) {
+            // Without edits there is nothing to keep, and an answer left out
+            // meanwhile may have had newer settings: they are read again. This
+            // error is the one shown when that fails as well.
             if (edited) setDirty('settings', true);
+            else loadAll(true);
             throw err;
           }
           notify(T('toast.saved'));
@@ -1660,7 +1668,12 @@
         }
       }
 
-      async function loadAll() {
+      // The number of the last read begun, and of the one the page shows.
+      let loads = 0;
+      let shownLoad = 0;
+      async function loadAll(quiet) {
+        const report = quiet ? function () {} : notifyError;
+        const load = ++loads;
         const saves = settingsSaves;
         try {
           const [settingsRes, wansRes, rulesRes, statusRes] = await Promise.all([
@@ -1669,8 +1682,11 @@
             F.data.list('rules', { limit: 64 }),
             // Stored settings the plugin refuses fail the status as well, and
             // here is where they are put right.
-            query('status').catch(function (err) { notifyError(err); return null; })
+            query('status').catch(function (err) { report(err); return null; })
           ]);
+          // Overtaken by a newer read, such as the one after a save.
+          if (load < shownLoad) return;
+          shownLoad = load;
           const rec = settingsRes && settingsRes.records && settingsRes.records[0];
           // Unsaved settings stay in the form across refreshes and other saves;
           // what was typed over the defaults before the first read does not.
@@ -1684,7 +1700,7 @@
           otherWans = wanRecords.filter(function (rec) { return !(statusData.wans || []).some(function (w) { return w.key === rec.key; }); });
           renderAll();
         } catch (err) {
-          notifyError(err);
+          report(err);
         }
       }
 

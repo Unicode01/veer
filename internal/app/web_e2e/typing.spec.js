@@ -670,80 +670,183 @@ test('QoS and Multi-WAN: nothing is saved before the stored settings are read', 
     return { result: { wans: [], events: [], warnings: [] } };
   }, localeOf(testInfo));
   save = rig.header.getByRole('button', { name: text('保存设置', 'Save Settings'), exact: true });
-  await save.click();
+  // What was typed over the defaults and refused is no save that an answer
+  // could be older than.
+  const interval = rig.frame.getByLabel(text('默认探测间隔 (秒)', 'Default Probe Interval (s)'), { exact: true });
+  await interval.fill('40');
+  await clickFar(save);
   await expect(page.locator('#toastStack')).toContainText(notLoaded);
   reading.off();
-  await expect(rig.frame.getByLabel(text('默认探测间隔 (秒)', 'Default Probe Interval (s)'), { exact: true })).toHaveValue('25');
+  await expect(interval).toHaveValue('25');
   expect(writes).toHaveLength(1);
 });
 
 test('Multi-WAN: a save keeps what is typed meanwhile, and an editor waits for its own', async ({ page }, testInfo) => {
   test.setTimeout(60000);
-  const text = words(testInfo), saving = gate(), reading = gate();
-  let settings = { enabled: true, lan_interfaces: ['br-lan'], probe_interval_seconds: 15 }, reads = 0, failing = false;
+  const text = words(testInfo), checking = gate(), saving = gate(), reading = gate();
+  let settings = { enabled: true, lan_interfaces: ['br-lan'], probe_interval_seconds: 17 }, reads = 0, failing = false, away = false;
+  // The requests of a save that have arrived.
+  const asked = { check: 0, store: 0 };
+  let rules = [];
   const wans = ['wan1', 'wan2'].map((key, i) => ({ key, enabled: true, data: { name: 'ISP ' + (i + 1), enabled: true, interface: 'eth' + (i + 1), slot: i + 1, weight: 10, tier: 1, ipv6_mode: 'off', probe_mode: 'ping', probe_targets: ['223.5.5.5'] } }));
   const { frame, header } = await openPlugin(page, testInfo, 'multiwan', async ({ method, kind, name, key, body }) => {
+    if (away && name !== 'status') { asked[method] = (asked[method] || 0) + 1; return { status: 500, json: { error: 'nobody answers' } }; }
     if (kind === 'resources' && method === 'GET') {
-      const records = name === 'wans' ? wans : name === 'settings' ? [{ key: 'default', enabled: true, data: settings }] : [];
+      const records = name === 'wans' ? wans : name === 'settings' ? [{ key: 'default', enabled: true, data: settings }] : name === 'rules' ? rules : [];
       if (name === 'settings') { reads += 1; if (reading.wait) await reading.wait; }
       return { records };
     }
     if (name === 'status') return { result: { enabled: true, active: true, healthy_wans: 2, enabled_wans: 2, wans: wans.map((w, i) => ({ key: w.key, name: w.data.name, interface: w.data.interface, egress_id: 63001 + i, tier: 1, weight: 10, share_percent: 50, ring_slots: 128, role: 'active' })), events: [], warnings: [] } };
-    if (kind === 'actions') return { status: 'ok' };
+    if (kind === 'actions') {
+      if (name === 'check_record') { asked.check += 1; if (checking.wait) await checking.wait; }
+      return { status: 'ok' };
+    }
+    asked.store += 1;
     if (saving.wait) await saving.wait;
     if (failing) return { status: 500, json: { error: 'the disk is full' } };
     if (name === 'settings') settings = body.data; else wans.find((w) => w.key === key).data = body.data;
     return {};
   }, localeOf(testInfo));
+  const unsaved = frame.getByText(text('未保存', 'Unsaved'), { exact: true }).filter({ visible: true });
   const lans = frame.getByLabel(text('受管 LAN 接口', 'Steered LAN Interfaces'), { exact: true }).or(frame.locator('.mwan-form-grid input[type="text"]').first()).first();
   const interval = frame.getByLabel(text('默认探测间隔 (秒)', 'Default Probe Interval (s)'), { exact: true });
-  await expect(interval).toHaveValue('15');
+  // Not the default of the page: seeing it means that it was read.
+  await expect(interval).toHaveValue('17');
   await interval.fill('20');
   saving.on();
-  await header.getByRole('button', { name: text('保存设置', 'Save Settings'), exact: true }).click();
+  await clickFar(header.getByRole('button', { name: text('保存设置', 'Save Settings'), exact: true }));
   const prefix = frame.getByLabel(text('默认 LAN IPv6 前缀', 'Default LAN IPv6 Prefix'), { exact: true });
   await prefix.fill('fd00:1::/64');
   saving.off();
   await expect(page.locator('#toastStack')).toContainText(text('已保存', 'saved'), { ignoreCase: true });
   await expect(prefix).toHaveValue('fd00:1::/64');
   await expect(prefix).toBeFocused();
-  await expect(frame.locator('main')).toContainText(text('未保存', 'Unsaved'));
+  await expect(unsaved).toHaveCount(1);
   expect(settings.probe_interval_seconds).toBe(20);
   await expect(lans).toHaveCount(1);
 
   const rows = frame.locator('tbody').first().locator('tr'), editor = frame.locator('.mwan-editor').first(), name = editor.getByLabel(text('显示名称', 'Display Name'), { exact: true });
-  await rows.first().getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
+  await clickFar(rows.first().getByRole('button', { name: text('编辑', 'Edit'), exact: true }));
   await name.fill('Fibre');
   saving.on();
-  await editor.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
+  await clickFar(editor.getByRole('button', { name: text('保存', 'Save'), exact: true }));
   await expect.poll(() => locked(name)).toBe(true);
-  await rows.nth(1).getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
+  await clickFar(rows.nth(1).getByRole('button', { name: text('编辑', 'Edit'), exact: true }));
   await expect(name).toHaveValue('Fibre');
   saving.off();
   await expect(editor).toBeHidden();
   await expect(rows.first()).toContainText('Fibre');
-  await rows.nth(1).getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
+  await clickFar(rows.nth(1).getByRole('button', { name: text('编辑', 'Edit'), exact: true }));
   await expect(name).toHaveValue('ISP 2');
   expect(await locked(name)).toBe(false);
 
-  // An answer from before a save does not bring the old values back into the form.
-  await header.getByRole('button', { name: text('保存设置', 'Save Settings'), exact: true }).click();
-  await expect.poll(() => settings.ipv6_lan_prefix).toBe('fd00:1::/64');
-  await interval.fill('25');
+  // An answer from before a save does not bring the old values back into the
+  // form, whether it comes while the plugin checks the settings or while they
+  // are stored. The rule that comes with it, and with no poll of the status,
+  // tells that the page has it.
+  const save = header.getByRole('button', { name: text('保存设置', 'Save Settings'), exact: true });
+  const refresh = header.getByRole('button', { name: text('刷新', 'Refresh'), exact: true });
+  // The panel shows no more than five toasts: each step starts without any.
+  const toasts = page.locator('#toastStack'), clear = () => toasts.evaluate((el) => el.replaceChildren());
+  let before = reads;
+  await clickFar(save);
+  await expect.poll(() => reads).toBe(before + 1);
+  await expect(refresh).toBeEnabled();
+  expect(settings.ipv6_lan_prefix).toBe('fd00:1::/64');
+  failing = true;
+  for (const [step, held] of [['check', checking], ['store', saving]]) {
+    await clear();
+    await interval.fill('25');
+    reading.on();
+    before = reads;
+    rules = [{ key: step, enabled: true, data: { name: 'Late ' + step, match_value: '192.0.2.0/24' } }];
+    await clickFar(refresh);
+    await expect.poll(() => reads).toBe(before + 1);
+    held.on();
+    const sent = asked[step];
+    await clickFar(save);
+    await expect.poll(() => asked[step]).toBe(sent + 1);
+    reading.off();
+    await expect(frame.locator('main')).toContainText('Late ' + step);
+    await expect(interval).toHaveValue('25');
+    held.off();
+    await expect(refresh).toBeEnabled();
+    await expect(toasts).toContainText('the disk is full');
+    await expect(interval).toHaveValue('25');
+    await expect(unsaved).toHaveCount(1);
+  }
+  expect(settings.probe_interval_seconds).toBe(20);
+
+  // Without edits there is nothing to keep: the form shows what somebody else
+  // stored, also when the answer that had it came during a save that failed.
+  failing = false;
+  await clickFar(save);
+  await expect.poll(() => settings.probe_interval_seconds).toBe(25);
+  await expect(unsaved).toHaveCount(0);
+  await expect(refresh).toBeEnabled();
+  settings = { ...settings, probe_interval_seconds: 30 };
+  rules = [{ key: 'other', enabled: true, data: { name: 'Late other', match_value: '192.0.2.0/24' } }];
   reading.on();
-  const before = reads;
-  await header.getByRole('button', { name: text('刷新', 'Refresh'), exact: true }).click();
+  before = reads;
+  await clickFar(refresh);
   await expect.poll(() => reads).toBe(before + 1);
   failing = true;
-  saving.on();
-  await header.getByRole('button', { name: text('保存设置', 'Save Settings'), exact: true }).click();
+  checking.on();
+  const checks = asked.check;
+  await clickFar(save);
+  await expect.poll(() => asked.check).toBe(checks + 1);
+  reading.off();
+  await expect(frame.locator('main')).toContainText('Late other');
+  checking.off();
+  await expect(refresh).toBeEnabled();
+  await expect(interval).toHaveValue('30');
+  await expect(unsaved).toHaveCount(0);
+  expect(settings.probe_interval_seconds).toBe(30);
+
+  // When reading again fails as well, the person hears of it once.
+  away = true;
+  await clear();
+  await clickFar(save);
+  await expect.poll(() => asked.GET).toBe(3);
+  const errors = toasts.locator('.toast-error').filter({ hasText: 'nobody answers' });
+  await expect(errors).toHaveCount(1);
+  await page.waitForTimeout(300);
+  await expect(errors).toHaveCount(1);
+  forget(page, /status of 500/);
+});
+
+test('Multi-WAN: an answer that comes after a newer one does not bring old records back', async ({ page }, testInfo) => {
+  const text = words(testInfo), reading = gate();
+  let reads = 0;
+  const wan = { key: 'wan1', enabled: true, data: { name: 'ISP', enabled: true, interface: 'eth1', slot: 1, weight: 10, tier: 1, ipv6_mode: 'off', probe_mode: 'ping', probe_targets: ['223.5.5.5'] } };
+  const { frame, header } = await openPlugin(page, testInfo, 'multiwan', async ({ method, kind, name, body }) => {
+    if (kind === 'resources' && method === 'GET') {
+      if (name === 'settings') { reads += 1; if (reading.wait) await reading.wait; }
+      return { records: name === 'wans' ? [wan] : [] };
+    }
+    if (kind === 'resources') { wan.data = body.data; return {}; }
+    return name === 'status' ? { result: { wans: [], events: [], warnings: [] } } : { status: 'ok' };
+  }, localeOf(testInfo));
+  const refresh = header.getByRole('button', { name: text('刷新', 'Refresh'), exact: true });
+  const editor = frame.locator('.mwan-editor').first(), weight = editor.getByRole('spinbutton', { name: text('权重', 'Weight'), exact: true });
+  const edit = frame.locator('tbody').first().locator('tr').getByRole('button', { name: text('编辑', 'Edit'), exact: true });
+  await clickFar(edit);
+  await expect(weight).toHaveValue('10');
+  // A refresh whose list of the WANs is in while its last answer is not.
+  const before = reads;
+  reading.on();
+  await clickFar(refresh);
+  await expect.poll(() => reads).toBe(before + 1);
+  reading.wait = null;
+  await weight.fill('50');
+  await clickFar(editor.getByRole('button', { name: text('保存', 'Save'), exact: true }));
+  await expect(editor).toBeHidden();
+  await expect.poll(() => reads).toBe(before + 2);
+  await expect(refresh).toBeEnabled();
   reading.off();
   await page.waitForTimeout(300);
-  saving.off();
-  await expect(page.locator('#toastStack')).toContainText('the disk is full');
-  await expect(interval).toHaveValue('25');
-  await expect(frame.locator('main')).toContainText(text('未保存', 'Unsaved'));
-  forget(page, /status of 500/);
+  await clickFar(edit);
+  await expect(weight).toHaveValue('50');
 });
 
 test('UPnP: a setting typed while the last ones are saved counts as unsaved', async ({ page }, testInfo) => {
