@@ -252,7 +252,7 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await expectReadableThemes(page, frame.locator('body'));
   await page.screenshot({path:testInfo.outputPath('vpn-cores.png')});
   await frame.getByRole('tab',{name:/^出口/}).click();
-  await frame.getByRole('button',{name:'收起编辑',exact:true}).click();
+  await clickFar(frame.getByRole('button',{name:'收起编辑',exact:true}));
   await expect.poll(() => page.locator('#tab-plugin-vpn iframe').evaluate(el => el.getBoundingClientRect().height)).toBeLessThan(850);
   await expectReadableThemes(page, frame.locator('body'));
   await page.screenshot({path:testInfo.outputPath('vpn-outlets.png'), fullPage:true});
@@ -260,7 +260,7 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   await expect(frame.getByLabel('本机 WireGuard 地址',{exact:true})).toHaveValue('');
   await frame.getByRole('button',{name:'保存草稿',exact:true}).click();
   await seeToast(page, 'WireGuard 地址');
-  await frame.getByText('导入 WireGuard 配置',{exact:true}).click();
+  await clickFar(frame.getByText('导入 WireGuard 配置',{exact:true}));
   const beforeImport=actions.length;
   await frame.getByLabel('WireGuard 配置文件').fill('[Interface]\nPostUp = touch /tmp/untrusted');
   await frame.getByRole('button',{name:'导入到表单',exact:true}).click();
@@ -359,7 +359,7 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
   for(const field of ['addresses','peers','listen_port','remote_routes']) expect(records.vpn1.data[field]).toBeUndefined();
   await expectReadableThemes(page, frame.locator('body'));
   await page.screenshot({path:testInfo.outputPath('vpn-sing-box-form.png')});
-  await frame.getByRole('button',{name:'收起编辑',exact:true}).click();
+  await clickFar(frame.getByRole('button',{name:'收起编辑',exact:true}));
   await frame.locator('.vpn-outlet').filter({has:frame.getByRole('heading',{name:'vpn1',exact:true})}).getByRole('button',{name:'编辑',exact:true}).click();
   await expect(frame.getByLabel('使用节点')).toHaveValue('1');
   await expect(frame.getByLabel('链式代理：第一跳',{exact:true})).toHaveValue('0');
@@ -627,7 +627,7 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   await expectNoPageOverflow(page);
   await expectReadableThemes(page, frame.locator('body'));
   await frame.locator('.vpn-editor').screenshot({path:testInfo.outputPath('vpn-listeners.png')});
-  await frame.getByRole('button', {name:'收起编辑', exact:true}).click();
+  await clickFar(frame.getByRole('button', {name:'收起编辑', exact:true}));
 
   await pacePluginFrameRequests(page);
   // Control API: groups with their choice, switching a selector, a delay test and connections.
@@ -691,7 +691,7 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   expect(actions.slice(beforeServer).map(a => a.id)).toEqual(['put']);
   expect(records.srv.data).toMatchObject({role:'server', listen_port:51820, masquerade:true, peers:[{name:'phone', public_key:clientKey, key_secret:'wgc_srv_1'}]});
   expect(records.srv.data.slot).toBeUndefined();
-  await frame.getByRole('button', {name:'收起编辑', exact:true}).click();
+  await clickFar(frame.getByRole('button', {name:'收起编辑', exact:true}));
   await expect(frame.locator('.vpn-editor')).toBeHidden();
   await card('srv').getByRole('button', {name:'客户端', exact:true}).click();
   await expect(phone).toContainText('私钥由本机保存');
@@ -765,7 +765,7 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
   expect(actions.filter(a => a.id === 'set_core_config').at(-1).payload).toMatchObject({key:'vpn2', name:'core_xray_vpn2', format:'links', driver:'xray', value:'',
     inbounds:[{type:'mixed', listen:'', port:1080, users:[{name:'user1', password}], udp:true}]});
   await expect(card('vpn2')).toContainText('Xray · 仅服务');
-  await frame.getByRole('button', {name:'收起编辑', exact:true}).click();
+  await clickFar(frame.getByRole('button', {name:'收起编辑', exact:true}));
 
   // Read-only mode: every write control locks with the hint; reads, checks and control API reads stay.
   await pacePluginFrameRequests(page);

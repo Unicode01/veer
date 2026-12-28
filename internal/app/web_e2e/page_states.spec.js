@@ -2,7 +2,7 @@
 // panel's language and never a code, a colour that agrees with the words, and
 // a dash where nothing is known.
 const { expect, test } = require('@playwright/test');
-const { browserErrors, localeOf, openPlugin, openDashboard } = require('./fixtures.cjs');
+const { browserErrors, clickFar, localeOf, openPlugin, openDashboard } = require('./fixtures.cjs');
 
 test.afterEach(async ({ page }) => {
   expect(browserErrors.get(page) || [], 'browser console and page errors').toEqual([]);
@@ -195,7 +195,7 @@ test('QoS shows the stored shares again after a reload that drops the changes', 
   await expect(shares).toHaveCount(2);
   const stored = await shares.evaluateAll((inputs) => inputs.map((input) => input.value));
   await shares.first().fill('7');
-  await frame.getByRole('button', { name: text('重新加载', 'Reload'), exact: true }).click();
+  await clickFar(frame.getByRole('button', { name: text('重新加载', 'Reload'), exact: true }));
   await expect(page.locator('#confirmSubmitBtn')).toHaveText(text('放弃并重新加载', 'Discard and Reload'));
   await page.locator('#confirmSubmitBtn').click();
   await expect.poll(() => shares.evaluateAll((inputs) => inputs.map((input) => input.value))).toEqual(stored);

@@ -529,7 +529,7 @@ test('VPN editor names the strategy group in place of the node picker and brings
   }, localeOf(testInfo));
   const zh = localeOf(testInfo) === 'zh-CN';
   const card = (name) => frame.locator('.vpn-outlet').filter({ has: frame.getByRole('heading', { name, exact: true }) });
-  const edit = (name) => card(name).getByRole('button', { name: zh ? '编辑' : 'Edit', exact: true }).click();
+  const edit = (name) => clickFar(card(name).getByRole('button', { name: zh ? '编辑' : 'Edit', exact: true }));
   const editor = frame.locator('.vpn-editor');
   const picker = frame.getByLabel(zh ? '使用节点' : 'Node', { exact: true });
   const firstHop = frame.getByLabel(zh ? '链式代理：第一跳' : 'Proxy chain: first hop', { exact: true });
@@ -1614,9 +1614,9 @@ async function openDdns(page, testInfo, records, status) {
   rig.field = (zhName, enName) => frame.getByLabel(text(zhName, enName), { exact: true });
   rig.button = (scope, zhName, enName) => scope.getByRole('button', { name: text(zhName, enName), exact: true });
   rig.row = (name) => frame.locator('tbody').first().locator('tr').filter({ hasText: name });
-  rig.edit = (name) => rig.button(rig.row(name), '编辑', 'Edit').click();
+  rig.edit = (name) => clickFar(rig.button(rig.row(name), '编辑', 'Edit'));
   rig.add = () => rig.button(header, '添加任务', 'Add Profile').click();
-  rig.save = () => rig.button(frame, '保存配置', 'Save Profile').click();
+  rig.save = () => clickFar(rig.button(frame, '保存配置', 'Save Profile'));
   rig.editor = frame.locator('.ddns-editor').first();
   return Object.assign(rig, opened);
 }
