@@ -400,7 +400,11 @@ async function openPlugin(page, testInfo, source, handler, locale, providers) {
       console.log('missing fixture: ' + method + ' ' + pid + '/' + endpoint);
       return route.fulfill({ status: 404, json: { error: 'missing fixture: ' + method + ' ' + pid + '/' + endpoint } });
     }
+    // Done, but the answer never arrives.
+    if (out && out.lost) return route.abort();
     if (out && out.status >= 400) return route.fulfill({ status: out.status, json: out.json });
+    // The bytes of a file.
+    if (out && typeof out.body === 'string') return route.fulfill({ contentType: 'application/octet-stream', body: out.body });
     // The daemon hands on the result of a query only.
     if (pid === id && call.kind === 'actions' && !queries.has(call.name)) return route.fulfill({ json: { ...out, result: undefined } });
     return route.fulfill({ json: out });
