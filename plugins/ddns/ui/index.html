@@ -218,6 +218,8 @@
           'toast.credsCleared': '凭据已清除。',
           'toast.deleted': '已删除任务 {{name}}。',
           'toast.updated': '已触发更新。',
+          'error.notLoaded': '没有读到当前配置，页面上显示的可能是默认值。重新加载成功之前不能保存。',
+          'error.stillLoading': '当前配置还没有加载完，请稍后再试。',
           'error.nameRequired': '请输入任务名称。',
           'error.domainRequired': '请输入有效域名（例如 example.com）。',
           'error.interfaceRequired': '选择“指定网卡接口”时必须填写接口名。',
@@ -384,6 +386,8 @@
           'toast.credsCleared': 'Credentials cleared.',
           'toast.deleted': 'Deleted profile {{name}}.',
           'toast.updated': 'Update triggered.',
+          'error.notLoaded': 'The current settings could not be read, so this page may show defaults. Nothing can be saved until it loads again.',
+          'error.stillLoading': 'The current settings are still loading. Try again in a moment.',
           'error.nameRequired': 'Please enter a profile name.',
           'error.domainRequired': 'Please enter a valid domain (e.g. example.com).',
           'error.interfaceRequired': 'An interface name is required when Address Source is Interface.',
@@ -627,6 +631,39 @@
       let busy = false;
       let statusInFlight = false;
       let profileRecords = [];
+      // Until the profiles were read once nobody knows which keys are taken.
+      let profilesRead = false;
+      let profilesFailed = false;
+      // Counts the writes that have ended. What one stored is on the page at
+      // once, and a list asked for before that is left out.
+      let profileWrites = 0;
+      function showProfile(key, record) {
+        const at = profileRecords.findIndex(function (r) { return r.key === key; });
+        profileRecords = profileRecords.slice();
+        profileRecords.splice(at < 0 ? profileRecords.length : at, at < 0 ? 0 : 1, ...(record ? [record] : []));
+        profileWrites += 1;
+      }
+      // The profile of a row as it is now: the row may be older.
+      function storedProfile(rec) { return profileRecords.find(function (r) { return r.key === rec.key; }); }
+      function storedProfileKey(key) { return !!storedProfile({ key: key }); }
+      // Whether the profile of a save without an answer is stored after all.
+      function storedAsSent(sent) {
+        const record = storedProfile({ key: sent.key });
+        return !!record && Object.keys(sent.data).every(function (name) {
+          return JSON.stringify(record.data[name]) === JSON.stringify(sent.data[name]);
+        });
+      }
+      async function readProfiles() {
+        const writes = profileWrites;
+        try {
+          const answer = await F.data.list('profiles', { limit: 64 });
+          if (writes === profileWrites) profileRecords = (answer && answer.records) || [];
+          profilesRead = true;
+        } catch (err) {
+          profilesFailed = true;
+          throw err;
+        }
+      }
       let statusData = { summary: {}, profiles: [], history: [] };
       let statusError = null;
       let ifaceData = { wans: [], interfaces: [] };
@@ -968,6 +1005,8 @@
           return;
         }
         if (!await leaveEditor()) return;
+        rec = storedProfile(rec);
+        if (!rec) return;
         const d = rec.data || {};
         editingProfile = { key: rec.key };
         pTitleSpec = ['profiles.edit', { name: d.name || rec.key }];
@@ -1013,6 +1052,8 @@
           return;
         }
         if (!await leaveEditor()) return;
+        rec = storedProfile(rec);
+        if (!rec) return;
         const d = rec.data || {};
         const prov = d.provider || 'cloudflare';
         editingCreds = { key: rec.key, provider: prov, name: d.name || rec.key, configured: credentialConfigured(rec.key) };
@@ -1035,6 +1076,7 @@
         const stored = previous && previous.data || {};
         let data;
         try {
+          if (!profilesRead) throw new Error(T(profilesFailed ? 'error.notLoaded' : 'error.stillLoading'));
           data = buildProfilePayload({
             name: pName.value,
             provider: pProvider.value,
@@ -1066,16 +1108,51 @@
           notifyError(err);
           return;
         }
-        const existingKeys = new Set(profileRecords.map(function (r) { return r.key; }));
-        const key = (editingProfile && editingProfile.key) || profileKey(data.name, function (k) { return existingKeys.has(k); });
+        const options = { enabled: data.enabled };
+        // A new one whose answer was lost may be stored, as any of the tries sent
+        // it: saving it again is an update then, not a second one.
+        const sent = editingProfile && editingProfile.sent || [];
+        const sentKey = function () { return (sent.find(storedAsSent) || { key: '' }).key; };
+        let key = editingProfile && editingProfile.key || '';
+        const create = function () {
+          key = profileKey(data.name, storedProfileKey);
+          return F.data.create('profiles', data, Object.assign({ key: key }, options));
+        };
         startSave();
         try {
-          await F.data.upsert('profiles', key, data, { enabled: data.enabled });
+          if (sent.length) {
+            await readProfiles();
+            key = sentKey();
+          }
+          const record = await (key ? F.data.upsert('profiles', key, data, options) : create().catch(async function (err) {
+            if (err.status !== 409 || !/already exists/.test(F.errorText(err))) throw err;
+            await readProfiles();
+            // A try sent before may be stored only now. Else another page has made
+            // one of that key meanwhile: the next free one.
+            key = sentKey();
+            return key ? F.data.upsert('profiles', key, data, options) : create();
+          }));
+          showProfile(key, Object.assign({ key: key, data: data, enabled: data.enabled }, record));
           closeEditors();
           notify(T('toast.saved'), 3000, 'success');
           await loadAll();
         } catch (err) {
+          // Stored, but it could not be applied: the error comes with the
+          // record, and the editor is the one of that profile from here on.
+          const record = err && err.payload || {};
+          if (record.key === key && record.data) {
+            showProfile(key, record);
+            editingProfile = { key: key };
+            pTitleSpec = ['profiles.edit', { name: data.name || key }];
+            syncEditorTexts();
+            renderProfiles();
+          }
           notifyError(err);
+          if (record.key !== key && editingProfile && !editingProfile.key) {
+            if (key) editingProfile.sent = sent.concat({ key: key, data: data });
+            // Stored after all, it is in the list at once.
+            await readProfiles().catch(function () {});
+          }
         } finally {
           idle();
         }
@@ -1158,6 +1235,7 @@
         syncButtons();
         try {
           await F.action('delete_profile', { key: rec.key });
+          showProfile(rec.key);
           if ((editingProfile && editingProfile.key === rec.key) || (editingCreds && editingCreds.key === rec.key)) closeEditors();
           if (lastTestResult && lastTestResult.key === rec.key) {
             lastTestResult = null;
@@ -1404,12 +1482,11 @@
 
       async function loadAll() {
         try {
-          const [resProfiles, resIfaces] = await Promise.all([
-            F.data.list('profiles', { limit: 64 }),
+          const [resIfaces] = await Promise.all([
             query('interfaces').catch(function () { return null; }),
+            readProfiles(),
             readStatus()
           ]);
-          profileRecords = (resProfiles && resProfiles.records) || [];
           ifaceData = resIfaces || { wans: [], interfaces: [] };
           syncButtons();
           renderStatus();

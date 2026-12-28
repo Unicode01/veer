@@ -2772,7 +2772,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-ddns"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde_json",
  "veer-plugin",
@@ -2780,7 +2780,7 @@ dependencies = [
 
 [[package]]
 name = "veer-plugin-dns-core"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "http-body-util",
  "hyper",

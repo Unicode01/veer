@@ -1604,6 +1604,7 @@ async function openDdns(page, testInfo, records, status) {
     if (kind === 'resources' && method === 'GET') return { records };
     if (kind === 'actions' && name === 'status') return rig.status();
     if (kind === 'actions' && name === 'interfaces') return { result: { wans: rig.wans, interfaces: [{ name: 'eth0' }, { name: 'eth1' }] } };
+    key = key || (body && body.key); // a new record names itself in the body
     rig.writes.push({ name, key, data: body && body.data, payload });
     if (rig.hold) await rig.hold;
     if (rig.failing) return { status: 500, json: { error: 'the disk is full' } };
@@ -2798,14 +2799,14 @@ test('DNS page logs queries, turns names into rules and takes encrypted upstream
   const allow = text('放行', 'Allow'), block = text('拦截', 'Block');
   await clickFar(row('x.ads.example').getByRole('button', { name: allow, exact: true }));
   await expect(row('x.ads.example').getByRole('button', { name: block, exact: true })).toBeVisible();
-  expect(writes).toEqual([{ method: 'PUT', resource: 'rules', key: 'quick_allow', data: { name: text('快速放行', 'Quick Allow'), action: 'allow', enabled: true, domains: ['x.ads.example'] } }]);
+  expect(writes).toEqual([{ method: 'POST', resource: 'rules', key: 'quick_allow', data: { name: text('快速放行', 'Quick Allow'), action: 'allow', enabled: true, domains: ['x.ads.example'] } }]);
   await expect(page.locator('#toastStack')).toContainText(text('已放行 x.ads.example。', 'x.ads.example is allowed.'));
   await clickFar(row('gone.example').getByRole('button', { name: block, exact: true }));
   await expect(row('gone.example').getByRole('button', { name: allow, exact: true })).toBeVisible();
   await clickFar(row('x.ads.example').getByRole('button', { name: block, exact: true }));
   await expect(row('x.ads.example').getByRole('button', { name: allow, exact: true })).toBeVisible();
   expect(writes.slice(1)).toEqual([
-    { method: 'PUT', resource: 'rules', key: 'quick_block', data: { name: text('快速拦截', 'Quick Block'), action: 'block', enabled: true, domains: ['gone.example'] } },
+    { method: 'POST', resource: 'rules', key: 'quick_block', data: { name: text('快速拦截', 'Quick Block'), action: 'block', enabled: true, domains: ['gone.example'] } },
     { method: 'DELETE', resource: 'rules', key: 'quick_allow', data: null },
     { method: 'PUT', resource: 'rules', key: 'quick_block', data: { name: text('快速拦截', 'Quick Block'), action: 'block', enabled: true, domains: ['gone.example', 'x.ads.example'] } }
   ]);

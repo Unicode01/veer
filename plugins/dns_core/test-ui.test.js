@@ -256,8 +256,9 @@ test('DNS page sends forward rule sets to a group and turns its new buttons off 
   assert.match(source, /if \(action === 'forward'\) data\.upstream = ruleGroupSelect\.value; else delete data\.upstream;/);
   assert.match(source, /groupField\.hidden = ruleActionSelect\.value !== 'forward';/);
   assert.match(source, /F\.action\('refresh_lists', key \? \{ key \} : \{\}\)/);
-  // A rule set keeps the key it was made with.
-  assert.match(source, /const key = ruleEditing\.key \|\| ruleKey\(name, /);
+  // A rule set keeps the key it was made with; only a new one looks for a free key.
+  assert.match(source, /const own = ruleEditing\.key \|\| sentKey\(\);/);
+  assert.match(source, /key = own \|\| freeKey\(\);/);
   // Rows: update, edit and delete go through rowButton, which read-only mode turns off.
   assert.match(source, /rowButton\('action\.update', function \(\) \{ refreshLists\(record\.key\); \}\)/);
   assert.match(source, /rowButton\('action\.delete', function \(\) \{ deleteRule\(record\); \}, true\)/);

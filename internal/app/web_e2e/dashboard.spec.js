@@ -2330,7 +2330,7 @@ test('DNS page shows the server, saves settings and local names and runs lookups
   await hosts.getByLabel(text('地址（逗号或空格分隔）', 'Addresses (comma or space separated)')).fill('192.168.1.30, fd00:1::30');
   await hosts.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
   await expect.poll(() => writes.length).toBe(2);
-  expect(writes[1]).toEqual({ method: 'PUT', resource: 'hosts', key: 'wildcard.dev.lan', body: { data: { name: '*.dev.lan', addresses: ['192.168.1.30', 'fd00:1::30'], enabled: true }, enabled: true } });
+  expect(writes[1]).toEqual({ method: 'POST', resource: 'hosts', key: 'wildcard.dev.lan', body: { key: 'wildcard.dev.lan', data: { name: '*.dev.lan', addresses: ['192.168.1.30', 'fd00:1::30'], enabled: true }, enabled: true } });
   await expect(hosts.locator('tbody tr')).toHaveCount(3);
   await expect(hosts.locator('tbody')).toContainText('*.dev.lan');
 
@@ -2353,7 +2353,7 @@ test('DNS page shows the server, saves settings and local names and runs lookups
   await rules.getByLabel(text('域名（每行一个）', 'Domains (one per line)')).fill('corp.example\n=git.corp.example\n');
   await rules.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
   await expect.poll(() => writes.length).toBe(3);
-  expect(writes[2]).toEqual({ method: 'PUT', resource: 'rules', key: 'corp', body: { data: { name: 'Corp', action: 'forward', clients: [], domains: ['corp.example', '=git.corp.example'], url: '', file: '', category: '', interval_hours: 24, interface: '', proxy: '', proxy_username: '', enabled: true, upstream: 'office' }, enabled: true } });
+  expect(writes[2]).toEqual({ method: 'POST', resource: 'rules', key: 'corp', body: { key: 'corp', data: { name: 'Corp', action: 'forward', clients: [], domains: ['corp.example', '=git.corp.example'], url: '', file: '', category: '', interval_hours: 24, interface: '', proxy: '', proxy_username: '', enabled: true, upstream: 'office' }, enabled: true } });
   await expect(rules.locator('tbody tr')).toHaveCount(2);
   await expect(rules.locator('tbody tr').filter({ hasText: 'Corp' })).toContainText(text('分流 → office', 'Forward → office'));
 
@@ -2369,7 +2369,7 @@ test('DNS page shows the server, saves settings and local names and runs lookups
   await groups.getByLabel(text('出口接口（可空）', 'Interface (optional)')).fill('wg1');
   await groups.getByRole('button', { name: text('保存', 'Save'), exact: true }).click();
   await expect.poll(() => writes.length).toBe(4);
-  expect(writes[3]).toEqual({ method: 'PUT', resource: 'upstreams', key: 'lab', body: { data: { servers: ['10.9.0.1'], strategy: 'race', timeout_ms: 2000, interface: 'wg1', through_exit: false, bootstrap: [], proxy: '', proxy_username: '' }, enabled: true } });
+  expect(writes[3]).toEqual({ method: 'POST', resource: 'upstreams', key: 'lab', body: { key: 'lab', data: { servers: ['10.9.0.1'], strategy: 'race', timeout_ms: 2000, interface: 'wg1', through_exit: false, bootstrap: [], proxy: '', proxy_username: '' }, enabled: true } });
   await expect(groups.locator('tbody tr')).toHaveCount(2);
 
   // Lookups say where the answer came from; an error stays in the card.

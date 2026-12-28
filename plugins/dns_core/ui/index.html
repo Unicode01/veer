@@ -259,6 +259,8 @@
           'action.addGroup': '添加上游组',
           'error.groupKey': '组名只能用小写字母、数字和 _ . -，以字母或数字开头，且不能是 default。',
           'error.groupTaken': '已有组 {{name}}。',
+          'error.notLoaded': '没有读到当前配置，页面上显示的可能是默认值。重新加载成功之前不能保存。',
+          'error.stillLoading': '当前配置还没有加载完，请稍后再试。',
           'error.serversRequired': '请至少输入一台服务器。',
           'confirm.deleteGroupTitle': '删除上游组',
           'confirm.deleteGroupMessage': '删除 {{name}} 后，引用它的分流规则集不再生效。',
@@ -633,6 +635,8 @@
           'action.addGroup': 'Add Group',
           'error.groupKey': 'A group key holds lowercase letters, digits and _ . - only, starts with a letter or digit, and is not default.',
           'error.groupTaken': 'Group {{name}} exists already.',
+          'error.notLoaded': 'The current settings could not be read, so this page may show defaults. Nothing can be saved until it loads again.',
+          'error.stillLoading': 'The current settings are still loading. Try again in a moment.',
           'error.serversRequired': 'Enter at least one server.',
           'confirm.deleteGroupTitle': 'Delete upstream group?',
           'confirm.deleteGroupMessage': 'After {{name}} is deleted, the forward rule sets that use it stop working.',
@@ -1290,6 +1294,11 @@
             saved = !!data.proxy_password;
             sync();
           },
+          // Written, though not read back: whether a password is stored now.
+          stored: function (data) {
+            saved = !!data.proxy_password || saved && data.proxy_password !== '';
+            sync();
+          },
           // Puts what was entered into the record, or throws what is wrong.
           save: function (data) {
             const list = words(servers.value);
@@ -1541,13 +1550,107 @@
       function defaultRecord(records) {
         return records.find(function (record) { return record && record.key === RECORD_KEY; }) || null;
       }
+      // How many writes of each resource have ended. A list asked for before
+      // the last one did is not what is stored: it is left out, and the one
+      // read after the write comes in.
+      const written = {};
+      function writesOf(resource) { return written[resource] || 0; }
+      async function readList(resource, limit) {
+        const writes = writesOf(resource);
+        return { resource, writes, records: (await listResource(resource, limit)).filter(function (record) { return record && record.key; }) };
+      }
+      function showLists(lists) {
+        lists.forEach(function (list) {
+          if (list.writes !== writesOf(list.resource)) return;
+          if (list.resource === 'settings') settingsRecord = defaultRecord(list.records);
+          else if (list.resource === 'hosts') hostRecords = list.records;
+          else if (list.resource === 'rules') ruleRecords = list.records;
+          else {
+            upstreamRecord = defaultRecord(list.records);
+            groupRecords = list.records.filter(function (record) { return record.key !== RECORD_KEY; });
+          }
+        });
+      }
+      // What a write stored is on the page at once, not only with the next
+      // list: a row opened before that would bring the old values back.
+      function showRecord(resource, key, record) {
+        // The place in the list is that of the first save.
+        function changed(records) {
+          const at = records.findIndex(function (item) { return item.key === key; });
+          const next = records.slice();
+          next.splice(at < 0 ? next.length : at, at < 0 ? 0 : 1, ...(record ? [record] : []));
+          return next;
+        }
+        if (resource === 'settings') settingsRecord = record;
+        else if (resource === 'hosts') hostRecords = changed(hostRecords);
+        else if (resource === 'rules') ruleRecords = changed(ruleRecords);
+        else if (key === RECORD_KEY) upstreamRecord = record;
+        else groupRecords = changed(groupRecords);
+      }
+      // A new entry is created, so one stored under its key meanwhile stays:
+      // the error is `taken` then. A record that was stored but could not be
+      // applied comes with the error: that one is `stored`.
+      async function putRecord(resource, key, data, enabled, isNew) {
+        function show(record) { showRecord(resource, key, Object.assign({ key, data, enabled }, record)); }
+        try {
+          show(await (isNew ? F.data.create(resource, data, { key, enabled }) : F.data.upsert(resource, key, data, { enabled })));
+        } catch (e) {
+          const answer = e && e.payload || {};
+          if (answer.key === key && answer.data) {
+            e.stored = true;
+            show(answer);
+          }
+          if (isNew && e.status === 409 && /already exists/.test(F.errorText(e))) e.taken = true;
+          throw e;
+        } finally {
+          written[resource] = writesOf(resource) + 1;
+        }
+      }
+      async function dropRecord(resource, key) {
+        try {
+          await F.data.delete(resource, key);
+        } catch (e) {
+          // Deleted, but that could not be applied.
+          if (!e || !e.payload || e.payload.status !== 'deleted') throw e;
+          notifyError(e);
+        } finally {
+          written[resource] = writesOf(resource) + 1;
+        }
+        showRecord(resource, key, null);
+      }
+      // Whether the rule set of a save without an answer is stored after all.
+      function storedAsSent(sent) {
+        const record = ruleRecords.find(function (item) { return item.key === sent.key; });
+        return !!record && Object.keys(sent.data).every(function (name) {
+          return name === 'proxy_password' || JSON.stringify(record.data[name]) === JSON.stringify(sent.data[name]);
+        });
+      }
+      // The record of a row as it is now: the row may be older.
+      function asStored(records, record) {
+        return record && records.find(function (item) { return item.key === record.key; }) || null;
+      }
+      // Until everything was read once, the forms show defaults and the lists
+      // miss entries: nothing is stored from them.
+      let recordsRead = false;
+      let loadFailed = false;
+      function unread() { return recordsRead ? '' : pageError(loadFailed ? 'error.notLoaded' : 'error.stillLoading'); }
+      function requireRecords() {
+        if (!recordsRead) throw unread();
+      }
       async function loadRecords() {
-        const values = await Promise.all([listResource('settings', 1), listResource('upstreams', 16), listResource('hosts', 2048), listResource('rules', 32)]);
-        settingsRecord = defaultRecord(values[0]);
-        upstreamRecord = defaultRecord(values[1]);
-        groupRecords = values[1].filter(function (record) { return record && record.key && record.key !== RECORD_KEY; });
-        hostRecords = values[2].filter(function (record) { return record && record.key; });
-        ruleRecords = values[3].filter(function (record) { return record && record.key; });
+        try {
+          showLists(await Promise.all([readList('settings', 1), readList('upstreams', 16), readList('hosts', 2048), readList('rules', 32)]));
+        } catch (e) {
+          loadFailed = true;
+          throw e;
+        }
+        // What was typed over the defaults before the first answer is no edit of
+        // the stored settings: kept, a save would write the defaults around it.
+        if (!recordsRead) {
+          setDirty('settings', false);
+          setDirty('upstreams', false);
+        }
+        recordsRead = true;
         // A form with unsaved edits keeps them: saving the settings must not
         // drop the edits in the upstream form, and the other way round.
         if (!dirty.settings) fillSettings();
@@ -1599,14 +1702,19 @@
         setBusy(button, true, T('status.saving'));
         setStatus('status.saving');
         const sent = edits[resource];
-        try {
-          await F.data.upsert(resource, RECORD_KEY, data, { enabled: true });
+        function isStored() {
           // Edits made meanwhile are not saved yet: the form keeps them.
           if (edits[resource] === sent) setDirty(resource, false);
-          await loadRecords();
+          if (resource === 'upstreams') upstreamEncrypted.stored(data);
+        }
+        try {
+          await putRecord(resource, RECORD_KEY, data, true);
+          isStored();
+          await loadRecords().catch(notifyError);
           setStatus('status.saved');
           notify(T(toastKey));
         } catch (e) {
+          if (e.stored) isStored();
           setStatus('status.saveFailed');
           notifyError(e);
         } finally {
@@ -1619,6 +1727,7 @@
         if (readOnly()) return;
         let data;
         try {
+          requireRecords();
           const listenInterfaces = words(interfacesInput.value);
           if (listenInterfaces.length > 16) throw new Error(T('error.maxInterfaces'));
           const minTtl = wholeNumber('min_ttl');
@@ -1651,6 +1760,7 @@
         if (readOnly()) return;
         let data;
         try {
+          requireRecords();
           const servers = words(serversInput.value);
           if (servers.length > 4) throw new Error(T('error.maxServers'));
           data = upstreamEncrypted.save(Object.assign({}, upstreamRecord && upstreamRecord.data || {}, {
@@ -1828,7 +1938,9 @@
           return;
         }
         if (editing && dirty.host && !(await discardOk(editing.name))) return;
-        editing = record ? { key: record.key, name: hostName(record) } : { key: '', name: '' };
+        record = asStored(hostRecords, record);
+        if (key && !record) return;
+        editing = record ? { key: record.key, name: hostName(record), old: [] } : { key: '', name: '', old: [] };
         editorError = '';
         const data = record && record.data || {};
         hostNameInput.value = editing.name;
@@ -1856,32 +1968,45 @@
         const addresses = words(hostAddressesInput.value);
         editorError = !name ? pageError('error.nameRequired') : (!addresses.length ? pageError('error.addressesRequired') : '');
         const key = hostKey(name);
-        const taken = hostRecords.find(function (record) { return record.key === key && record.key !== editing.key; });
+        // The names this entry leaves, and one it left whose removal failed.
+        const old = editing.old.concat(editing.key && editing.key !== key ? editing.key : []);
+        const own = editing.key === key || editing.old.includes(key);
+        const taken = hostRecords.find(function (record) { return record.key === key && !own; });
         if (!editorError && taken) editorError = pageError('error.nameTaken', { name, other: hostName(taken) });
+        if (!recordsRead) editorError = unread();
         if (editorError) {
           renderEditor();
           return;
         }
         const enabled = hostEnabledInput.checked;
-        const previous = editing.key;
         setBusy(hostSaveButton, true, T('status.saving'));
         setStatus('status.saving');
         try {
-          await F.data.upsert('hosts', key, { name, addresses, enabled }, { enabled });
+          let unapplied = null;
+          await putRecord('hosts', key, { name, addresses, enabled }, enabled, !own).catch(function (e) {
+            if (!e.stored) throw e;
+            unapplied = e;
+          });
           // A renamed entry moves to the key of its new name.
-          if (previous && previous !== key) await F.data.delete('hosts', previous);
+          editing = { key, name, old };
+          for (const gone of old) {
+            if (gone !== key && hostRecords.some(function (record) { return record.key === gone; })) await dropRecord('hosts', gone);
+          }
+          editing.old = [];
+          if (unapplied) throw unapplied;
           editing = null;
           editorError = '';
           setDirty('host', false);
           setStatus('status.saved');
           notify(T('toast.hostSaved'));
         } catch (e) {
-          editorError = e;
+          editorError = e.taken ? pageError('error.nameTaken', { name, other: name }) : e;
           setStatus('status.saveFailed');
         } finally {
           setBusy(hostSaveButton, false);
         }
         renderEditor();
+        renderHosts();
         await reloadHosts();
         loadStatus();
       }
@@ -1897,7 +2022,8 @@
             danger: true
           });
           if (!confirmed || readOnly()) return;
-          await F.data.delete('hosts', record.key);
+          await dropRecord('hosts', record.key);
+          renderHosts();
           if (editing && editing.key === record.key) closeEditor();
           notify(T('toast.hostDeleted', { name }));
         } catch (e) {
@@ -1908,7 +2034,7 @@
       }
       async function reloadHosts() {
         try {
-          hostRecords = (await listResource('hosts', 2048)).filter(function (record) { return record && record.key; });
+          showLists([await readList('hosts', 2048)]);
         } catch (e) {
           notifyError(e);
         }
@@ -1992,12 +2118,12 @@
           return;
         }
         if (groupEditing && dirty.group && !(await discardOk(groupEditing.key))) return;
-        groupEditing = record ? { key: record.key } : { key: '' };
+        record = asStored(groupRecords, record);
+        if (key && !record) return;
+        editGroup(record ? record.key : '');
         groupError = '';
         const data = groupData(record);
-        groupKeyInput.value = record ? record.key : '';
-        groupKeyInput.disabled = !!record;
-        groupKeyInput.title = record ? T('hint.groupKeyFixed') : '';
+        groupKeyInput.value = groupEditing.key;
         groupServersInput.value = Array.isArray(data.servers) ? data.servers.join('\n') : '';
         groupStrategySelect.value = data.strategy === 'order' ? 'order' : 'race';
         numberInputs.group_timeout_ms.value = String(data.timeout_ms);
@@ -2007,6 +2133,12 @@
         setDirty('group', false);
         renderGroupEditor();
         reveal(groupEditor, record ? groupServersInput : groupKeyInput);
+      }
+      // The key of a stored group stays.
+      function editGroup(key) {
+        groupEditing = { key };
+        groupKeyInput.disabled = !!key;
+        groupKeyInput.title = key ? T('hint.groupKeyFixed') : '';
       }
       function closeGroupEditor() {
         groupEditing = null;
@@ -2031,6 +2163,7 @@
         } catch (e) {
           groupError = e;
         }
+        if (!recordsRead) groupError = unread();
         if (!groupError && !validGroupKey(key)) groupError = pageError('error.groupKey');
         if (!groupError && !groupEditing.key && groupRecords.some(function (record) { return record.key === key; })) groupError = pageError('error.groupTaken', { name: key });
         if (!groupError && !servers.length) groupError = pageError('error.serversRequired');
@@ -2055,18 +2188,23 @@
         setBusy(groupSaveButton, true, T('status.saving'));
         setStatus('status.saving');
         try {
-          await F.data.upsert('upstreams', key, data, { enabled: true });
+          await putRecord('upstreams', key, data, true, !groupEditing.key);
           groupEditing = null;
           setDirty('group', false);
           setStatus('status.saved');
           notify(T('toast.groupSaved'));
         } catch (e) {
-          groupError = e;
+          if (e.stored) {
+            editGroup(key);
+            groupEncrypted.stored(data);
+          }
+          groupError = e.taken ? pageError('error.groupTaken', { name: key }) : e;
           setStatus('status.saveFailed');
         } finally {
           setBusy(groupSaveButton, false);
         }
         renderGroupEditor();
+        renderGroupsAndRules();
         await reloadGroupsAndRules();
         loadStatus();
       }
@@ -2083,7 +2221,8 @@
             danger: true
           });
           if (!confirmed || readOnly()) return;
-          await F.data.delete('upstreams', record.key);
+          await dropRecord('upstreams', record.key);
+          renderGroupsAndRules();
           if (groupEditing && groupEditing.key === record.key) closeGroupEditor();
           notify(T('toast.groupDeleted', { name: record.key }));
         } catch (e) {
@@ -2094,12 +2233,13 @@
       }
       async function reloadGroupsAndRules() {
         try {
-          const values = await Promise.all([listResource('upstreams', 16), listResource('rules', 32)]);
-          groupRecords = values[0].filter(function (record) { return record && record.key && record.key !== RECORD_KEY; });
-          ruleRecords = values[1].filter(function (record) { return record && record.key; });
+          showLists(await Promise.all([readList('upstreams', 16), readList('rules', 32)]));
         } catch (e) {
           notifyError(e);
         }
+        renderGroupsAndRules();
+      }
+      function renderGroupsAndRules() {
         renderGroups();
         syncRuleForm();
         renderRules();
@@ -2190,12 +2330,17 @@
         F.requestResize();
       }
       async function openRuleEditor(record) {
+        // A name of the log may be on its way into this rule set.
+        await quickRules;
+        if (readOnly() || pendingButton) return;
         const key = record ? record.key : '';
         if (ruleEditing && ruleEditing.key === key) {
           reveal(ruleEditor, ruleNameInput);
           return;
         }
         if (ruleEditing && dirty.rule && !(await discardOk(ruleEditing.name))) return;
+        record = asStored(ruleRecords, record);
+        if (key && !record) return;
         ruleEditing = record ? { key: record.key, name: ruleName(record) } : { key: '', name: '' };
         ruleError = '';
         const data = ruleData(record);
@@ -2256,6 +2401,7 @@
         } catch (e) {
           ruleError = e;
         }
+        if (!recordsRead) ruleError = unread();
         if (!ruleError && !name) ruleError = pageError('error.nameRequired');
         if (!ruleError && fromFile && !file) ruleError = pageError('error.fileRequired');
         if (!ruleError && badClient) ruleError = pageError('error.client', { value: badClient });
@@ -2273,27 +2419,52 @@
           renderRuleEditor();
           return;
         }
-        const key = ruleEditing.key || ruleKey(name, function (candidate) { return ruleRecords.some(function (record) { return record.key === candidate; }); });
-        const previous = ruleRecords.find(function (record) { return record.key === key; });
+        // A new one whose answer was lost may be stored, as any of the tries sent
+        // it: saving it again is an update then, not a second one.
+        const sent = ruleEditing.sent || [];
+        const passwordKept = passwordSaved || sent.some(function (item) { return !!item.data.proxy_password; });
+        function sentKey() { return (sent.find(storedAsSent) || { key: '' }).key; }
+        function freeKey() { return ruleKey(name, function (candidate) { return ruleRecords.some(function (record) { return record.key === candidate; }); }); }
         const enabled = ruleEnabledInput.checked;
-        const data = Object.assign({}, previous && previous.data || {}, { name, action, clients, domains, url, file, category: categories.join(', '), interval_hours: interval, interface: fromFile ? '' : ruleInterfaceInput.value.trim(), proxy, proxy_username: proxyUser, enabled });
-        if (action === 'forward') data.upstream = ruleGroupSelect.value; else delete data.upstream;
-        keepPassword(data, typedPassword, proxyUser, passwordSaved);
+        let key = '';
+        let data = null;
         setBusy(ruleSaveButton, true, T('status.saving'));
         setStatus('status.saving');
         try {
-          await F.data.upsert('rules', key, data, { enabled });
+          if (sent.length) showLists([await readList('rules', MAX_RULE_SETS)]);
+          const own = ruleEditing.key || sentKey();
+          key = own || freeKey();
+          const previous = ruleRecords.find(function (record) { return record.key === key; });
+          data = Object.assign({}, previous && previous.data || {}, { name, action, clients, domains, url, file, category: categories.join(', '), interval_hours: interval, interface: fromFile ? '' : ruleInterfaceInput.value.trim(), proxy, proxy_username: proxyUser, enabled });
+          if (action === 'forward') data.upstream = ruleGroupSelect.value; else delete data.upstream;
+          // The field of a new one says nothing of a password kept: empty is none.
+          keepPassword(data, typedPassword, ruleEditing.key ? proxyUser : '', passwordKept);
+          await putRecord('rules', key, data, enabled, !own).catch(async function (e) {
+            if (!e.taken) throw e;
+            showLists([await readList('rules', MAX_RULE_SETS)]);
+            const mine = sentKey();
+            // Another page has made one of that key meanwhile: the next free one.
+            key = mine || freeKey();
+            await putRecord('rules', key, data, enabled, !mine);
+          });
           ruleEditing = null;
           setDirty('rule', false);
           setStatus('status.saved');
           notify(T('toast.ruleSaved'));
         } catch (e) {
+          if (e.stored) {
+            ruleEditing = { key, name, source: file || url };
+            passwordSaved = !!data.proxy_password || passwordKept && data.proxy_password !== '';
+          } else if (!ruleEditing.key && key) {
+            ruleEditing.sent = sent.concat({ key, data });
+          }
           ruleError = e;
           setStatus('status.saveFailed');
         } finally {
           setBusy(ruleSaveButton, false);
         }
         renderRuleEditor();
+        renderGroupsAndRules();
         await reloadGroupsAndRules();
         loadStatus();
       }
@@ -2309,7 +2480,8 @@
             danger: true
           });
           if (!confirmed || readOnly()) return;
-          await F.data.delete('rules', record.key);
+          await dropRecord('rules', record.key);
+          renderGroupsAndRules();
           if (ruleEditing && ruleEditing.key === record.key) closeRuleEditor();
           notify(T('toast.ruleDeleted', { name }));
         } catch (e) {
@@ -2779,11 +2951,11 @@
         const on = !logOn();
         await runTask(logToggleButton, T('status.saving'), async function () {
           try {
+            requireRecords();
             // Only this field changes; edits in the settings form stay there.
             const records = await listResource('settings', 1);
             const current = defaultRecord(records);
-            await F.data.upsert('settings', RECORD_KEY, Object.assign({}, current && current.data || {}, { query_log: on }), { enabled: true });
-            settingsRecord = defaultRecord(await listResource('settings', 1));
+            await putRecord('settings', RECORD_KEY, Object.assign({}, current && current.data || {}, { query_log: on }), true);
             notify(T(on ? 'toast.logOn' : 'toast.logOff'));
           } catch (e) {
             notifyError(e);
@@ -2836,9 +3008,9 @@
         });
         return allowing.find(function (record) { return !ruleClients(record).length; }) || allowing[0];
       }
-      async function quickRule(name, action) {
+      async function quickRule(name, action, again) {
         try {
-          ruleRecords = (await listResource('rules', MAX_RULE_SETS)).filter(function (record) { return record && record.key; });
+          showLists([await readList('rules', MAX_RULE_SETS)]);
           const set = quickSet(action);
           const other = quickSet(action === 'block' ? 'allow' : 'block');
           const held = other && (other.data.domains || []).includes(name);
@@ -2851,19 +3023,21 @@
           if (!set && ruleRecords.length >= MAX_RULE_SETS) throw new Error(T('error.rulesFull'));
           if (held) {
             const rest = other.data.domains.filter(function (domain) { return domain !== name; });
-            if (rest.length || other.data.url || other.data.file) await F.data.upsert('rules', other.key, withoutPassword(Object.assign({}, other.data, { domains: rest })), { enabled: ruleEnabled(other) });
-            else await F.data.delete('rules', other.key);
+            if (rest.length || other.data.url || other.data.file) await putRecord('rules', other.key, withoutPassword(Object.assign({}, other.data, { domains: rest })), ruleEnabled(other));
+            else await dropRecord('rules', other.key);
           }
           if (!domains.includes(name)) {
             const key = set ? set.key : ruleKey('quick_' + action, function (candidate) { return ruleRecords.some(function (record) { return record.key === candidate; }); });
             const data = set ? withoutPassword(Object.assign({}, set.data)) : { name: T('quick.' + action), action, enabled: true };
             data.domains = domains.concat([name]);
-            await F.data.upsert('rules', key, data, { enabled: true });
+            await putRecord('rules', key, data, true, !set);
           }
           const allowing = action === 'block' && stillAllowing(ruleRecords.filter(function (record) { return record !== other || (record.data.domains || []).some(function (domain) { return domain !== name && covers(domain, name); }); }), name);
           if (allowing) notify(T(ruleClients(allowing).length ? 'toast.quickCoveredFor' : 'toast.quickCovered', { name, rule: ruleName(allowing) }));
           else notify(T(action === 'block' ? 'toast.quickBlock' : 'toast.quickAllow', { name }));
         } catch (e) {
+          // Another page has made the set meanwhile: the name goes into that one.
+          if (e.taken && !again) return quickRule(name, action, true);
           notifyError(e);
         }
         await reloadGroupsAndRules();
