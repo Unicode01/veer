@@ -170,6 +170,7 @@ fn kernel_runtime_can_grow_maps_when_idle_follows_go() {
     assert!(!kernel_runtime_can_grow_maps_when_idle(&actual, &desired, &flows, true));
     let nat = KernelRuntimeMapCountSnapshot { nat_entries: 1, ..Default::default() };
     assert!(!kernel_runtime_can_grow_maps_when_idle(&actual, &desired, &nat, true));
+    assert!(!kernel_runtime_can_grow_maps_when_idle(&caps(16384, 262144, 1), &desired, &flows, true), "only the NAT maps are to grow (Go: true)");
     assert!(kernel_runtime_can_grow_maps_when_idle(&caps(1, 131072, 1), &desired, &nat, false), "NAT ignored without NAT maps");
     assert!(!kernel_runtime_can_grow_maps_when_idle(&desired, &desired, &KernelRuntimeMapCountSnapshot::default(), true), "nothing to grow");
     assert!(kernel_runtime_needs_map_growth(&actual, &desired, true));

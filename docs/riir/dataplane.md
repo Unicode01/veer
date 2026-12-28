@@ -936,6 +936,10 @@ Entry: `reconcileWithPluginCatalog` (`kernel_runtime_linux.go:903-1776`).
   at their current capacity (`:1171-1242`). `stats_v4` is reused if large
   enough, else copied (`:1269-1283`). Without a collection, the hot-restart
   state is loaded instead (section 6.5).
+- Rust, since 2026-12-28: a rebuild starts over with empty maps to grow them
+  only while no flow exists (`kernel_runtime_can_grow_maps_when_idle`). Go
+  asked only the map that was to grow, so larger NAT maps without an entry
+  dropped the connections of transparent forwards, which have none.
 - On any failure after the old collection existed, the old rules that still
   match are retained and reported running (`applyRetainedRulesOnFailureLocked`,
   `:2293-2315`).

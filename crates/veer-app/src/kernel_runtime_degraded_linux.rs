@@ -509,7 +509,10 @@ pub fn kernel_runtime_needs_map_growth(actual: &KernelMapCapacities, desired: &K
     !kernel_runtime_map_growth_details(actual, desired, include_nat).is_empty()
 }
 
-/// Go `kernelRuntimeCanGrowMapsWhenIdle`.
+/// Go `kernelRuntimeCanGrowMapsWhenIdle`: whether to grow the maps by
+/// starting over with empty ones. Not while a connection is there, whichever
+/// map is to grow (Go asked only that map: NAT maps without an entry grew at
+/// the cost of the connections of transparent forwards, which have none).
 pub fn kernel_runtime_can_grow_maps_when_idle(
     actual: &KernelMapCapacities,
     desired: &KernelMapCapacities,
@@ -518,12 +521,11 @@ pub fn kernel_runtime_can_grow_maps_when_idle(
 ) -> bool {
     let flows_need_growth = actual.flows > 0 && desired.flows > actual.flows;
     let nat_need_growth = include_nat && actual.nat_ports > 0 && desired.nat_ports > actual.nat_ports;
-    // Fresh IPv6 maps come with fresh IPv4 maps: only when both are empty.
     let ipv6_need_growth = kernel_runtime_ipv6_maps_need_growth(actual, desired);
     if !flows_need_growth && !nat_need_growth && !ipv6_need_growth {
         return false;
     }
-    if (flows_need_growth || ipv6_need_growth) && counts.flows_entries > 0 {
+    if counts.flows_entries > 0 {
         return false;
     }
     if (nat_need_growth || (ipv6_need_growth && include_nat)) && counts.nat_entries > 0 {
