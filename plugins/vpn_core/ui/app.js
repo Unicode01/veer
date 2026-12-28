@@ -2,6 +2,8 @@
   'use strict';
   const F=window.VeerPluginHost, M=window.VPNConfig, S=window.VPNShare, I=window.VPNI18n, Q=window.VPNQR, h=F.h;
   let records=[], statuses={}, busy=false, original={}, currentDriver='wireguard', currentRole='exit', savedDriver='', editing=false;
+  // The number of the last read of the outlets begun, and of the one on the page; whether there was one.
+  let reads=0, shownRead=0, listed=false;
   let peers=[], dirty=false, rawDirty=false, coreDriver='mihomo', coreSequence=0, corePoll=null, statusPoll=null;
   let storedMode='empty', nodeNames=[], storedNodes=0, storedInbounds=[], inbounds=[], inboundsTouched=false, overlayBytes=0;
   let healthStates={}, healthPoll=null, coreStatus=null, runtime={}, runtimePoll=null, detailKey='', logsKey='', logsPoll=null, logsFilter='', logsAuto=false, logsCursor='', logsStdout='', logsStderr='', logsNodes=null;
@@ -118,8 +120,10 @@
   // so they may reach the page after that is over: run() lets them go wherever they are.
   const builtBusy=[];
   function lockWrite(el) {
-    const locked=readOnly();el.disabled=locked || busy;if(busy && !el.isConnected)builtBusy.push(new WeakRef(el));
-    if(locked)el.title=T('hint.readOnly');else if(el.title===T('hint.readOnly'))el.title='';
+    // Before the outlets are read nobody knows which ID and slot are free.
+    const hint=readOnly()?'hint.readOnly':el.dataset.vpnNew && !listed?'hint.notListed':'';
+    el.disabled=!!hint || busy;if(busy && !el.isConnected)builtBusy.push(new WeakRef(el));
+    if(hint)el.title=T(hint);else if(['hint.readOnly','hint.notListed'].some(id=>el.title===T(id)))el.title='';
   }
   function lockWrites() { document.querySelectorAll('[data-vpn-write]').forEach(lockWrite); }
   function writeButton(text,task,secondary) { const el=button(text,task,secondary);el.dataset.vpnWrite='1';lockWrite(el);return el; }
@@ -624,7 +628,7 @@
         h('div',{className:'vpn-heading'},[node('h3','',L('peer.title',{index:peers.length+1})),button(L('peer.remove'),async () => {peers=peers.filter(p=>p!==peer);row.remove();dirty=true;},true)]),
         h('div',{className:'vpn-fields'},[
           field(L('peer.publicKey'),peer.public_key,null,true),field(L('peer.endpoint'),peer.endpoint,L('peer.endpoint.help')),field(L('peer.allowedIPs'),peer.allowed_ips,L('peer.allowedIPs.help')),
-          field(L('peer.keepalive'),peer.keepalive,L('peer.keepalive.help')),field(L('peer.psk'),peer.psk,L(value.preshared_key_secret?'peer.psk.keep':'peer.psk.new'))
+          field(L('peer.keepalive'),peer.keepalive,L('peer.keepalive.help')),field(L('peer.psk'),peer.psk,()=>T(peer.original.preshared_key_secret?'peer.psk.keep':'peer.psk.new'))
         ])
       ]);
       peer.row=row;peers.push(peer);peerList.appendChild(row);
@@ -770,6 +774,8 @@
     }
     const seq=await switchPanel('editor',key);
     if (!seq) return;
+    // The outlet as it is now: the card may be older.
+    if (record) record=records.find(r=>r.key===key) || record;
     try {
       editing=!!record;savedDriver=record?(record.data.driver || 'wireguard'):'';keyInput.readOnly=editing;
       advanced.open=false;wgImport.open=false;importConfig.value='';
@@ -828,10 +834,16 @@
   rawConfig.addEventListener('input',()=>{rawDirty=true;});
   async function save(apply) {
     if (rawDirty) throw new Error(T('error.rawDirty'));
-    const key=selected(), fields=values(), latest=records.find(r=>r.key===key);
-    // A server's clients change through their own actions: keep the ones saved last.
+    const key=selected(), fields=values(), listOf=read=>Array.isArray(read)?read:(read && read.records) || [];
+    // A new outlet does not take the place of a stored one, nor its keys, and a
+    // server keeps its clients: both may have changed on another page meanwhile.
+    const known=editing && currentRole!=='server'?records:listOf(await F.data.list('profiles')), latest=known.find(r=>r.key===key);
+    // The list then has the one to edit instead.
+    const taken=async()=>{await reload().catch(()=>{});return new Error(T('error.outletTaken',{name:key}));};
+    if (!editing && latest) throw await taken();
+    // The clients change through their own actions: keep the ones saved last.
     if (currentRole==='server' && latest && M.role(latest.data)==='server') fields.server_peers=latest.data.peers || [];
-    const profile=M.profile(fields,original,records,key), text=coreConfig.value.trim(), managed=M.cores.includes(currentDriver);
+    const profile=M.profile(fields,original,known,key), text=coreConfig.value.trim(), managed=M.cores.includes(currentDriver);
     if (managed && !profile.config_secret && (!editing || savedDriver!==currentDriver))
       profile.config_secret='core_'+currentDriver+'_'+key;
     const links=shareLinks.value.trim(), overlay=overlayInput.value.trim();
@@ -858,31 +870,37 @@
     // Validate every local field before writing any credential or draft.
     if (privateKey.value.trim() && !/^[A-Za-z0-9+/]{43}=$/.test(privateKey.value.trim())) throw new Error(T('error.privateKey'));
     peers.forEach(p=>{if(p.psk.value.trim() && !/^[A-Za-z0-9+/]{43}=$/.test(p.psk.value.trim()))throw new Error(T('error.psk'));});
-    try {
-      if (currentDriver==='wireguard' && currentRole==='exit') {
-        if (privateKey.value.trim()) await F.action('set_key',{key,value:privateKey.value.trim()});
-        for (let i=0;i<peers.length;i++) if (peers[i].psk.value.trim()) await F.action('set_key',{key,name:profile.peers[i].preshared_key_secret,value:peers[i].psk.value.trim()});
-      } else if(managed && configMode.value==='links') {
-        const payload={key,...(profile.config_secret?{name:profile.config_secret}:{}),format:'links',driver:currentDriver,value:links,selected:Number(nodeSelect.value),via:currentVia(),options:proxyOptions()};
-        if(listeners)payload.inbounds=listeners;
-        if(ruleSetsTouched)payload.rule_sets=ruleSetRules.map(r=>Object.assign({file:r.file,target:r.target || 'DIRECT'},r.value?{value:r.value}:{},r.behavior?{behavior:r.behavior}:{}));
-        if(overlay)payload.overlay=overlay;else if(clearOverlay.checked)payload.overlay='';
-        if(!links && clearLinks.checked)payload.clear_links=true;
-        const publics=inbounds.map(row=>({type:row.v.type,wg:row.v.wg.public.value,reality:row.v.tls.public.value}));
-        await F.action('set_core_config',payload);
-        // The host returns no result for an apply action: read the redacted form back.
-        const form=(await F.action('core_form',{key})).result;
-        if(form && form.mode==='links') {
-          proxyForm(form);
-          // A public key shown once at generation stays until the page closes.
-          if (listeners) {inbounds.forEach((row,i)=>{const p=publics[i];if(p && p.type===row.v.type){row.v.wg.public.value=p.wg;row.v.tls.public.value=p.reality;}});renderInbounds();}
-        }
-        else {storedMode='links';if(imported){nodeOptions(S.metadata(imported).nodes,imported.selected,imported.via);storedNodes=nodeNames.length;}}
-      } else if(managed && text) {await F.action('set_core_config',{key,...(profile.config_secret?{name:profile.config_secret}:{}),...(yaml?{driver:currentDriver}:{}),value:text});storedMode='native';}
-      // Refused, what was pasted stays to be corrected; closing the editor clears it.
-      coreConfig.value='';shareLinks.value='';overlayInput.value='';
-    } finally {privateKey.value='';peers.forEach(p=>{p.psk.value='';});}
-    await F.data.upsert('profiles',key,profile,{enabled:true});
+    // Refused, what was typed stays to be corrected; closing the editor clears it.
+    const wireguard=currentDriver==='wireguard' && currentRole==='exit';
+    if (wireguard) {
+      if (privateKey.value.trim()) await F.action('set_key',{key,value:privateKey.value.trim()});
+      for (let i=0;i<peers.length;i++) if (peers[i].psk.value.trim()) await F.action('set_key',{key,name:profile.peers[i].preshared_key_secret,value:peers[i].psk.value.trim()});
+    } else if(managed && configMode.value==='links') {
+      const payload={key,...(profile.config_secret?{name:profile.config_secret}:{}),format:'links',driver:currentDriver,value:links,selected:Number(nodeSelect.value),via:currentVia(),options:proxyOptions()};
+      if(listeners)payload.inbounds=listeners;
+      if(ruleSetsTouched)payload.rule_sets=ruleSetRules.map(r=>Object.assign({file:r.file,target:r.target || 'DIRECT'},r.value?{value:r.value}:{},r.behavior?{behavior:r.behavior}:{}));
+      if(overlay)payload.overlay=overlay;else if(clearOverlay.checked)payload.overlay='';
+      if(!links && clearLinks.checked)payload.clear_links=true;
+      const publics=inbounds.map(row=>({type:row.v.type,wg:row.v.wg.public.value,reality:row.v.tls.public.value}));
+      await F.action('set_core_config',payload);
+      // The host returns no result for an apply action: read the redacted form back.
+      const form=(await F.action('core_form',{key})).result;
+      if(form && form.mode==='links') {
+        proxyForm(form);
+        // A public key shown once at generation stays until the page closes.
+        if (listeners) {inbounds.forEach((row,i)=>{const p=publics[i];if(p && p.type===row.v.type){row.v.wg.public.value=p.wg;row.v.tls.public.value=p.reality;}});renderInbounds();}
+      }
+      else {storedMode='links';if(imported){nodeOptions(S.metadata(imported).nodes,imported.selected,imported.via);storedNodes=nodeNames.length;}}
+    } else if(managed && text) {await F.action('set_core_config',{key,...(profile.config_secret?{name:profile.config_secret}:{}),...(yaml?{driver:currentDriver}:{}),value:text});storedMode='native';}
+    const write=editing?F.data.upsert('profiles',key,profile,{enabled:true}):F.data.create('profiles',profile,{key,enabled:true});
+    const record=Object.assign({key,data:profile,enabled:true},await write.catch(async error=>{
+      throw !editing && error.status===409 && /already exists/.test(F.errorText(error))?await taken():error;
+    }));
+    privateKey.value='';coreConfig.value='';shareLinks.value='';overlayInput.value='';
+    // Known at once; what was asked for before it was stored is older.
+    records=records.some(r=>r.key===key)?records.map(r=>r.key===key?record:r):[...records,record];shownRead=reads+1;
+    // The rows are those of the stored peers now: each keeps its preshared key.
+    peers.forEach((p,i)=>{p.psk.value='';if(wireguard){p.original=M.copy(profile.peers[i]);p.bound.forEach(put);}});
     original=M.copy(profile);editing=true;savedDriver=currentDriver;keyInput.readOnly=true;dirty=false;
     if (apply) {
       await applyOutlet(key);
@@ -1107,6 +1125,11 @@
   clientKey.classList.add(F.classes.mono);bind(clientKey,'placeholder',L('clients.publicKey.placeholder'));
   // The panel: the facts and the clients are drawn again by the poll, the form between them stays.
   let clientsView=null;
+  // The profile is stored before it is applied: the clients are read again also
+  // when that fails, or the next save would put the earlier ones back.
+  async function peerChange(key,action) {
+    try {await reloadAfter(action);} catch (error) {renderClients(key);throw error;}
+  }
   function addClientButton(key) {
     return writeButton(T('clients.add'),async()=>{
       const payload={key}, name=clientName.value.trim(), publicKey=clientKey.value.trim();
@@ -1115,11 +1138,14 @@
       // The host returns no result for an apply action: the new client is
       // the peer the reloaded profile has and the old one did not.
       const peersOf=()=>{const r=records.find(x=>x.key===key);return r && r.data && Array.isArray(r.data.peers)?r.data.peers:[];};
-      const before=new Set(peersOf().map(p=>p.public_key));
-      await F.action('wg_peer_add',payload);
-      clientName.value='';clientKey.value='';
-      await reload();
-      const added=peersOf().find(p=>!before.has(p.public_key)) || {}, peer={name:added.name,public_key:added.public_key,has_key:!!added.key_secret};
+      const before=new Set(peersOf().map(p=>p.public_key)), 
+        // Another page may have added one as well; the last one is the newest.
+        addedPeer=()=>peersOf().filter(p=>!before.has(p.public_key) && (publicKey?p.public_key===publicKey:!name || p.name===name)).pop();
+      // Once the client is stored, adding it again would make a second one.
+      const clear=()=>{clientName.value='';clientKey.value='';};
+      try {await peerChange(key,F.action('wg_peer_add',payload).then(clear));}
+      catch (error) {if (addedPeer()) clear();throw error;}
+      const added=addedPeer() || {}, peer={name:added.name,public_key:added.public_key,has_key:!!added.key_secret};
       say('clients.added',{name:peer.name || name});
       // A generated key pair can be imported at once when the server runs.
       if (peer.has_key && statuses[key] && statuses[key].phase==='applied') await showClientConfig(key,peer.public_key);
@@ -1143,15 +1169,15 @@
       const rp=live.get(p.public_key) || {};
       const forget=p.key_secret?writeButton(T('clients.forget'),async()=>{
         if (!await F.confirm({title:T('clients.forget.title',{name:p.name}),message:T('clients.forget.message'),confirmText:T('clients.forget'),cancelText:T('action.cancel'),danger:true})) return;
-        await F.action('wg_peer_forget_key',{key,public_key:p.public_key});
+        await peerChange(key,F.action('wg_peer_forget_key',{key,public_key:p.public_key}));
         if (shownConfig && shownConfig.public_key===p.public_key) shownConfig=null;
-        await reload();renderClients(key);
+        renderClients(key);
       },true):null;
       const remove=danger(writeButton(T('clients.remove'),async()=>{
         if (!await F.confirm({title:T('clients.remove.title',{name:p.name}),message:T('clients.remove.message'),confirmText:T('clients.remove'),cancelText:T('action.cancel'),danger:true})) return;
-        await F.action('wg_peer_remove',{key,public_key:p.public_key});
+        await peerChange(key,F.action('wg_peer_remove',{key,public_key:p.public_key}));
         if (shownConfig && shownConfig.public_key===p.public_key) shownConfig=null;
-        await reload();renderClients(key);say('clients.removed',{name:p.name});
+        renderClients(key);say('clients.removed',{name:p.name});
       },true));
       const row=h('div',{className:'vpn-client'},[
         h('div',{className:'vpn-client-main'},[node('strong','',p.name || '—'),mono((p.allowed_ips || []).join(', ')),node('span','vpn-caption',T(p.key_secret?'clients.keyKept':'clients.keyClient'))]),
@@ -1778,7 +1804,11 @@
   }
   window.addEventListener('resize',()=>{const width=document.documentElement.clientWidth;if(width!==panelWidth){panelWidth=width;if(panelKind)placePanel();}});
   async function reload() {
-    const results=await Promise.all([F.data.list('profiles'),F.data.list('status')]);
+    const read=++reads, results=await Promise.all([F.data.list('profiles'),F.data.list('status')]);
+    // Overtaken by a newer read, such as the one after a save.
+    if(read<shownRead)return;
+    shownRead=read;
+    if(!listed){listed=true;lockWrites();}
     records=Array.isArray(results[0])?results[0]:results[0].records || [];
     const state=Array.isArray(results[1])?results[1]:results[1].records || [];
     statuses={};state.forEach(r=>{statuses[r.key]=r.data || {};});
@@ -1833,9 +1863,14 @@
     const el=document.activeElement;
     return !!el && steerBody.contains(el) && el.matches('textarea,select,input:not([type=checkbox])');
   }
+  // The number of the last read of the plan begun, and of the one on the page.
+  let steerReads=0, steerShown=0;
   async function loadSteering() {
-    const [view,area]=await Promise.all([F.action('steering_get',{}),fileArea('rulesets')?F.files.list('rulesets'):null]);
+    const read=++steerReads, [view,area]=await Promise.all([F.action('steering_get',{}),fileArea('rulesets')?F.files.list('rulesets'):null]);
     const r=view.result || {};if(area)ruleArea=area;
+    // Overtaken by a newer read, such as the one after it was applied.
+    if(read<steerShown)return;
+    steerShown=read;
     // Another tab was open: a plan that was not applied yet is still the draft.
     const edited=steerStored!==null && (steerInUse() || steerDraft()!==steerStored);
     steering=r;targets=Array.isArray(r.targets)?r.targets:targets;if(!edited)steerPlan(r.plan);
@@ -1927,7 +1962,7 @@
     // The host returns no result for an apply action: read the view back.
     await F.action('steering_apply',{plan:steerOut()});
     const r=(await F.action('steering_get',{})).result || {};
-    steering=r;targets=Array.isArray(r.targets)?r.targets:targets;steerPlan(r.plan);
+    steerShown=steerReads+1;steering=r;targets=Array.isArray(r.targets)?r.targets:targets;steerPlan(r.plan);
     renderSteering();steerStored=steerDraft();fillTargets();say('steer.applied');
     await loadStats();
   }
@@ -2156,7 +2191,7 @@
   function splitCSV(v) { return String(v || '').split(/[,;\n]+/).map(s=>s.trim()).filter(Boolean); }
   function openSubEditor(item) {
     subEditing=item?item.key:'';subApplyBox.hidden=true;
-    subKeyIn.value=item?item.key:'';subKeyIn.disabled=!!item;
+    subKeyIn.value=item?item.key:'';subKeyIn.readOnly=!!item;
     subNameIn.value=item?(item.name || item.key):'';
     subUrlIn.value='';subUrlIn.placeholder=item?T('sub.field.urlKeep'):'https://...';
     subUaIn.value=item?(item.user_agent || 'clash.meta/1.18'):'clash.meta/1.18';
@@ -2176,11 +2211,16 @@
       ]),
       actions([
         writeButton(T('sub.save'),async()=>{
-          const payload={key:subKeyIn.value.trim(),name:subNameIn.value.trim(),user_agent:subUaIn.value.trim(),
+          const payload={key:item?item.key:subKeyIn.value.trim(),name:subNameIn.value.trim(),user_agent:subUaIn.value.trim(),
             interval_hours:Number(subIntIn.value || 0),interface:subIfaceIn.value.trim(),via_exit:subViaIn.value.trim(),
             filter:{include:splitCSV(subIncIn.value),exclude:splitCSV(subExcIn.value),types:splitCSV(subTypesIn.value)}};
           if (subUrlIn.value.trim()) payload.url=subUrlIn.value.trim();
           Object.assign(payload,subProxy.payload());
+          // A new one does not take the place of a stored one: its address could not be read back.
+          if (!item) {
+            await loadSubs();
+            if (subsList.some(s=>s.key===payload.key)) throw new Error(T('error.subTaken',{name:payload.key}));
+          }
           await F.action('sub_save',payload);subUrlIn.value='';subEditorBox.hidden=true;subEditing=null;
           say('sub.saved');await loadSubs();
         }),
@@ -2292,16 +2332,27 @@
   ruleUploadButton.dataset.vpnWrite='1';lockWrite(ruleUploadButton);
   const ruleFiles=()=>(ruleArea && Array.isArray(ruleArea.files))?ruleArea.files:[];
   // Remote sources by file name (DESIGN-V2.md §4.6); the page never sees a URL's query.
-  let ruleSources={}, sourceEditing=null;
+  // Of the source editor: its file, and whether that had a source when it opened.
+  let ruleSources={}, sourceEditing=null, sourceKnown=false;
+  async function readSources() {
+    const read=await F.data.list('ruleset_sources'), sources={};
+    (Array.isArray(read)?read:(read && read.records) || []).forEach(r=>{if(r && r.data && r.data.name)sources[r.data.name]=r.data;});
+    return sources;
+  }
+  // The number of the last read of the rule sets begun, and of the one on the page.
+  let ruleReads=0, ruleShown=0;
   async function loadRuleSets() {
     if (fileArea('rulesets')) {
-      const [area,sources]=await Promise.all([F.files.list('rulesets'),F.data.list('ruleset_sources').catch(()=>[])]);
-      ruleArea=area;ruleSources={};
-      (Array.isArray(sources)?sources:(sources && sources.records) || []).forEach(r=>{if(r && r.data && r.data.name)ruleSources[r.data.name]=r.data;});
+      const read=++ruleReads, [area,sources]=await Promise.all([F.files.list('rulesets'),readSources().catch(()=>null)]);
+      if(read<ruleShown)return;
+      ruleShown=read;ruleArea=area;if(sources)ruleSources=sources;
     }
     renderRuleSets();ruleAreaChanged();settled('rulesets');
   }
   const progressOf=bar => p=>{if(p && p.total)bar.value=Math.min(100,100*p.loaded/p.total);};
+  // Asks before a file is replaced. The host replaces one without a question,
+  // so the files are read again first: the page may not have them all.
+  async function readFiles() { ruleArea=await F.files.list('rulesets'); }
   async function replaceOK(name) {
     if (!ruleFiles().some(f=>f.name===name)) return true;
     return F.confirm({title:T('ruleset.overwrite.title'),message:T('ruleset.overwrite.message',{name}),confirmText:T('ruleset.overwrite.confirm'),cancelText:T('action.cancel'),danger:true});
@@ -2311,6 +2362,7 @@
     if (!files.length) return;
     ruleProgress.hidden=false;F.requestResize();
     try {
+      await readFiles();
       for (const file of files) {
         const name=M.fileName(file.name);
         if (!name || !M.ruleFile(name)) throw new Error('[ruleset_unsupported] '+file.name);
@@ -2382,7 +2434,7 @@
   function closeSourceEditor() { sourceBox.hidden=true;sourceEditing=null;sourceUrlIn.value='';F.requestResize(); }
   function openSourceEditor(name) {
     closeRuleEditor();ruleRefBox.hidden=true;
-    const s=name?ruleSources[name]:null;sourceEditing=name || '';
+    const s=name?ruleSources[name]:null;sourceEditing=name || '';sourceKnown=!!s;
     sourceNameIn.value=name || '';sourceNameIn.readOnly=!!name;
     sourceUrlIn.value='';sourceUrlIn.placeholder=s?T('ruleset.source.url.keep',{url:s.url_display}):'https://';
     // A chosen exit stays listed while it is not applied, so saving keeps it.
@@ -2406,8 +2458,14 @@
     if (!name || !M.ruleFile(name)) throw new Error('[ruleset_unsupported] '+typed);
     const hours=Number(sourceHoursIn.value);
     if (sourceHoursIn.value.trim()==='' || !Number.isInteger(hours) || hours<0 || hours>168) throw new Error(T('ruleset.source.interval.invalid'));
-    // A download replaces an uploaded file of the same name.
-    if (!sourceEditing && !ruleSources[name] && !await replaceOK(name)) return;
+    // A new source does not take the place of one stored on another page: its
+    // address and login could not be read back.
+    if (!sourceKnown) {
+      [ruleSources]=await Promise.all([readSources(),readFiles()]);
+      if (ruleSources[name]) {renderRuleSets();throw new Error(T('error.sourceTaken',{name}));}
+      // A download replaces an uploaded file of the same name.
+      if (!sourceEditing && !await replaceOK(name)) return;
+    }
     await F.action('ruleset_source_save',Object.assign({name,url:sourceUrlIn.value.trim(),via_exit:sourceViaIn.value,interval_hours:hours},sourceProxy.payload()));
     closeSourceEditor();
     if (update) await updateSource(name);else {say('ruleset.source.saved',{name});await loadRuleSets();}
@@ -2432,7 +2490,10 @@
     else say('ruleset.source.unchanged',{name});
   }
   function closeRuleEditor() { ruleEditorBox.hidden=true;ruleEditing=null;ruleTextIn.value='';ruleTextIn.readOnly=false;F.requestResize(); }
+  // Counts the openings: the text asked for by an earlier one is older.
+  let ruleOpening=0;
   function openRuleEditor(f) {
+    const opening=++ruleOpening, waits=()=>opening===ruleOpening && !!f && ruleEditing===f.name;
     ruleRefBox.hidden=true;sourceBox.hidden=true;ruleEditing=f?f.name:'';
     ruleNameIn.value=f?f.name:'';ruleNameIn.readOnly=!!f;ruleTextIn.value='';ruleTextIn.placeholder=f?T('ruleset.loading'):'';
     // Nothing is typed into a file, or saved over it, before its text is here.
@@ -2443,14 +2504,17 @@
       field(T('ruleset.content'),ruleTextIn,T('ruleset.content.help'),true),
       actions([writeButton(T('ruleset.save'),saveRuleSet),button(T('action.cancel'),async()=>closeRuleEditor(),true)]));
     ruleEditorBox.hidden=false;lockWrites();F.requestResize();reveal(ruleEditorBox);
-    if (f) F.files.text('rulesets',f.name).then(got=>{if(ruleEditing===f.name && ruleTextIn.readOnly){ruleTextIn.value=got.text;ruleTextIn.placeholder='';ruleTextIn.readOnly=false;F.requestResize();}})
-      .catch(error=>{if(ruleEditing===f.name){closeRuleEditor();failed(error);}});
+    if (f) F.files.text('rulesets',f.name).then(got=>{if(waits() && ruleTextIn.readOnly){ruleTextIn.value=got.text;ruleTextIn.placeholder='';ruleTextIn.readOnly=false;F.requestResize();}})
+      .catch(error=>{if(waits()){closeRuleEditor();failed(error);}});
   }
   async function saveRuleSet() {
     if (ruleTextIn.readOnly) {say('ruleset.loading',null,'info');return;}
     const name=ruleEditing || M.fileName(ruleNameIn.value.trim()), kind=M.ruleFile(name);
     if (!name || !kind || !kind.text) throw new Error(T('ruleset.textOnly'));
-    if (!ruleEditing && !await replaceOK(name)) return;
+    if (!ruleEditing) {
+      await readFiles();
+      if (!await replaceOK(name)) return;
+    }
     await F.files.put('rulesets',name,ruleTextIn.value);
     closeRuleEditor();say('ruleset.saved',{name});await loadRuleSets();
   }
@@ -2497,6 +2561,7 @@
   outletTab.addEventListener('click',()=>switchTab('outlets'));subTab.addEventListener('click',()=>switchTab('subscriptions'));coreTab.addEventListener('click',()=>switchTab('cores'));steerTab.addEventListener('click',()=>switchTab('steering'));ruleTab.addEventListener('click',()=>switchTab('rulesets'));
   const refreshOutletButton=button(L('action.refreshOutlets'),reload,true);
   const createOutletButton=writeButton(L('action.newOutlet'),async()=>{switchTab('outlets');await openEditor();});
+  createOutletButton.dataset.vpnNew='1';lockWrite(createOutletButton);
   const page=h('main',{className:F.classes.page+' vpn-page'},[h('div',{className:F.classes.stack},[
     actions([refreshOutletButton, createOutletButton]),kpis,
     bind(h('nav',{className:'vpn-nav',attrs:{role:'tablist'}},[outletTab,subTab,coreTab,ruleTab,steerTab]),'aria-label',L('page.nav')),noticeBox,outletPanel,subPanel,corePanel,rulePanel,steerPanel

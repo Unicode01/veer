@@ -90,6 +90,19 @@
     if (driver === 'wireguard') {
       value.listen_port=integer(fields.listen_port || '0',0,65535,t('field.listenPort'));
       value.remote_routes=list(fields.remote_routes);
+      // A typed preshared key goes under the name its peer has, or a free one:
+      // never the name of another peer, in the form or still stored.
+      const names=peers=>(peers || []).map(p=>p && p.preshared_key_secret).filter(Boolean);
+      const formNames=names(fields.peers.map(p=>p.original)), storedNames=names((original || {}).peers), slots=[0,1,2,3,4,5,6,7].map(n=>'psk_'+key+'_'+n);
+      const secretName=own => {
+        // Its old name is free again unless another peer shares it, so eight
+        // peers always find one of the eight.
+        const at=formNames.indexOf(own);
+        if (at>=0) formNames.splice(at,1);
+        const name=slots.includes(own) && !formNames.includes(own)?own
+          :slots.find(s=>!formNames.includes(s) && !storedNames.includes(s)) || slots.find(s=>!formNames.includes(s));
+        formNames.push(name);return name;
+      };
       value.peers=fields.peers.map((peer,index) => {
         const p=copy(peer.original || {});
         p.public_key=String(peer.public_key || '').trim(); p.endpoint=String(peer.endpoint || '').trim();
@@ -102,7 +115,7 @@
           const ip=match && match[1].replace(/[\[\]]/g,'');
           if(!match || !prefix(ip+(ip.includes(':')?'/128':'/32')) || Number(match[2])<1 || Number(match[2])>65535)throw new Error(t('model.endpoint'));
         }
-        if (peer.psk) p.preshared_key_secret='psk_'+key+'_'+index;
+        if (peer.psk) p.preshared_key_secret=secretName(p.preshared_key_secret);
         return p;
       });
       if (!value.peers.length || value.peers.length>8) throw new Error(t('model.peerCount'));

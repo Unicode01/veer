@@ -45,6 +45,20 @@ test('WG import separates credentials from profile data and reports unsupported 
   assert.equal(result.profile.private_key,undefined);assert.equal(result.profile.peers[0].preshared_key,undefined);
   const p=M.profile({driver:'wireguard',slot:1,mtu:1420,addresses:'10.77.1.1/32',peers:[{...result.profile.peers[0],allowed_ips:'0.0.0.0/0, ::/0',psk:key}]},{},[],'home');
   assert.equal(p.peers[0].preshared_key_secret,'psk_home_0');assert.equal(p.peers[0].psk,undefined);
+  // A typed key takes the name its peer has, or one no other peer has: not in
+  // the form, nor in what is stored until this is.
+  const peer=(n,psk,name)=>({original:name?{preshared_key_secret:name}:{},public_key:Buffer.alloc(32,n).toString('base64'),allowed_ips:'10.0.'+n+'.0/24',psk});
+  const names=(peers,stored)=>M.profile({driver:'wireguard',slot:1,mtu:1420,addresses:'10.77.1.1/32',peers},{peers:(stored || []).map(name=>({preshared_key_secret:name}))},[],'home').peers.map(x=>x.preshared_key_secret);
+  assert.deepEqual(names([peer(1,'','psk_home_1'),peer(2,key)],['psk_home_0','psk_home_1']),['psk_home_1','psk_home_2']);
+  assert.deepEqual(names([peer(1,key,'psk_home_1'),peer(2,key),peer(3,'')]),['psk_home_1','psk_home_0',undefined]);
+  assert.deepEqual(names([peer(1,'','psk_home_0'),peer(2,key,'psk_home_0')]),['psk_home_0','psk_home_1']);
+  assert.deepEqual(names([peer(1,key,'psk_away_0')]),['psk_home_0']);
+  const eight=[0,1,2,3,4,5,6,7].map(n=>'psk_home_'+n);
+  assert.deepEqual(names([...eight.slice(1).map((name,i)=>peer(i+1,'',name)),peer(9,key)],eight),[...eight.slice(1),'psk_home_0']);
+  // Two of eight share a name and both are typed again: without a name the key
+  // would be stored as the private key of the outlet.
+  const shared=[...eight.slice(1),'psk_home_7'];
+  assert.deepEqual(names(shared.map((name,i)=>peer(i+1,i>5?key:'',name)),shared),[...eight.slice(1,7),'psk_home_0','psk_home_7']);
 });
 test('WG import rejects executable hooks, malformed sections and oversize input',()=>{
   for(const text of ['[Interface]\nPostUp = ip route add default dev wg0','[Interface]\nTable = 123','[Interface]\n[Interface]','Endpoint = 1.2.3.4:5','x'.repeat(131073)]) assert.throws(()=>M.importWG(text));

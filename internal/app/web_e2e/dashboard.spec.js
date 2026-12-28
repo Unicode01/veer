@@ -82,6 +82,12 @@ test('VPN WAN saves drafts and encrypted core configurations through the real UI
     if (endpoint === 'resources/status') return route.fulfill({json:{records:records.saved && savedApplied?[{key:'saved', data:{phase:'applied', interface:'vwgsaved',
       local_interface:'veerwg2', wan_id:'wg_saved', handoff_mode:'segmented_veth', dataplane:'bpf', boundary_gso:true, profile_revision:1}}]:[]}});
     if (endpoint === 'resources/profiles' && route.request().method() === 'GET') return route.fulfill({json:{records:Object.values(records)}});
+    if (endpoint === 'resources/profiles') {
+      const {key, ...record} = route.request().postDataJSON();
+      if (records[key]) return route.fulfill({status:409, json:{error:'record key already exists'}});
+      records[key] = {key, ...record};
+      return route.fulfill({status:201, json:records[key]});
+    }
     if (endpoint.startsWith('resources/profiles/')) {
       const key = endpoint.split('/').pop();
       if (route.request().method() === 'PUT') records[key] = {key, ...route.request().postDataJSON()};
@@ -495,6 +501,11 @@ test('VPN page edits listeners, drives the control API, serves WireGuard clients
       return route.fulfill({contentType:file.endsWith('.css')?'text/css':file.endsWith('.js')?'application/javascript':'text/html; charset=utf-8', body:fs.readFileSync(file, 'utf8')});
     }
     if (endpoint === 'resources/status') return reply({records:Object.keys(statuses).map(key => ({key, data:statuses[key]}))});
+    if (endpoint === 'resources/profiles' && route.request().method() === 'POST') {
+      const {key, ...record} = route.request().postDataJSON();
+      actions.push({id:'create', key});records[key] = {key, revision:1, ...record};
+      return reply(records[key]);
+    }
     if (endpoint === 'resources/profiles') return reply({records:Object.values(records)});
     if (endpoint.startsWith('resources/profiles/')) {
       const k = endpoint.split('/').pop();
