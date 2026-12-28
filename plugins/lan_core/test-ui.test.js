@@ -20,7 +20,8 @@ function pageFunctions(from, to, names, scope, prelude) {
 
 test('LAN page hides single-choice profile and WAN pickers', () => {
   assert.match(source, /F\.recordPicker/);
-  assert.match(source, /lanProfileField\.hidden = lanPicker\.keys\(\)\.length <= 1/);
+  // A single LAN needs no picker, except to name a second one.
+  assert.match(source, /lanProfileField\.hidden = keys === 0 \|\| keys === 1 && !lanPicker\.isNew\(\);/);
   assert.match(source, /wanReferenceField\.hidden = wanPicker\.keys\(\)\.length <= 1/);
 });
 

@@ -138,6 +138,7 @@
           'error.reservationAddress': '请输入 IPv4 地址，例如 192.168.100.20。',
           'error.reservationOutside': '{{address}} 不在 LAN 网段 {{cidr}} 内。',
           'error.reservationTaken': '{{address}} 已经固定给 {{name}}。',
+          'error.reservationExists': '这台设备已经固定到 {{address}}（{{name}}）。要改动请在列表里修改它。',
           'toast.reservationSaved': '已把 {{address}} 固定给 {{name}}。',
           'toast.reservationDeleted': '已删除 {{name}} 的固定 IP。',
           'action.add': '添加',
@@ -205,7 +206,9 @@
           'empty.status': '还没有已应用的 LAN 状态。',
           'empty.plan': '还没有生成出向 NAT 配置。',
           'empty.wans': '没有发现 WAN 会话，可手动输入引用。',
+          'error.profileTaken': '已有名为 {{name}} 的 LAN。请从列表里选择它来修改，或者换一个名称。',
           'error.notLoaded': '没有读到当前配置，页面上显示的可能是默认值。重新加载成功之前不能保存。',
+          'error.stillLoading': '当前配置还没有加载完，请稍后再试。',
           'error.keyRequired': '请输入新 LAN 名称。',
           'error.protocolRequired': '至少选择一种协议。',
           'error.bridgeInvalid': 'Bridge 名称无效（1–15 个字符，不能包含空白、/、\\ 或 :）。',
@@ -359,6 +362,7 @@
           'error.reservationAddress': 'Enter an IPv4 address, for example 192.168.100.20.',
           'error.reservationOutside': '{{address}} is outside the LAN subnet {{cidr}}.',
           'error.reservationTaken': '{{address}} is already reserved for {{name}}.',
+          'error.reservationExists': 'This device has the fixed IP {{address}} already ({{name}}). Edit it in the list to change it.',
           'toast.reservationSaved': 'Reserved {{address}} for {{name}}.',
           'toast.reservationDeleted': 'Deleted the fixed IP of {{name}}.',
           'action.add': 'Add',
@@ -426,7 +430,9 @@
           'empty.status': 'No applied LAN status yet.',
           'empty.plan': 'No generated egress NAT config yet.',
           'empty.wans': 'No WAN session discovered. A reference can be entered manually.',
+          'error.profileTaken': 'A LAN named {{name}} exists already. Pick it from the list to change it, or use another name.',
           'error.notLoaded': 'The current settings could not be read, so this page may show defaults. Nothing can be saved until it loads again.',
+          'error.stillLoading': 'The current settings are still loading. Try again in a moment.',
           'error.keyRequired': 'Enter a new LAN name.',
           'error.protocolRequired': 'Select at least one protocol.',
           'error.bridgeInvalid': 'Invalid bridge interface name (1–15 chars, no spaces, /, \\ or :).',
@@ -837,8 +843,12 @@
         F.requestResize();
       }
 
+      // The form of a new LAN that was sent: without an answer to it, that LAN
+      // may be stored, and is no other one then.
+      let sentForm = null;
       // The form now shows this LAN as stored (or a blank new one).
       function formShown() {
+        sentForm = null;
         shownLan = { key: lanPicker.value(), isNew: lanPicker.isNew() };
         setDirty(false);
         firstRead = false;
@@ -1138,12 +1148,22 @@
 
       function updateProfilePickerVisibility() {
         if (!lanProfileField) return;
-        lanProfileField.hidden = lanPicker.keys().length <= 1;
+        const keys = lanPicker.keys().length;
+        lanProfileField.hidden = keys === 0 || keys === 1 && !lanPicker.isNew();
       }
 
       function updateWANPickerVisibility() {
         if (!wanReferenceField) return;
         wanReferenceField.hidden = wanPicker.keys().length <= 1;
+      }
+
+      // Counts the changes of fixed IPs that have ended. A list asked for
+      // before the last one did is older than what is on the page.
+      let reservationWrites = 0;
+      async function listReservations() {
+        const writes = reservationWrites;
+        const list = await listResource('reservations');
+        return function () { return writes === reservationWrites ? list : records.reservations; };
       }
 
       async function refreshRecords(preferred) {
@@ -1153,12 +1173,12 @@
           listResource('egress_nat_plans'),
           listResource('ipv6_assignment_plans'),
           listResource('dhcpv4_plans'),
-          listResource('reservations')
+          listReservations()
         ]);
-        records = { profiles: values[0], status: values[1], plans: values[2], ipv6Plans: values[3], dhcpv4Plans: values[4], reservations: values[5] };
+        records = { profiles: values[0], status: values[1], plans: values[2], ipv6Plans: values[3], dhcpv4Plans: values[4], reservations: values[5]() };
         profilesRead = true;
         const keys = [];
-        values.forEach(function (items) {
+        Object.values(records).forEach(function (items) {
           items.forEach(function (record) { if (record && record.key && !keys.includes(record.key)) keys.push(record.key); });
         });
         const selected = preferredProfile(preferred);
@@ -1214,17 +1234,30 @@
       // whether the form is stored.
       async function apply(button) {
         if (readOnly() || pendingButton) return;
-        if (!profilesRead) {
-          setStatus('status.applyFailed');
-          notifyError(new Error(T('error.notLoaded')));
+        // The form shows defaults until it is filled, which takes the list of
+        // the WANs as well.
+        if (firstRead || !profilesRead) {
+          if (!firstRead) setStatus('status.applyFailed');
+          notifyError(new Error(T(firstRead ? 'error.stillLoading' : 'error.notLoaded')));
           return false;
         }
         let p;
         let check;
+        let own = '';
         setBusy(button, true, T('status.checking'));
         try {
           p = payload();
           check = await checkNetwork(p);
+          if (lanPicker.isNew()) {
+            // The names taken on another page meanwhile as well, and the one
+            // this form has taken itself.
+            records.profiles = await listResource('profiles');
+            const sent = !sentForm ? check : await checkNetwork(sentForm).catch(function (e) {
+              if (answerLost(e)) throw e;
+              return {};
+            });
+            if (sent.stored === true) own = sent.lan_id;
+          }
         } catch (e) {
           setStatus('status.applyFailed');
           const range = /DHCPv4 range has to lie in the network of (\S+)/.exec(String((e && e.message) || ''));
@@ -1235,6 +1268,17 @@
         }
         // The key the plugin stores the form under: a typed one may be written otherwise.
         const lanId = check.lan_id || p.lan_id;
+        // A new LAN does not take the place of a stored one.
+        if (lanPicker.isNew() && lanId !== own && recordData('profiles', lanId)) {
+          // The list has that one to pick from here on.
+          const typed = lanPicker.value();
+          lanPicker.setKeys(lanPicker.keys().concat(records.profiles.map(function (record) { return record.key; })), typed, true);
+          lanPicker.input.value = typed;
+          updateProfilePickerVisibility();
+          setStatus('status.applyFailed');
+          notifyError(new Error(T('error.profileTaken', { name: lanId })));
+          return false;
+        }
         // The panel may be open on an address that leaves, and it is the
         // gateway of the LAN's devices.
         const leaving = check.leaving_addresses || [];
@@ -1255,6 +1299,7 @@
         if (readOnly() || pendingButton) return false;
         setBusy(button, true, T('status.applying'));
         setStatus('status.applying');
+        if (lanPicker.isNew()) sentForm = p;
         try {
           await F.action('apply_network', p);
           await loadProfile({ key: lanId, silent: true });
@@ -1776,12 +1821,12 @@
 
       async function loadStatus() {
         try {
-          const values = await Promise.all([listResource('status'), listResource('egress_nat_plans'), listResource('ipv6_assignment_plans'), listResource('dhcpv4_plans'), listResource('reservations')]);
+          const values = await Promise.all([listResource('status'), listResource('egress_nat_plans'), listResource('ipv6_assignment_plans'), listResource('dhcpv4_plans'), listReservations()]);
           records.status = values[0];
           records.plans = values[1];
           records.ipv6Plans = values[2];
           records.dhcpv4Plans = values[3];
-          records.reservations = values[4];
+          records.reservations = values[4]();
           const current = key();
           readRuntime(current);
           renderStatus();
@@ -1828,6 +1873,22 @@
 
       function reservationName(item) { return item.remark || item.mac_address; }
 
+      // The fixed IP of a row as it is now: the row may be older.
+      function reservationOf(mac) {
+        return reservationItems().find(function (item) { return item.mac_address === mac; });
+      }
+
+      // What a change stored is on the page at once: a row opened before the
+      // next list is in would bring the old address back.
+      function showReservation(lan, mac, item) {
+        const data = recordData('reservations', lan) || { lan_id: lan };
+        const items = (Array.isArray(data.items) ? data.items : []).filter(function (other) { return other.mac_address !== mac; }).concat(item || []);
+        items.sort(function (a, b) { return ipv4Number(a.ipv4_address) - ipv4Number(b.ipv4_address); });
+        records.reservations = records.reservations.filter(function (record) { return record.key !== lan; })
+          .concat({ key: lan, enabled: true, data: Object.assign({}, data, { items }) });
+        renderReservations();
+      }
+
       // The stored LAN's subnet: the actions work on what is stored, not on
       // edits in the form above.
       function storedCidr() {
@@ -1863,8 +1924,11 @@
                 attrs: { 'data-tone': active ? 'live' : (serving ? 'warn' : 'off') }
               });
               const cells = [item.ipv4_address, item.remark || '—', item.mac_address, state, F.h('div', { className: 'lan-row-actions' }, [
-                reservationButton('action.edit', function () { openReservationEditor(item); }),
-                reservationButton('action.delete', function () { deleteReservation(item); }, true)
+                reservationButton('action.edit', function () {
+                  const now = reservationOf(item.mac_address);
+                  if (now) openReservationEditor(now);
+                }),
+                reservationButton('action.delete', function () { deleteReservation(reservationOf(item.mac_address)); }, true)
               ])];
               const row = F.h('tr');
               row.patchKey = 'reservation:' + item.mac_address;
@@ -1917,6 +1981,8 @@
       // What the form is wrong about, or ''. The plugin checks again.
       function reservationProblem(mac, address) {
         if (!mac) return T('error.macInvalid');
+        const own = !reservationEditing.mac && reservationOf(mac);
+        if (own) return T('error.reservationExists', { address: own.ipv4_address, name: reservationName(own) });
         if (ipv4Number(address) < 0) return T('error.reservationAddress');
         const cidr = storedCidr();
         if (cidr && !ipv4InCidr(address, cidr)) return T('error.reservationOutside', { address, cidr });
@@ -1930,19 +1996,40 @@
         const address = reservationAddress.value.trim();
         const remark = reservationRemark.value.trim();
         const lan = lanPicker.value();
+        const editing = reservationEditing;
+        if (!editing.mac) {
+          // With the ones stored on another page meanwhile: a device has one.
+          setBusy(reservationSaveButton, true, T('status.saving'));
+          try {
+            records.reservations = (await listReservations())();
+          } catch (e) {
+            if (reservationEditing === editing) reservationError = F.errorText(e);
+            renderReservationEditor();
+            return;
+          } finally {
+            setBusy(reservationSaveButton, false);
+          }
+          // Closed meanwhile, there is nothing to save.
+          if (reservationEditing !== editing || readOnly()) return;
+        }
         reservationError = reservationProblem(mac, address);
         if (reservationError) {
           renderReservationEditor();
+          renderReservations();
           return;
         }
         setBusy(reservationSaveButton, true, T('status.saving'));
         try {
           await F.action('set_reservation', { lan_id: lan, mac_address: mac, ipv4_address: address, remark });
+          showReservation(lan, mac, { mac_address: mac, ipv4_address: address, remark });
           reservationEditing = null;
           notify(T('toast.reservationSaved', { address, name: remark || mac }));
         } catch (e) {
-          reservationError = F.errorText(e);
+          // The editor may have been closed meanwhile.
+          if (reservationEditing) reservationError = F.errorText(e);
+          else notifyError(e);
         } finally {
+          reservationWrites += 1;
           setBusy(reservationSaveButton, false);
         }
         renderReservationEditor();
@@ -1950,6 +2037,7 @@
       }
 
       async function deleteReservation(item) {
+        if (!item) return;
         const lan = lanPicker.value();
         const name = reservationName(item);
         try {
@@ -1961,7 +2049,12 @@
             danger: true
           });
           if (!confirmed || readOnly()) return;
-          await F.action('delete_reservation', { lan_id: lan, mac_address: item.mac_address });
+          try {
+            await F.action('delete_reservation', { lan_id: lan, mac_address: item.mac_address });
+            showReservation(lan, item.mac_address);
+          } finally {
+            reservationWrites += 1;
+          }
           if (reservationEditing && reservationEditing.mac === item.mac_address) closeReservationEditor();
           notify(T('toast.reservationDeleted', { name }));
         } catch (e) {
@@ -1972,8 +2065,8 @@
 
       async function reloadReservations() {
         try {
-          const values = await Promise.all([listResource('reservations'), listResource('dhcpv4_plans')]);
-          records.reservations = values[0];
+          const values = await Promise.all([listReservations(), listResource('dhcpv4_plans')]);
+          records.reservations = values[0]();
           records.dhcpv4Plans = values[1];
           lastDHCPv4PlanData = recordData('dhcpv4Plans', lanPicker.value());
         } catch (e) {

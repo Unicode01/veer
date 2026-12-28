@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "upnp",
   "name": "UPnP",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "kind": "control",
   "stability": "lab",
   "description": "UPnP IGD port mapping service (SSDP + SOAP) on a dedicated service thread, publishing temporary forwards through Veer forward_rule_plans.",
@@ -327,7 +327,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "e7eedf045249c9df6d45dd5642b680c884d1675bb6042864dfdd80bb7e49d8cb",
+        "sha256": "0b2c1a3ad1f5836715fc4ece8c0669822acc83c54ae558dd7225bb6c99751027",
         "page": "upnp",
         "page_title": "UPnP",
         "resources": [

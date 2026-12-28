@@ -117,6 +117,8 @@
           'toast.saved': 'UPnP 设置已保存。',
           'toast.revoked': '已撤销端口映射。',
           'toast.cleared': '已清空全部活跃映射。',
+          'error.notLoaded': '没有读到当前配置，页面上显示的可能是默认值。重新加载成功之前不能保存。',
+          'error.stillLoading': '当前配置还没有加载完，请稍后再试。',
           'error.httpPort': 'HTTP 端口必须是 1024–65535 之间的整数。',
           'error.maxMappings': '最大映射条数必须是 1–256 之间的整数。',
           'error.leaseRange': '默认租约与最长租约必须是 60–604800 之间的整数，且默认租约不能大于最长租约。',
@@ -201,6 +203,8 @@
           'toast.saved': 'UPnP settings saved.',
           'toast.revoked': 'Port mapping revoked.',
           'toast.cleared': 'All UPnP mappings cleared.',
+          'error.notLoaded': 'The current settings could not be read, so this page may show defaults. Nothing can be saved until it loads again.',
+          'error.stillLoading': 'The current settings are still loading. Try again in a moment.',
           'error.httpPort': 'HTTP port must be an integer between 1024 and 65535.',
           'error.maxMappings': 'Max mappings must be an integer between 1 and 256.',
           'error.leaseRange': 'Default and max lease must be integers between 60 and 604800, with default <= max.',
@@ -503,6 +507,7 @@
         if (readOnly() || busy) return;
         let payload;
         try {
+          if (!settingsRead) throw new Error(T(settingsFailed ? 'error.notLoaded' : 'error.stillLoading'));
           payload = buildSettingsPayload({
             enabled: fEnabled.checked,
             wan_id: fWanId.value,
@@ -536,8 +541,12 @@
           notify(T('toast.saved'), 3000, 'success');
           await loadStatus();
         } catch (err) {
-          if (edited) setDirty(true);
+          const answer = err && err.payload || {};
+          const stored = answer.key === RECORD_KEY && !!answer.data;
+          if (edited && !stored) setDirty(true);
           notifyError(err);
+          // Stored, but it could not be applied: the status says what is in effect.
+          if (stored) await loadStatus();
         } finally {
           busy = false;
           syncButtons();
@@ -705,27 +714,31 @@
       }
 
       let settingsRead = false;
+      let settingsFailed = false;
+      // Answers whether the settings were read.
       async function loadAll() {
         const before = saves;
-        try {
-          const [settingsRes, statusRes] = await Promise.all([
-            F.data.list('settings', { limit: 1 }),
-            query('status')
-          ]);
-          const rec = settingsRes && settingsRes.records && settingsRes.records[0];
+        // Stored settings the plugin refuses fail the status as well, and here
+        // is where they are put right.
+        const [settings, status] = await Promise.allSettled([
+          F.data.list('settings', { limit: 1 }),
+          query('status')
+        ]);
+        const read = settings.status === 'fulfilled';
+        if (read) {
+          const rec = settings.value && settings.value.records && settings.value.records[0];
           // Before the first read the fields are empty: a part typed into them is no set of settings.
           if (!settingsRead || (!dirty && before === saves)) fillSettingsForm(rec ? rec.data : SETTINGS_DEFAULTS);
           settingsRead = true;
-          statusResponse = statusRes || { status: {}, mappings: [], stats: {} };
-          statusError = null;
-          renderAll();
-          return true;
-        } catch (err) {
-          statusError = err;
-          renderAll();
-          notifyError(err);
-          return false;
+        } else {
+          settingsFailed = true;
         }
+        if (status.status === 'fulfilled') statusResponse = status.value || { status: {}, mappings: [], stats: {} };
+        const failed = [settings, status].find(function (result) { return result.status === 'rejected'; });
+        statusError = failed ? failed.reason : null;
+        renderAll();
+        if (failed) notifyError(failed.reason);
+        return read;
       }
 
       // Mount page

@@ -101,6 +101,10 @@
           'toast.deleted': '插件管理的本地边界已拆除。',
           'empty.status': '当前配置还没有运行时状态。',
           'error.keyRequired': '请输入新配置名。',
+          'error.profileName': '配置名只能包含字母、数字、“.”、“_”和“-”，以字母或数字开头，不能以“-”结尾，最长 64 个字符。',
+          'error.profileTaken': '已有名为 {{name}} 的配置。请从列表里选择它来修改，或者换一个名称。',
+          'error.notLoaded': '没有读到当前配置，页面上显示的可能是默认值。重新加载成功之前不能保存。',
+          'error.stillLoading': '当前配置还没有加载完，请稍后再试。',
           'error.localInterfaceInvalid': '本地接口名无效（1-15 字符，不含空格、斜杠或冒号）。',
           'error.mtuRange': 'MTU 必须是 576 到 65535 之间的整数。',
           'error.addressInvalid': '本地地址必须使用 CIDR 格式（如 192.0.2.2/32）。',
@@ -187,6 +191,10 @@
           'toast.deleted': 'Plugin-managed local boundary removed.',
           'empty.status': 'This profile has no runtime state yet.',
           'error.keyRequired': 'Enter a new profile name.',
+          'error.profileName': 'A profile name takes letters, digits, ".", "_" and "-". It starts with a letter or digit, does not end with "-" and has at most 64 characters.',
+          'error.profileTaken': 'A profile named {{name}} exists already. Pick it from the list to change it, or use another name.',
+          'error.notLoaded': 'The current settings could not be read, so this page may show defaults. Nothing can be saved until it loads again.',
+          'error.stillLoading': 'The current settings are still loading. Try again in a moment.',
           'error.localInterfaceInvalid': 'Invalid local interface name (1-15 characters, no spaces, slashes, or colons).',
           'error.mtuRange': 'MTU must be an integer between 576 and 65535.',
           'error.addressInvalid': 'Local addresses must use CIDR notation (e.g. 192.0.2.2/32).',
@@ -349,8 +357,11 @@
         return Object.assign({}, record.data, { updated_at: record.data.updated_at || record.updated_at || '' });
       }
       function selectedKey() {
-        const key = profilePicker.value();
+        // The host keeps every name in small letters.
+        const key = profilePicker.value().toLowerCase();
         if (!key) throw new Error(T('error.keyRequired'));
+        // A name the plugin writes otherwise could be the one of a stored profile.
+        if (profilePicker.isNew() && !/^[a-z0-9](?:[a-z0-9_.-]{0,62}[a-z0-9_.])?$/.test(key)) throw new Error(T('error.profileName'));
         return key;
       }
 
@@ -472,9 +483,20 @@
         profilePicker.input.value = shown.key;
       }
 
+      // Until the stored profiles have been read the form shows defaults.
+      let recordsRead = false;
+      let loadFailed = false;
+      function requireRecords() {
+        if (!recordsRead) throw new Error(T(loadFailed ? 'error.notLoaded' : 'error.stillLoading'));
+      }
+
       async function refreshRecords(preferred, keepNew) {
-        const values = await Promise.all(['links', 'status'].map(listResource));
+        const values = await Promise.all(['links', 'status'].map(listResource)).catch(function (e) {
+          loadFailed = true;
+          throw e;
+        });
         records = { links: values[0], status: values[1] };
+        recordsRead = true;
         const keys = [];
         values.forEach(function (items) {
           items.forEach(function (record) { if (record && record.key && !keys.includes(record.key)) keys.push(record.key); });
@@ -490,8 +512,9 @@
         setStatus('status.loading');
         try {
           // Refresh and teardown read the state again but keep edits that are not saved,
-          // and the new profile they are for.
-          const keep = options.keepEdits && (dirty || shown.named);
+          // and the new profile they are for. What was typed over the defaults before
+          // the first read is none.
+          const keep = recordsRead && options.keepEdits && (dirty || shown.named);
           const key = await refreshRecords(options.key || (profilePicker.isNew() ? '' : profilePicker.value()), keep && shown.isNew);
           if (keep) lastStatusData = profilePicker.isNew() ? null : recordData('status', key);
           else if (profilePicker.isNew()) resetForm(); else fillForm(key);
@@ -507,14 +530,44 @@
         }
       }
 
+      // The profile just stored is the one the form is for from here on.
+      function adopt(key, record) {
+        records.links = records.links.filter(function (item) { return item.key !== key; }).concat(record);
+        profilePicker.setKeys(profilePicker.keys().concat(key), key);
+        dirty = false;
+        shown = { key: key, isNew: false };
+      }
+      function takenError(key) { return new Error(T('error.profileTaken', { name: key })); }
+      // A new profile is created, so one stored under its name meanwhile stays;
+      // the list then has that one to pick.
+      async function putProfile(key, data) {
+        const options = { enabled: true };
+        if (!profilePicker.isNew()) return F.data.upsert('links', key, data, options);
+        if (profilePicker.keys().includes(key)) throw takenError(key);
+        return F.data.create('links', data, Object.assign({ key: key }, options)).catch(async function (e) {
+          if (e.status !== 409 || !/already exists/.test(F.errorText(e))) throw e;
+          await refreshRecords('', true).catch(function () {});
+          throw takenError(key);
+        });
+      }
+
       async function saveAndApply(button) {
         if (readOnly() || pendingButton) return;
         setBusy(button, true, T('status.applying'));
         setStatus('status.applying');
         try {
-          const data = payload();
-          await F.data.upsert('links', data.profile_key, data, { enabled: true });
-          await loadSelection({ key: data.profile_key, silent: true });
+          requireRecords();
+          const data = payload(), key = data.profile_key;
+          let failed = null;
+          const record = await putProfile(key, data).catch(function (e) {
+            // Stored, but it could not be applied: the error comes with the record.
+            if (!e.payload || e.payload.key !== key || !e.payload.data) throw e;
+            failed = e;
+            return e.payload;
+          });
+          adopt(key, Object.assign({ key: key, data: data, enabled: true }, record));
+          await loadSelection({ key: key, silent: true }).catch(function (e) { if (!failed) notifyError(e); });
+          if (failed) throw failed;
           setStatus('status.applied');
           notify(T('toast.applied'));
         } catch (e) {

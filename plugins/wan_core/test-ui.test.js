@@ -11,7 +11,8 @@ const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'plugin.json'),
 test('WAN page uses record pickers and a structured route editor', () => {
   assert.match(source, /F\.recordPicker/);
   assert.match(source, /F\.collectionEditor/);
-  assert.match(source, /wanProfileField\.hidden = profilePicker\.keys\(\)\.length <= 1/);
+  // A single WAN needs no picker, except to name a second one.
+  assert.match(source, /wanProfileField\.hidden = keys === 0 \|\| keys === 1 && !profilePicker\.isNew\(\);/);
   assert.doesNotMatch(source, /Routes JSON/);
 });
 

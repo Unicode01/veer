@@ -94,6 +94,9 @@
           'profile.new': '新建配置...',
           'profile.newPlaceholder': '输入新配置名',
           'error.profileRequired': '请输入新配置名。',
+          'error.profileName': '配置名只能包含字母、数字、“.”、“_”和“-”，以字母或数字开头，不能以“-”结尾，最长 64 个字符。',
+          'error.profileTaken': '已有名为 {{name}} 的配置。请从列表里选择它来修改，或者换一个名称。',
+          'error.notLoaded': '没有读到当前配置，页面上显示的可能是默认值。重新加载成功之前不能保存。',
           'error.interfaceRequired': '请输入有效的物理接口名（1-15 字符，不含空格、斜杠或冒号）。',
           'error.macInvalid': '手动 MAC 模式需要有效的单播 MAC 地址（如 02:11:22:33:44:55）。',
           'error.timeoutRange': '超时必须是 50 到 5000 之间的整数（毫秒）。',
@@ -160,7 +163,6 @@
           'hint.readOnly': '只读模式：需要修改时在主机上运行 veer readonly off',
           'hint.redialingLock': '正在自动重拨。要修改配置或执行探测，请先停止重拨。',
           'hint.noSession': '当前没有可断开的 PPPoE 会话。',
-          'hint.profileLoading': '正在加载当前会话对应的配置，请稍候。',
           'runtime.title': '当前状态',
           'runtime.desc': '会话、流量、链路检测和自动重拨状态',
           'traffic.packets': '{{count}} 个包',
@@ -313,6 +315,9 @@
           'profile.new': 'New profile...',
           'profile.newPlaceholder': 'Enter a new profile name',
           'error.profileRequired': 'Enter a new profile name.',
+          'error.profileName': 'A profile name takes letters, digits, ".", "_" and "-". It starts with a letter or digit, does not end with "-" and has at most 64 characters.',
+          'error.profileTaken': 'A profile named {{name}} exists already. Pick it from the list to change it, or use another name.',
+          'error.notLoaded': 'The current settings could not be read, so this page may show defaults. Nothing can be saved until it loads again.',
           'error.interfaceRequired': 'Enter a valid physical interface name (1-15 characters, no spaces, slashes, or colons).',
           'error.macInvalid': 'Manual MAC mode requires a valid unicast MAC address (e.g. 02:11:22:33:44:55).',
           'error.timeoutRange': 'Timeout must be an integer between 50 and 5000 ms.',
@@ -379,7 +384,6 @@
           'hint.readOnly': 'Read-only mode: run veer readonly off on the host to make changes',
           'hint.redialingLock': 'PPPoE is redialing by itself. Stop redialing before changing the profile or running probes.',
           'hint.noSession': 'There is no active PPPoE session to disconnect.',
-          'hint.profileLoading': 'Loading the profile associated with the active session.',
           'runtime.title': 'Current Status',
           'runtime.desc': 'Session, traffic, link health and automatic redial state',
           'traffic.packets': '{{count}} packets',
@@ -636,6 +640,7 @@
       let initialProfileResolved = false;
       let profileKeyEdited = false;
       let knownProfileKeys = [];
+      let profilesListed = false;
       const autoRedial = checkbox(true);
       const installTunnel = checkbox(true);
       const localInterface = mono(input('veerlocal0', 'veerlocal0'));
@@ -767,6 +772,7 @@
           .map(function (record) { return String(record.key).trim(); })
           .filter(Boolean)
           .sort();
+        profilesListed = true;
         const current = preferredKey || (profileSelect.value !== NEW_PROFILE_VALUE ? profileSelect.value : '');
         renderProfileOptions(current);
         return records;
@@ -779,6 +785,51 @@
           : profileKey.value.trim();
         if (!key) throw new Error(T('error.profileRequired'));
         return key;
+      }
+
+      // The key the form may be stored under; every action but disconnecting
+      // stores something of it. A stored profile is in the form before it is
+      // changed, and a new one does not take the place of a stored one.
+      function isNewProfile() { return profileSelect.value === NEW_PROFILE_VALUE; }
+      async function storableProfileKey() {
+        if (!profilesListed) throw new Error(T('error.notLoaded'));
+        if (!isNewProfile()) {
+          const stored = requireProfileKey();
+          if (stored !== loadedProfileKey) throw new Error(T('error.notLoaded'));
+          return stored;
+        }
+        // The names the host and the plugin both keep as they are: another one
+        // could be stored under the key of an existing profile.
+        const key = requireProfileKey().toLowerCase();
+        if (!/^[a-z0-9](?:[a-z0-9_.-]{0,62}[a-z0-9_.])?$/.test(key)) throw new Error(T('error.profileName'));
+        // With the ones stored on another page meanwhile.
+        await refreshProfileOptions();
+        if (knownProfileKeys.includes(key)) throw takenError(key);
+        return key;
+      }
+      function takenError(key) { return new Error(T('error.profileTaken', { name: key })); }
+
+      // The form is the one of this stored profile from here on.
+      function adoptProfile(key) {
+        if (!knownProfileKeys.includes(key)) knownProfileKeys = knownProfileKeys.concat(key).sort();
+        renderProfileOptions(key);
+        loadedProfileKey = key;
+      }
+
+      // Dialing and the tunnel probe store the profile before anything else, so
+      // a new one may be stored also when they fail.
+      async function runStoring(action, payload) {
+        const key = payload.profile_key;
+        try {
+          await F.action(action, payload);
+          adoptProfile(key);
+        } catch (e) {
+          if (isNewProfile()) {
+            await refreshProfileOptions().catch(function () {});
+            if (knownProfileKeys.includes(key)) adoptProfile(key);
+          }
+          throw e;
+        }
       }
 
       function syncSelectedProfile(key) {
@@ -913,8 +964,6 @@
         const active = hasActiveSession(data);
         const redialing = runtimeConnectionState === 'redialing';
         const pending = !!pendingAction || firstLoad;
-        const activeProfileKey = String(data && (data.profile_key || data.wan_id) || '').trim();
-        const activeProfileReady = !active || !activeProfileKey || loadedProfileKey === activeProfileKey;
         const lockHint = active ? T('hint.connectedLock') : (redialing ? T('hint.redialingLock') : '');
         setConfigurationLocked(active || redialing || pending);
         const lockText = locked ? readOnlyHint : lockHint;
@@ -960,10 +1009,10 @@
         F.setButtonState(connectionButton, {
           label: connectionLabel,
           busy: connectionBusy,
-          disabled: locked || (!active && runtimeConnectionState === 'unknown') || (active && !activeProfileReady) || (pending && !connectionBusy),
+          disabled: locked || (!active && runtimeConnectionState === 'unknown') || (pending && !connectionBusy),
           tone: active || redialing ? 'danger' : '',
           state: connectionAction,
-          title: locked ? readOnlyHint : (active && !activeProfileReady ? T('hint.profileLoading') : (!active && runtimeConnectionState === 'unknown' ? T('hint.stateUnknown') : ''))
+          title: locked ? readOnlyHint : (!active && runtimeConnectionState === 'unknown' ? T('hint.stateUnknown') : '')
         });
         F.setButtonState(refreshButton, {
           label: T(pendingAction === 'refresh' ? 'busy.refresh' : 'action.refresh'),
@@ -1363,24 +1412,21 @@
       }
 
       async function loadInitialProfile() {
-        if (initialProfileResolved || profileKeyEdited) return;
-        initialProfileResolved = true;
-        let key = lastStateRecord && lastStateRecord.data && lastStateRecord.data.profile_key
-          ? String(lastStateRecord.data.profile_key).trim()
-          : '';
+        if (initialProfileResolved) return;
         let records;
         try {
-          records = await refreshProfileOptions(key);
+          records = await refreshProfileOptions();
         } catch (e) {
           return;
         }
-        if (!key) {
-          const preferred = records.find(function (record) { return record && record.key === 'default'; }) || records[0];
-          key = preferred && preferred.key ? String(preferred.key).trim() : '';
-          renderProfileOptions(key);
-        }
-        if (!key || profileKeyEdited) return;
-        await loadProfile({ silent: true, key: key });
+        // A name typed meanwhile stays, and the form with it.
+        initialProfileResolved = profileKeyEdited;
+        if (profileKeyEdited) return;
+        const preferred = records.find(function (record) { return record && record.key === 'default'; }) || records[0];
+        const key = String(lastStateRecord && lastStateRecord.data && lastStateRecord.data.profile_key || preferred && preferred.key || '').trim();
+        renderProfileOptions(key);
+        // One that cannot be read now is read with the next refresh.
+        initialProfileResolved = !key || await loadProfile({ silent: true, key: key });
       }
 
       async function saveProfile() {
@@ -1389,18 +1435,26 @@
         syncActionButtons();
         setStatus('status.savingProfile');
         try {
-          const key = requireProfileKey();
+          const isNew = isNewProfile(), key = await storableProfileKey();
           const payload = profilePayload();
           // The password stays in the secret store of this profile: the record that replaces it says so too.
           const kept = passwordStored && !payload.password && key === loadedProfileKey;
           if (kept) payload.password_stored = true;
-          await F.data.upsert('profiles', key, payload);
+          if (isNew) {
+            await F.data.create('profiles', payload, { key: key }).catch(async function (e) {
+              if (e.status !== 409 || !/already exists/.test(F.errorText(e))) throw e;
+              await refreshProfileOptions().catch(function () {});
+              throw takenError(key);
+            });
+          } else {
+            await F.data.upsert('profiles', key, payload);
+          }
           password.value = '';
           passwordStored = kept || !!payload.password;
           syncPasswordPlaceholder();
           setDirty(false);
-          await refreshProfileOptions(key);
-          loadedProfileKey = key;
+          adoptProfile(key);
+          await refreshProfileOptions(key).catch(notifyError);
           syncActionButtons();
           setStatus('status.profileSaved');
           notify(T('toast.profileSaved'));
@@ -1434,10 +1488,15 @@
         syncActionButtons();
         setStatus(action === 'discover' ? 'status.discovering' : (action === 'traffic_probe' ? 'status.installingTunnel' : 'status.probing'));
         try {
+          const key = await storableProfileKey();
           const payload = profilePayload();
-          payload.profile_key = requireProfileKey();
-          if (action === 'traffic_probe') payload.install_tunnel = true;
-          await F.action(action, payload);
+          payload.profile_key = key;
+          if (action === 'traffic_probe') {
+            payload.install_tunnel = true;
+            await runStoring(action, payload);
+          } else {
+            await F.action(action, payload);
+          }
           await loadState({ fresh: true });
           setStatus('status.completed');
           notify(action === 'discover' ? T('toast.discoveryDone') : (action === 'traffic_probe' ? T('toast.tunnelDone') : T('toast.probeDone')));
@@ -1493,6 +1552,9 @@
         syncActionButtons();
         try {
           await loadState({ silent: false, fresh: true });
+          // The profiles could not be listed before: what was typed since then stays.
+          if (formDirty) profileKeyEdited = true;
+          await loadInitialProfile();
         } finally {
           pendingAction = '';
           syncActionButtons();
@@ -1507,17 +1569,21 @@
         const active = hasActiveSession(lastStateRecord && lastStateRecord.data);
         const activeData = lastStateRecord && lastStateRecord.data || {};
         const activeProfileKey = String(activeData.profile_key || activeData.wan_id || '').trim();
-        if (active && activeProfileKey && loadedProfileKey !== activeProfileKey) return;
         const action = active || redialing ? 'disconnect' : 'dial';
         let p;
         try {
           if (active || redialing) {
             p = { profile_key: activeProfileKey || requireProfileKey(), send_padt: true };
           } else {
+            pendingAction = 'dial';
+            syncActionButtons();
+            const key = await storableProfileKey();
             p = profilePayload();
-            p.profile_key = requireProfileKey();
+            p.profile_key = key;
           }
         } catch (e) {
+          pendingAction = '';
+          syncActionButtons();
           notifyError(e);
           return;
         }
@@ -1544,8 +1610,7 @@
         syncActionButtons();
         setStatus(action === 'disconnect' ? 'status.disconnecting' : 'status.dialing');
         try {
-          await F.action(action, p);
-          if (action === 'dial') loadedProfileKey = p.profile_key;
+          await (action === 'dial' ? runStoring(action, p) : F.action(action, p));
           await loadState({ fresh: true });
           const last = lastStateRecord && lastStateRecord.data || {};
           const connectedMeanwhile = p.redial_only && hasActiveSession(last);

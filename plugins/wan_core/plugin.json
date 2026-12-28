@@ -2,7 +2,7 @@
   "api_version": "v1",
   "id": "wan_core",
   "name": "WAN Core",
-  "version": "1.8.11",
+  "version": "1.8.12",
   "kind": "control",
   "stability": "stable",
   "description": "Protocol-neutral WAN adapter with direct and kernel-segmented Linux L3 handoff modes.",
@@ -178,7 +178,7 @@
       "ui": {
         "static_dir": "ui",
         "entry": "index.html",
-        "sha256": "0f1f007ce344356d95f9800449a477f2fb3f321b2613eb8ba9486e1d1c242bda",
+        "sha256": "0091e9e440ad9e01f095f9cb0aef8b434e14fc22c461038df1b9d88a26851774",
         "page": "wan",
         "page_title": "WAN",
         "resources": [
