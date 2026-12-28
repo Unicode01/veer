@@ -1381,18 +1381,18 @@ test('VPN page tells an outlet that is starting or failed from an applied one', 
     if (phase.phase !== 'applied') await expect(toasts).not.toContainText(text('已应用', 'Applied'));
   };
   const failed = { phase: 'failed', error_code: 'core_exited', error: 'Core exited with code 1 after 4 start(s)', process: { state: 'failed', exit_code: 1, starts: 4 } };
-  await said({ phase: 'starting' }, text('出口正在启动', 'The outlet is starting'), () => applies('hk').click());
+  await said({ phase: 'starting' }, text('出口正在启动', 'The outlet is starting'), () => clickFar(applies('hk')));
   await expect(card('hk')).toContainText(text('启动中', 'Starting'));
-  await said(failed, text('核心', 'core'), () => applies('hk').click());
-  await said({ phase: 'applied' }, text('已应用。请在 LAN', 'Applied. Select this outlet'), () => applies('hk').click());
-  await said({ phase: 'applied', egress_nat_interface: 'veerwg1', egress_nat_source_ip: '198.18.0.2' }, 'veerwg1', () => applies('hk').click());
+  await said(failed, text('核心', 'core'), () => clickFar(applies('hk')));
+  await said({ phase: 'applied' }, text('已应用。请在 LAN', 'Applied. Select this outlet'), () => clickFar(applies('hk')));
+  await said({ phase: 'applied', egress_nat_interface: 'veerwg1', egress_nat_source_ip: '198.18.0.2' }, 'veerwg1', () => clickFar(applies('hk')));
   // One that is refused may have taken the outlet down before.
-  await said({ phase: 'error', error: 'tun veerwg1 has MTU 1500' }, 'veerwg1', () => applies('hk').click());
+  await said({ phase: 'error', error: 'tun veerwg1 has MTU 1500' }, 'veerwg1', () => clickFar(applies('hk')));
   await expect(card('hk')).toContainText(text('需要处理', 'Needs attention'));
-  await said({ role: 'server', driver: 'wireguard', phase: 'applied', listen_port: 51821 }, text('在 UDP 51821 端口监听', 'listens on UDP port 51821'), () => applies('home').click());
+  await said({ role: 'server', driver: 'wireguard', phase: 'applied', listen_port: 51821 }, text('在 UDP 51821 端口监听', 'listens on UDP port 51821'), () => clickFar(applies('home')));
   // Save and Apply in the editor says the same.
-  await card('hk').getByRole('button', { name: text('编辑', 'Edit'), exact: true }).click();
-  await said({ phase: 'starting' }, text('出口正在启动', 'The outlet is starting'), () => frame.getByRole('button', { name: text('保存并应用', 'Save and apply'), exact: true }).click());
+  await clickFar(card('hk').getByRole('button', { name: text('编辑', 'Edit'), exact: true }));
+  await said({ phase: 'starting' }, text('出口正在启动', 'The outlet is starting'), () => clickFar(frame.getByRole('button', { name: text('保存并应用', 'Save and apply'), exact: true })));
   browserErrors.set(page, (browserErrors.get(page) || []).filter((entry) => !/status of 500/.test(entry)));
 });
 

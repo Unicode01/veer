@@ -1460,6 +1460,7 @@ test('VPN subscription refresh says what it rebuilt; a list that fails to load k
   await editor.getByRole('button', {name:'保存订阅', exact:true}).click();
   await expect.poll(() => saves.length).toBe(1);
   expect(saves[0]).toMatchObject({key:'corp', proxy:'http://192.168.1.2:3128', proxy_username:'someone', proxy_password:'pa ss'});
+  await expect(editor).toHaveCount(0);
   await expect(card).toContainText('经代理 http://192.168.1.2:3128');
   await card.getByRole('button', {name:'编辑', exact:true}).click();
   await expect(password).toHaveAttribute('placeholder', '已保存，留空不修改');

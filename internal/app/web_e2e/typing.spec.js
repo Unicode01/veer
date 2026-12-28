@@ -593,7 +593,7 @@ test('QoS: a save keeps what is typed meanwhile, the caret and the opened sectio
   }, localeOf(testInfo), ['wan_core', 'lan_core']);
   const line = (n) => frame.locator('.qos-line').nth(n), upload = (n) => line(n).getByLabel(text('上行（Mbit/s）', 'Upload (Mbit/s)'), { exact: true });
   const save = header.getByRole('button', { name: text('保存设置', 'Save Settings'), exact: true }), state = frame.locator('.veer-context');
-  await line(0).locator('summary').click();
+  await clickFar(line(0).locator('summary'));
   await line(0).getByLabel(text('开销（字节）', 'Overhead (bytes)'), { exact: true }).fill('22');
   saving.on();
   await save.click();
@@ -663,7 +663,6 @@ test('QoS and Multi-WAN: nothing is saved before the stored settings are read', 
 
   const reading = gate();
   reading.on();
-  await page.unroute('**/api/plugins/*/**');
   rig = await openPlugin(page, testInfo, 'multiwan', async ({ method, kind, name, body }) => {
     if (kind === 'resources' && method === 'GET') { if (reading.wait) await reading.wait; return { records: name === 'settings' ? [{ key: 'default', enabled: true, data: { enabled: true, lan_interfaces: ['br-lan'], probe_interval_seconds: 25 } }] : [] }; }
     if (kind === 'resources') { writes.push(body.data); return {}; }

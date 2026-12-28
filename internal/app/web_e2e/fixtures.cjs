@@ -230,7 +230,7 @@ async function installDashboardFixtures(page, locale) {
   });
 
   await page.addInitScript((selectedLocale) => {
-    if (window !== window.top) return;
+    if (window !== window.top || location.protocol === 'about:') return;
     localStorage.setItem('veer_locale', selectedLocale);
     localStorage.setItem('veer_theme', 'light');
   }, locale);
@@ -256,6 +256,9 @@ async function installDashboardFixtures(page, locale) {
 async function openDashboard(page, testInfo) {
   await page.emulateMedia({ reducedMotion: 'reduce' });
   const locale = testInfo.project.name.startsWith('mobile') ? 'en-US' : 'zh-CN';
+  // A page the test had open goes first: these answers are not for what it
+  // still asks for.
+  if (page.url() !== 'about:blank') await page.goto('about:blank');
   await installDashboardFixtures(page, locale);
   await page.goto('/');
   await expect(page.locator('#app')).toBeVisible();
